@@ -1,0 +1,1145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raster annotator</title>
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f4f4f2; --surface-1: #fcfcfb; --surface-2: #eceae6; --well: #121211;
+  --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #7a7974; --border: #d9d8d3; --grid: #e6e5e0;
+  --accent: #2a78d6; --band: #e3e2dd; --bad: #e34948; --flag: #8f8e86;
+  --ch1: #e34948; --ch2: #1baf7a; --match: #2a78d6; --sharp: #6250d6; --motion: #eb6834; --discard: #eda100; --z: #008300;
+  --soma: #e87ba4; --roi: #eda100; --exclude: #e34948;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface-0: #121211; --surface-1: #1a1a19; --surface-2: #262624; --well: #0b0b0a;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e86; --border: #3a3a37; --grid: #2c2c2a;
+    --accent: #3987e5; --band: #2f2f2c; --bad: #e66767; --flag: #7a7974;
+    --ch1: #e66767; --ch2: #199e70; --match: #3987e5; --sharp: #9085e9; --motion: #d95926; --discard: #c98500; --z: #0ca30c;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--surface-0); color: var(--text-primary);
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { position: sticky; top: 0; z-index: 5; background: var(--surface-1); border-bottom: 1px solid var(--border);
+  padding: 8px 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+h1 { font-size: 15px; margin: 0 8px 0 0; font-weight: 600; }
+h2 { font-size: 13px; margin: 0 0 6px; font-weight: 600; }
+label { color: var(--text-secondary); display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+select, input, button { font: inherit; color: var(--text-primary); background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; }
+input[type=number] { width: 60px; }
+input[type=range] { accent-color: var(--accent); width: 90px; padding: 0; }
+button { cursor: pointer; padding: 3px 9px; }
+button:hover { background: var(--surface-2); }
+button:disabled { opacity: .45; cursor: default; }
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; margin-left: -1px; }
+.seg button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.seg button:last-child { border-radius: 0 6px 6px 0; }
+.seg button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+#status { color: var(--text-muted); font-size: 12px; margin-left: auto; max-width: 46ch; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+#status.err { color: var(--bad); }
+main { padding: 10px 16px 24px; }
+.grid { display: grid; grid-template-columns: 196px minmax(0, 1fr) 330px; gap: 10px; align-items: start; }
+@media (max-width: 1280px) { .grid { grid-template-columns: minmax(0, 1fr) 330px; } #keys { display: none; } }
+@media (max-width: 1000px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+#keys h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted); margin: 10px 0 3px; font-weight: 600; }
+#keys h3:first-of-type { margin-top: 2px; }
+#keys dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 8px; align-items: baseline; font-size: 12px; }
+#keys dt { white-space: nowrap; } #keys dd { margin: 0; color: var(--text-secondary); }
+.panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+.panel + .panel { margin-top: 10px; }
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 6px; }
+.hint { color: var(--text-muted); font-size: 12px; }
+#stage { position: relative; height: 54vh; min-height: 320px; background: var(--well); border-radius: 6px; overflow: hidden; }
+#cv { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+#cv.select { cursor: default; } #cv.pan { cursor: grabbing; }
+#readout { position: absolute; left: 8px; bottom: 6px; color: #d8d7d2; font-size: 11.5px; font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 3px #000, 0 0 3px #000; pointer-events: none; }
+#viewtag { position: absolute; left: 8px; top: 6px; color: #f0efec; font-size: 12px; text-shadow: 0 0 3px #000, 0 0 3px #000;
+  pointer-events: none; }
+.below { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
+.chip { display: inline-block; width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.rois { list-style: none; margin: 0; padding: 0; max-height: 26vh; overflow: auto; }
+.rois li { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 6px; }
+.rois li.sel { background: var(--surface-2); }
+.rois input { flex: 1 1 auto; min-width: 0; }
+.rois select { flex: none; }
+.empty { color: var(--text-muted); }
+table.stats { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+table.stats td { padding: 1px 0; } table.stats td:last-child { text-align: right; }
+table.stats tr.warn td { color: var(--bad); }
+.badges { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 6px; }
+.badge { font-size: 11.5px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border); color: var(--text-secondary); }
+.badge.bad { border-color: var(--bad); color: var(--bad); }
+.btnrow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.reasons button.on { background: var(--bad); border-color: var(--bad); color: #fff; }
+#note { width: 100%; margin-top: 6px; }
+.marks { margin: 0; padding: 0; list-style: none; max-height: 16vh; overflow: auto; }
+.marks li { padding: 2px 0; cursor: pointer; } .marks li:hover { color: var(--accent); }
+#tlwrap { position: relative; }
+#tl { width: 100%; display: block; }
+#tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px;
+  padding: 5px 8px; font-size: 12px; font-variant-numeric: tabular-nums; box-shadow: 0 2px 8px rgba(0,0,0,.18); display: none; z-index: 4;
+  white-space: nowrap; }
+#tip b { font-weight: 600; } #tip .k { display: inline-block; width: 8px; height: 8px; border-radius: 4px; margin-right: 5px; }
+kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; background: var(--surface-2); }
+details { margin-top: 10px; color: var(--text-secondary); } details p, details li { max-width: 90ch; }
+#loading { padding: 40px 16px; color: var(--text-secondary); }
+#picker { position: fixed; inset: 0; z-index: 20; background: rgba(0,0,0,.45); display: flex; align-items: flex-start; justify-content: center;
+  padding: 7vh 16px 16px; }
+#picker[hidden] { display: none; }
+#picker .box { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; width: min(860px, 100%);
+  max-height: 84vh; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 8px 30px rgba(0,0,0,.3); }
+#picker .rowp { display: flex; gap: 6px; align-items: center; }
+#p-dir { flex: 1 1 auto; min-width: 0; font-family: ui-monospace, monospace; font-size: 12px; }
+#picker .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: 10px; min-height: 0; flex: 1 1 auto; }
+#picker ul { list-style: none; margin: 0; padding: 0; overflow: auto; max-height: 46vh; border: 1px solid var(--border); border-radius: 6px; }
+#picker li { padding: 4px 8px; cursor: pointer; display: flex; gap: 8px; align-items: center; overflow-wrap: anywhere; }
+#picker li:hover { background: var(--surface-2); }
+#picker li.none { cursor: default; color: var(--text-muted); } #picker li.none:hover { background: none; }
+#picker .tag { margin-left: auto; flex: none; font-size: 11px; padding: 0 7px; border-radius: 10px; border: 1px solid var(--border); color: var(--text-muted); }
+#picker .tag.done { border-color: var(--ch2); color: var(--ch2); }
+#p-msg { color: var(--text-secondary); min-height: 1.4em; } #p-msg.err { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <button id="open" title="Open another session (O)">Open…</button>
+  <h1 id="title">Raster annotator</h1>
+  <span class="seg" id="seg-path" aria-label="Imaging path"></span>
+  <span class="seg" id="seg-view" aria-label="Image">
+    <button data-v="session" title="Mean image of the session (V)">Session</button>
+    <button data-v="trial" title="The selected trial's mean image (V)">Trial</button>
+    <button data-v="ratio" title="The selected trial relative to the session image: blue dimmer, red brighter">Trial vs session</button>
+  </span>
+  <span class="seg" id="seg-ch" aria-label="Channel">
+    <button data-v="1" title="Channel 1 (key 1)">Ch 1</button>
+    <button data-v="2" title="Channel 2 (key 2)">Ch 2</button>
+    <button data-v="b" title="Channel 1 red, channel 2 cyan (key 3)">Both</button>
+  </span>
+  <label>Gain <input type="range" id="gain" min="0.3" max="6" step="0.1" value="1"></label>
+  <label>Gamma <input type="range" id="gamma" min="0.2" max="1.5" step="0.05" value="0.5"></label>
+  <label title="Scale every image to its own brightest pixels, not to the session image"><input type="checkbox" id="auto"> auto scale</label>
+  <span id="status">loading…</span>
+</header>
+<div id="loading">Loading the session…</div>
+<div id="picker" hidden role="dialog" aria-label="Open a session">
+  <div class="box">
+    <h2 style="margin:0">Open a registered session</h2>
+    <div class="rowp">
+      <button id="p-up" title="Parent folder">↑</button>
+      <input id="p-dir" spellcheck="false" aria-label="Folder or trial table" placeholder="folder, or the path of a trial_table.h5">
+      <button id="p-go">Go</button>
+      <button id="p-find" title="Search the folders below this one for trial tables">Find trial tables below</button>
+    </div>
+    <div class="cols">
+      <div><div class="hint">folders</div><ul id="p-dirs"></ul></div>
+      <div><div class="hint" id="p-tlabel">trial tables here</div><ul id="p-tables"></ul></div>
+    </div>
+    <div id="p-recent"></div>
+    <div class="rowp"><span id="p-msg"></span><span style="margin-left:auto"></span>
+      <button id="p-closeSession" title="Close the open session and keep this dialog">Close session</button>
+      <button id="p-cancel">Cancel</button></div>
+  </div>
+</div>
+<main id="main" hidden>
+<div class="grid">
+  <div class="panel" id="keys" aria-label="Controls">
+    <h2>Controls</h2>
+    <h3>Draw</h3>
+    <dl>
+      <dt><kbd>S</kbd></dt><dd>soma</dd>
+      <dt><kbd>R</kbd></dt><dd>ROI (trace only)</dd>
+      <dt><kbd>X</kbd></dt><dd>exclusion zone</dd>
+      <dt>click</dt><dd>add a corner</dd>
+      <dt>drag</dt><dd>freehand outline</dd>
+      <dt><kbd>Enter</kbd></dt><dd>finish (or double click)</dd>
+      <dt><kbd>⌫</kbd></dt><dd>remove last corner</dd>
+      <dt><kbd>Esc</kbd></dt><dd>cancel / Select tool</dd>
+    </dl>
+    <h3>Edit</h3>
+    <dl>
+      <dt>drag</dt><dd>move a ROI or a corner</dd>
+      <dt>dbl click</dt><dd>on an edge: add a corner</dd>
+      <dt>right click</dt><dd>on a corner: remove it</dd>
+      <dt><kbd>Del</kbd></dt><dd>delete the selected ROI</dd>
+      <dt><kbd>Ctrl</kbd>+<kbd>Z</kbd></dt><dd>undo</dd>
+    </dl>
+    <h3>View</h3>
+    <dl>
+      <dt>wheel</dt><dd>zoom</dd>
+      <dt>right drag</dt><dd>pan (or drag the background)</dd>
+      <dt><kbd>F</kbd></dt><dd>fit to window</dd>
+      <dt><kbd>V</kbd></dt><dd>session / trial image</dd>
+      <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>channel 1, 2, both</dd>
+      <dt><kbd>D</kbd></dt><dd>other path</dd>
+      <dt><kbd>H</kbd></dt><dd>hide / show ROIs</dd>
+      <dt><kbd>G</kbd></dt><dd>shade pixels some trials missed</dd>
+    </dl>
+    <h3>Trials</h3>
+    <dl>
+      <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>previous / next</dd>
+      <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>acquisition</dd>
+      <dt><kbd>N</kbd></dt><dd>next suggested</dd>
+      <dt><kbd>B</kbd></dt><dd>bad, all paths</dd>
+      <dt><kbd>⇧</kbd>+<kbd>B</kbd></dt><dd>bad, this path</dd>
+      <dt><kbd>C</kbd></dt><dd>clear the mark</dd>
+    </dl>
+    <h3>Session</h3>
+    <dl>
+      <dt><kbd>O</kbd></dt><dd>open another</dd>
+    </dl>
+  </div>
+  <div>
+    <div class="panel">
+      <div class="tools">
+        <span class="seg" id="seg-tool" aria-label="Tool">
+          <button data-v="select" title="Select, move and reshape (Esc)">Select</button>
+          <button data-v="soma" title="Draw a soma: no sources are seeded inside (S)"><span class="chip" style="background:var(--soma)"></span> Soma</button>
+          <button data-v="roi" title="Draw a ROI that only gets a trace (R)"><span class="chip" style="background:var(--roi)"></span> ROI</button>
+          <button data-v="exclude" title="Draw an exclusion zone (X)"><span class="chip" style="background:var(--exclude)"></span> Exclusion zone</button>
+        </span>
+        <button id="undo" title="Undo (Ctrl+Z)" disabled>Undo</button>
+        <button id="fit" title="Fit the image to the window (F)">Fit</button>
+        <span class="hint" id="hint"></span>
+      </div>
+      <div id="stage"><canvas id="cv"></canvas><div id="viewtag"></div><div id="readout"></div></div>
+      <div class="below">
+        <label><input type="checkbox" id="userange"> session image from trials</label>
+        <input type="number" id="r-first" min="1" value="1"> <span class="hint">to</span> <input type="number" id="r-last" min="1" value="1">
+        <span class="hint" id="sessinfo"></span>
+      </div>
+    </div>
+  </div>
+  <div>
+    <div class="panel">
+      <h2>ROIs on this path</h2>
+      <ul class="rois" id="rois"></ul>
+    </div>
+    <div class="panel">
+      <h2 id="trial-title">Trial</h2>
+      <div class="btnrow" style="margin-top:0">
+        <button id="prev" title="Previous trial (←)">←</button>
+        <button id="next" title="Next trial (→)">→</button>
+        <button id="nextsug" title="Next suggested trial (N)">Next suggested</button>
+      </div>
+      <div class="badges" id="badges"></div>
+      <table class="stats" id="stats"></table>
+      <div class="hint" style="margin-top:6px">motion found by registration (px)</div>
+      <canvas id="mot" style="width:100%;height:92px;display:block" aria-label="Registration motion of the selected trial"></canvas>
+      <div class="btnrow">
+        <button id="bad-both" title="Bad on every path (B)">Bad, all paths</button>
+        <button id="bad-one" title="Bad on this path only (Shift+B)">Bad, this path</button>
+        <button id="clear" title="Clear the mark (C)">Clear</button>
+      </div>
+      <div class="btnrow reasons" id="reasons"></div>
+      <input id="note" placeholder="note for this trial" maxlength="300">
+    </div>
+    <div class="panel">
+      <h2 id="marks-title">Marked trials</h2>
+      <ul class="marks" id="marks"></ul>
+    </div>
+  </div>
+</div>
+<div class="panel" style="margin-top:10px">
+  <div class="tools">
+    <h2 style="margin:0">Every trial</h2>
+    <span class="seg" id="seg-x"><button data-v="trial">by trial</button><button data-v="time">by time (min)</button></span>
+    <span class="hint">suggest trials with brightness &lt;</span><input type="number" id="th-bright" value="0.6" step="0.05" min="0" max="2">
+    <span class="hint">sharpness &lt;</span><input type="number" id="th-sharp" value="0.7" step="0.05" min="0" max="2">
+    <span class="hint">discarded frames &gt;</span><input type="number" id="th-disc" value="0.1" step="0.05" min="0" max="1">
+    <span class="hint">, a match below the dashed line, or a registration flag</span>
+    <span class="hint" id="counts" style="margin-left:auto"></span>
+  </div>
+  <div id="tlwrap"><canvas id="tl"></canvas><div id="tip"></div></div>
+</div>
+<details>
+  <summary>How this works, and the keys</summary>
+  <ul>
+    <li><b>Images.</b> Each trial's mean image comes from its registration file; trials are put on one canvas by their frame origin and a
+      whole-pixel shift onto a session template. <i>Session</i> is the mean of the trials that are not flagged, match the template and are not
+      marked bad on this path (or of a range of trials). There, pixels that some of those trials did not image are shaded towards the
+      background (<kbd>G</kbd>): SILo seeds sources only where every valid trial was imaged, so the unshaded area is where sources can be
+      found. Both channels are shown as red (1) and cyan (2). Zoom with the wheel, pan by dragging
+      with the right or middle button (or the left button on empty space with the Select tool).</li>
+    <li><b>Drawing.</b> Pick Soma, ROI or Exclusion zone, then click corners and finish with a double click, <kbd>Enter</kbd> or a click on the
+      first corner; or hold the button and drag for a freehand outline. <kbd>Backspace</kbd> removes the last corner, <kbd>Esc</kbd> cancels.
+      With Select, drag a ROI or its corners, double click an edge to add a corner, right click a corner to remove it; <kbd>Delete</kbd>
+      removes the ROI. Every change is written to the file at once.</li>
+    <li><b>What is saved.</b> Somata and ROIs go into <code>annotations.h5</code> as GIAnT's SILo reads them, in the frame of the anchor trial
+      (shown as a badge on that trial). A soma keeps sources from being seeded inside it and gets a trace; a ROI only gets a trace.
+      Exclusion zones and trial marks are stored in the same file under <code>/annotator</code>; <code>giant silo</code> does not read
+      those two yet.</li>
+    <li><b>Statistics</b> (relative values are relative to the session's median): <i>brightness</i> over the pixels imaged in nearly every
+      trial; <i>match</i>, the correlation of the trial's mean image with the session template (dashed: the rule of SILo's valid-trial test,
+      min(0.9, median − 2 SD), applied to these images); <i>sharpness</i>, fine detail relative to brightness; <i>motion SD</i> of the
+      registration's motion (dashed: its 1.5 px flag); <i>discarded frames</i>, the share SILo's motion rule would discard; <i>online z</i>,
+      the microscope's median focus offset.</li>
+    <li><b>Keys.</b> <kbd>←</kbd> <kbd>→</kbd> trial, <kbd>[</kbd> <kbd>]</kbd> acquisition, <kbd>N</kbd> next suggested, <kbd>B</kbd> bad on all paths,
+      <kbd>Shift</kbd>+<kbd>B</kbd> bad on this path, <kbd>C</kbd> clear, <kbd>V</kbd> session / trial, <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> channel,
+      <kbd>D</kbd> other path, <kbd>S</kbd> <kbd>R</kbd> <kbd>X</kbd> draw, <kbd>F</kbd> fit, <kbd>H</kbd> hide or show the ROIs, <kbd>G</kbd> shading, <kbd>O</kbd> open another session, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo.</li>
+    <li><b>Several sessions.</b> Nothing needs saving or closing: every change is already in the session's file. <i>Open…</i> lists folders and
+      the trial tables in them (or below them), marks the sessions that already have annotations, and switches to the one you pick.</li>
+  </ul>
+</details>
+</main>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const KIND_COLOR = { soma: '--soma', roi: '--roi', exclude: '--exclude' };
+const KIND_NAME = { soma: 'soma', roi: 'ROI', exclude: 'exclusion zone' };
+const STAT_ROWS = [
+  ['bright_ch1', 'brightness, ch 1', 3], ['bright_ch2', 'brightness, ch 2', 3], ['match', 'match to session', 4],
+  ['sharp', 'sharpness', 3], ['motion_sd', 'motion SD (px)', 2], ['discard', 'discarded frames', 3],
+  ['z_med', 'online z, median', 2], ['z_range', 'online z, range', 2], ['x_med', 'online x, median (px)', 1],
+  ['y_med', 'online y, median (px)', 1], ['coverage', 'coverage', 3], ['n_frames', 'frames', 0]];
+
+let M = null;                 // /api/meta
+let state = null;             // annotations, canvas coordinates
+const S = { d: 0, t: 1, view: 'session', ch: 'b', gain: 1, gamma: 0.5, auto: false, tool: 'select', x: 'trial',
+  useRange: false, first: 1, last: 1 };
+const view = { k: 1, tx: 0, ty: 0, auto: true };   // image -> screen: x * k + tx; auto: still fitted to the window
+let sel = -1;                 // selected ROI of the current path
+let drawing = null;           // {kind, pts, free}
+let drag = null;              // {type: 'pan'|'vertex'|'move'|'draw', ...}
+let cursor = null;            // image coordinates under the mouse
+let rev = 0;                  // bumps when the session image may change
+const undoStack = [];
+let saveTimer = null, saveSeq = 0;
+const images = new Map();     // key -> {data: Float32Array (channels x pixels), c, n} | Promise
+const pix = [];               // per path: {idx: Uint32Array of imaged canvas pixels, map: Int32Array canvas pixel -> index or -1}
+const traces = new Map();     // 'path|trial' -> motion traces | Promise
+const coverage = new Map();   // 'path|rev' -> Uint8Array per imaged pixel (255 = imaged in every trial of the session image) | Promise
+let shade = true;             // dim the session image where not every trial was imaged
+let showRois = true;
+
+const P = () => M.paths[S.d];
+const rois = () => state.paths[S.d].rois;
+const fmt = (v, nd) => (v == null || !isFinite(v) ? '–' : (+v).toFixed(nd == null ? 2 : nd));
+
+// ---------------------------------------------------------------- loading
+async function getJSON(url, opts) {
+  const r = await fetch(url, opts);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function setStatus(text, err) { const s = $('status'); s.textContent = text; s.title = text; s.classList.toggle('err', !!err); }
+
+function imageKey(kind, t) {
+  if (kind === 'trial') return `${S.d}|trial|${t || S.t}`;
+  if (S.useRange) return `${S.d}|range|${S.first}|${S.last}|${rev}`;
+  return `${S.d}|session|${rev}`;
+}
+function imageURL(kind, t) {
+  const base = `/api/image?path=${S.d + 1}`;
+  if (kind === 'trial') return `${base}&kind=trial&trial=${t || S.t}`;
+  if (S.useRange) return `${base}&kind=range&first=${S.first}&last=${S.last}`;
+  return `${base}&kind=session`;
+}
+function getImage(kind, t, quiet) {
+  const key = imageKey(kind, t);
+  const have = images.get(key);
+  if (have && !(have instanceof Promise)) return have;
+  if (!have) {
+    const p = fetch(imageURL(kind, t)).then(async (r) => {
+      if (!r.ok) throw new Error((await r.json()).error || r.statusText);
+      const [c, n] = r.headers.get('X-Shape').split(',').map(Number);
+      const im = { data: new Float32Array(await r.arrayBuffer()), c, n };
+      images.set(key, im);
+      if (images.size > 120) images.delete(images.keys().next().value);
+      if (!quiet) paint();
+      return im;
+    }).catch((e) => { images.delete(key); if (!quiet) setStatus(String(e.message || e), true); });
+    images.set(key, p);
+  }
+  return null;
+}
+function getCoverage() {
+  const key = `${S.d}|${rev}`, have = coverage.get(key);
+  if (have && !(have instanceof Promise)) return have;
+  if (!have) {
+    coverage.set(key, fetch(`/api/coverage?path=${S.d + 1}`).then(async (r) => {
+      if (!r.ok) throw new Error('no coverage');
+      coverage.set(key, new Uint8Array(await r.arrayBuffer()));
+      if (coverage.size > 12) coverage.delete(coverage.keys().next().value);
+      offKey = ''; paint();
+    }).catch(() => coverage.set(key, new Uint8Array(0))));
+  }
+  return null;
+}
+function prefetch() {          // the neighbours, so that stepping through trials does not wait
+  for (const t of [S.t + 1, S.t - 1, S.t + 2]) if (t >= 1 && t <= M.n_trials) getImage('trial', t, true);
+}
+async function loadPixels() {
+  for (let d = 0; d < M.paths.length; d++) {
+    const r = await fetch(`/api/pixels?path=${d + 1}`);
+    if (!r.ok) throw new Error('could not read the imaged pixels');
+    const idx = new Uint32Array(await r.arrayBuffer());
+    const map = new Int32Array(M.paths[d].rows * M.paths[d].cols).fill(-1);
+    for (let i = 0; i < idx.length; i++) map[idx[i]] = i;
+    pix.push({ idx, map });
+  }
+}
+
+// ------------------------------------------------------------- rendering
+const off = document.createElement('canvas');
+function percentile(data, start, n, q) {
+  const step = Math.max(1, Math.floor(n / 60000));
+  const v = [];
+  for (let i = 0; i < n; i += step) { const x = data[start + i]; if (x > 0 && isFinite(x)) v.push(x); }
+  if (!v.length) return 1;
+  v.sort((a, b) => a - b);
+  return v[Math.min(v.length - 1, Math.floor(q * v.length))];
+}
+const NAN_PIXEL = 0xff30201b;            // not imaged: dark blue-grey (little-endian ABGR)
+function renderOff() {
+  const p = P(), w = p.cols, h = p.rows, px = pix[S.d].idx, n = px.length;
+  if (off.width !== w || off.height !== h) { off.width = w; off.height = h; }
+  const need = S.view === 'session' ? ['session'] : S.view === 'trial' ? ['trial'] : ['trial', 'session'];
+  const got = need.map((k) => getImage(k));
+  if (got.some((g) => !g)) return false;
+  const ctx = off.getContext('2d');
+  const out = ctx.createImageData(w, h);
+  const buf = new Uint32Array(out.data.buffer);
+  buf.fill(NAN_PIXEL);
+  const c0 = S.ch === 'b' ? 0 : Math.min(p.channels, +S.ch) - 1;
+  const c1 = S.ch === 'b' && p.channels > 1 ? 1 : -1;
+  if (S.view === 'ratio') {
+    const a = got[0].data, b = got[1].data, o0 = c0 * n, o1 = c1 * n;
+    for (let i = 0; i < n; i++) {
+      const x = c1 < 0 ? a[o0 + i] : a[o0 + i] + a[o1 + i];
+      const y = c1 < 0 ? b[o0 + i] : b[o0 + i] + b[o1 + i];
+      if (!(y > 0) || x !== x) continue;
+      let r = Math.log2((x > 1e-6 ? x : 1e-6) / y) * S.gain;
+      r = r > 1 ? 1 : r < -1 ? -1 : r;
+      const m = 1 - Math.abs(r);
+      const R = r < 0 ? 42 + 213 * m : 227 + 28 * m, G = r < 0 ? 120 + 135 * m : 73 + 182 * m, B = r < 0 ? 214 + 41 * m : 72 + 183 * m;
+      buf[px[i]] = 0xff000000 | (B << 16) | (G << 8) | R;
+    }
+  } else {
+    const im = got[0].data, o0 = c0 * n, o1 = c1 * n;
+    const lut = new Uint8Array(1025);
+    for (let i = 0; i <= 1024; i++) lut[i] = Math.round(255 * Math.pow(i / 1024, S.gamma));
+    const s0 = 1024 * S.gain / (S.auto ? percentile(im, o0, n, 0.995) : (p.scale[c0] || 1));
+    const s1 = c1 < 0 ? 0 : 1024 * S.gain / (S.auto ? percentile(im, o1, n, 0.995) : (p.scale[c1] || 1));
+    for (let i = 0; i < n; i++) {
+      const v0 = im[o0 + i];
+      let k = v0 * s0; k = k > 1024 ? 1024 : k > 0 ? k | 0 : 0;
+      if (c1 < 0) {
+        if (v0 !== v0) continue;
+        const g = lut[k];
+        buf[px[i]] = 0xff000000 | (g << 16) | (g << 8) | g;
+      } else {
+        const v1 = im[o1 + i];
+        if (v0 !== v0 && v1 !== v1) continue;
+        let k1 = v1 * s1; k1 = k1 > 1024 ? 1024 : k1 > 0 ? k1 | 0 : 0;
+        const r = lut[k], g = lut[k1];
+        buf[px[i]] = 0xff000000 | (g << 16) | (g << 8) | r;
+      }
+    }
+  }
+  if (shade && S.view === 'session' && !S.useRange) {     // pixels some trials missed: towards the not-imaged colour
+    const cov = getCoverage();
+    if (cov && cov.length === n) for (let i = 0; i < n; i++) {
+      if (cov[i] === 255) continue;
+      const v = buf[px[i]], R = v & 255, G = (v >> 8) & 255, B = (v >> 16) & 255;
+      buf[px[i]] = 0xff000000 | (((B + 0x30 * 2) / 3) << 16) | (((G + 0x20 * 2) / 3) << 8) | ((R + 0x1b * 2) / 3);
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+  return true;
+}
+let offKey = '';
+function paint() {
+  if (!M) return;
+  const cv = $('cv'), box = $('stage').getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const W = Math.max(50, Math.round(box.width)), H = Math.max(50, Math.round(box.height));
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#121211'; ctx.fillRect(0, 0, W, H);
+  const key = [imageKey('trial'), imageKey('session'), S.view, S.ch, S.gain, S.gamma, S.auto, shade].join('/');
+  let ok = true;
+  if (key !== offKey) { ok = renderOff(); offKey = ok ? key : ''; }
+  if (ok) {
+    ctx.imageSmoothingEnabled = view.k < 1;
+    ctx.setTransform(dpr * view.k, 0, 0, dpr * view.k, dpr * view.tx, dpr * view.ty);
+    ctx.drawImage(off, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  } else {
+    ctx.fillStyle = '#c3c2b7'; ctx.font = '13px system-ui'; ctx.fillText('loading image…', 12, 22);
+  }
+  drawRois(ctx);
+  const p = P();
+  const what = S.view === 'session'
+    ? (S.useRange ? `session image, trials ${S.first} to ${S.last}` : 'session image')
+    : `trial ${S.t}` + (S.view === 'ratio' ? ' relative to the session image' : '');
+  $('viewtag').textContent = `path ${p.path} · ${what}` + (showRois ? '' : ' · ROIs hidden (H)');
+}
+const toScreen = (pt) => [pt[0] * view.k + view.tx, pt[1] * view.k + view.ty];
+function drawRois(ctx) {
+  const list = showRois ? rois() : [];
+  ctx.lineJoin = 'round';
+  list.forEach((r, i) => {
+    const col = css(KIND_COLOR[r.kind]);
+    ctx.beginPath();
+    r.points.forEach((pt, j) => { const [x, y] = toScreen(pt); if (j) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+    ctx.closePath();
+    ctx.globalAlpha = r.kind === 'exclude' ? 0.28 : 0.10; ctx.fillStyle = col; ctx.fill();
+    ctx.globalAlpha = 1; ctx.lineWidth = i === sel ? 2.5 : 1.6; ctx.strokeStyle = col;
+    if (r.kind === 'exclude') ctx.setLineDash([6, 4]);
+    ctx.stroke(); ctx.setLineDash([]);
+    const top = r.points.reduce((a, b) => (b[1] < a[1] ? b : a));
+    const [lx, ly] = toScreen(top);
+    ctx.font = '600 12px system-ui'; ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,.75)';
+    ctx.strokeText(r.label, lx + 4, ly - 5); ctx.fillStyle = col; ctx.fillText(r.label, lx + 4, ly - 5);
+    if (i === sel && S.tool === 'select') {
+      r.points.forEach((pt) => { const [x, y] = toScreen(pt); ctx.fillStyle = '#fff'; ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+        ctx.fillRect(x - 3.5, y - 3.5, 7, 7); ctx.strokeRect(x - 3.5, y - 3.5, 7, 7); });
+    }
+  });
+  if (drawing && drawing.pts.length) {
+    const col = css(KIND_COLOR[drawing.kind]);
+    ctx.beginPath();
+    drawing.pts.forEach((pt, j) => { const [x, y] = toScreen(pt); if (j) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+    if (cursor && !drawing.free) { const [x, y] = toScreen(cursor); ctx.lineTo(x, y); }
+    ctx.lineWidth = 1.8; ctx.strokeStyle = col; ctx.stroke();
+    const [fx, fy] = toScreen(drawing.pts[0]);
+    ctx.beginPath(); ctx.arc(fx, fy, 5, 0, 2 * Math.PI); ctx.fillStyle = '#fff'; ctx.fill(); ctx.stroke();
+  }
+}
+function fitView() {
+  const p = P(), box = $('stage').getBoundingClientRect();
+  view.auto = true;
+  if (box.width < 20 || box.height < 20) return;          // not laid out yet: fitted on the first resize
+  view.k = Math.min(box.width / p.cols, box.height / p.rows) * 0.98;
+  view.tx = (box.width - p.cols * view.k) / 2; view.ty = (box.height - p.rows * view.k) / 2;
+  paint();
+}
+
+// ------------------------------------------------------- state and saving
+function mutate(fn) {
+  undoStack.push(JSON.stringify(state)); if (undoStack.length > 80) undoStack.shift();
+  $('undo').disabled = false;
+  fn();
+  changed();
+}
+function changed() {
+  rev++;
+  setStatus('saving…');
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(save, 350);
+  renderRois(); renderTrial(); renderMarks(); paint(); drawTimeline();
+}
+async function save() {
+  const seq = ++saveSeq;
+  try {
+    const r = await getJSON('/api/state', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state }) });
+    if (seq !== saveSeq) return;             // a newer change is on its way
+    r.soma.forEach((s, d) => { M.paths[d].soma = s; });
+    // labels may have been made unique or fitted to their kind
+    r.state.paths.forEach((pp, d) => pp.rois.forEach((roi, i) => { if (state.paths[d].rois[i]) state.paths[d].rois[i].label = roi.label; }));
+    setStatus(`saved ${r.saved} · ${r.file}`);
+    renderRois(); drawTimeline(); renderTrial();
+  } catch (e) { setStatus(`not saved: ${e.message || e}`, true); }
+}
+function undo() {
+  if (!undoStack.length) return;
+  state = JSON.parse(undoStack.pop());
+  $('undo').disabled = !undoStack.length; sel = -1; drawing = null;
+  changed();
+}
+
+// ----------------------------------------------------------------- ROIs
+function nextLabel(kind) {
+  const prefix = { soma: 'soma', roi: 'roi', exclude: 'exclude' }[kind];
+  const taken = new Set();        // of every path: no two ROIs of a session share a label
+  for (const pp of state.paths) for (const r of pp.rois) taken.add(r.label.toLowerCase());
+  let k = 1; while (taken.has(prefix + k)) k++;
+  return prefix + k;
+}
+function finishDrawing() {
+  if (!drawing) return;
+  let pts = drawing.pts;
+  if (drawing.free && pts.length > 240) { const step = Math.ceil(pts.length / 240); pts = pts.filter((_, i) => i % step === 0); }
+  const kind = drawing.kind;
+  drawing = null;
+  if (pts.length < 3) { paint(); setHint(); return; }
+  mutate(() => { rois().push({ kind, label: nextLabel(kind), points: pts.map((q) => [+q[0].toFixed(2), +q[1].toFixed(2)]) }); sel = rois().length - 1; });
+  setHint();
+}
+function inPoly(x, y, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i], [xj, yj] = pts[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function renderRois() {
+  const ul = $('rois'); ul.innerHTML = '';
+  if (!rois().length) { ul.innerHTML = '<li class="empty">none yet: pick a tool above the image and draw</li>'; return; }
+  rois().forEach((r, i) => {
+    const li = document.createElement('li'); if (i === sel) li.className = 'sel';
+    const chip = document.createElement('span'); chip.className = 'chip'; chip.style.background = `var(${KIND_COLOR[r.kind]})`;
+    const kind = document.createElement('select');
+    for (const k of ['soma', 'roi', 'exclude']) { const o = document.createElement('option'); o.value = k; o.textContent = KIND_NAME[k]; o.selected = k === r.kind; kind.appendChild(o); }
+    kind.onchange = () => mutate(() => {
+      const old = r.kind; r.kind = kind.value;
+      if (/^(soma|roi|exclude)\d+$/i.test(r.label) || (old === 'soma' && r.kind !== 'soma')) { r.label = ''; r.label = nextLabel(r.kind); }
+    });
+    const label = document.createElement('input'); label.value = r.label; label.maxLength = 80; label.setAttribute('aria-label', 'label');
+    label.onchange = () => mutate(() => { r.label = label.value.trim() || nextLabel(r.kind); });
+    const del = document.createElement('button'); del.textContent = '×'; del.title = 'Delete'; del.onclick = (e) => { e.stopPropagation(); mutate(() => { rois().splice(i, 1); sel = -1; }); };
+    li.onclick = (e) => { if (e.target === li || e.target === chip) { sel = i; renderRois(); paint(); } };
+    label.onfocus = kind.onfocus = () => { if (sel !== i) { sel = i; paint(); [...ul.children].forEach((c, j) => c.classList.toggle('sel', j === i)); } };
+    li.append(chip, kind, label, del); ul.appendChild(li);
+  });
+}
+function setHint() {
+  const t = S.tool;
+  $('hint').textContent = t === 'select'
+    ? 'drag a ROI or its corners · double click an edge to add a corner, right click a corner to remove it · wheel zooms, drag the background to pan'
+    : `drawing ${t === 'roi' ? 'a ROI' : 'a' + (t === 'exclude' ? 'n ' : ' ') + KIND_NAME[t]}: click corners and finish with a double click or Enter, or hold and drag freehand · Esc cancels · right-drag pans`;
+  $('cv').classList.toggle('select', t === 'select'); $('cv').style.cursor = '';
+}
+function setTool(t) {
+  S.tool = t; drawing = null;
+  [...$('seg-tool').children].forEach((b) => b.classList.toggle('on', b.dataset.v === t));
+  setHint(); paint();
+}
+
+// ---------------------------------------------------------- mouse on image
+function eventPoint(e) {
+  const r = $('cv').getBoundingClientRect();
+  const sx = e.clientX - r.left, sy = e.clientY - r.top;
+  return { sx, sy, x: (sx - view.tx) / view.k, y: (sy - view.ty) / view.k };
+}
+function onDown(e) {
+  const p = eventPoint(e);
+  const spacePan = e.button === 0 && e.altKey;
+  if (e.button === 2 && S.tool === 'select' && sel >= 0 && rois()[sel] && rois()[sel].points.length > 3) {
+    const r = rois()[sel];
+    const k = r.points.findIndex((pt) => { const [x, y] = toScreen(pt); return Math.abs(x - p.sx) <= 6 && Math.abs(y - p.sy) <= 6; });
+    if (k >= 0) { mutate(() => { r.points.splice(k, 1); }); e.preventDefault(); return; }
+  }
+  if (e.button === 1 || e.button === 2 || spacePan) { drag = { type: 'pan', sx: p.sx, sy: p.sy, tx: view.tx, ty: view.ty }; $('cv').classList.add('pan'); e.preventDefault(); return; }
+  if (e.button !== 0) return;
+  if (S.tool !== 'select') {
+    if (!drawing) drawing = { kind: S.tool, pts: [], free: false };
+    drag = { type: 'draw', sx: p.sx, sy: p.sy, n0: drawing.pts.length };
+    return;
+  }
+  const list = rois();
+  if (sel >= 0 && list[sel]) {
+    const k = list[sel].points.findIndex((pt) => { const [x, y] = toScreen(pt); return Math.abs(x - p.sx) <= 6 && Math.abs(y - p.sy) <= 6; });
+    if (k >= 0) { drag = { type: 'vertex', k, before: JSON.stringify(state), moved: false }; return; }
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (inPoly(p.x, p.y, list[i].points)) {
+      sel = i; drag = { type: 'move', x: p.x, y: p.y, before: JSON.stringify(state), moved: false };
+      renderRois(); paint(); return;
+    }
+  }
+  sel = -1; renderRois();
+  drag = { type: 'pan', sx: p.sx, sy: p.sy, tx: view.tx, ty: view.ty }; $('cv').classList.add('pan'); paint();
+}
+function onMove(e) {
+  const p = eventPoint(e);
+  cursor = [p.x, p.y];
+  readout(p);
+  if (!drag) { if (drawing) paint(); else if (S.tool === 'select') hoverCursor(p); return; }
+  if (drag.type === 'pan') { view.tx = drag.tx + p.sx - drag.sx; view.ty = drag.ty + p.sy - drag.sy; view.auto = false; paint(); return; }
+  if (drag.type === 'draw') {
+    if (!drawing.free && Math.hypot(p.sx - drag.sx, p.sy - drag.sy) > 5 && drawing.pts.length === drag.n0) {
+      if (drawing.pts.length === 0) { drawing.free = true; drawing.pts.push([(drag.sx - view.tx) / view.k, (drag.sy - view.ty) / view.k]); }
+    }
+    if (drawing.free) {
+      const last = drawing.pts[drawing.pts.length - 1];
+      if (Math.hypot(p.x - last[0], p.y - last[1]) * view.k >= 3) drawing.pts.push([p.x, p.y]);
+    }
+    paint(); return;
+  }
+  const r = rois()[sel]; if (!r) return;
+  if (drag.type === 'vertex') { r.points[drag.k] = [+p.x.toFixed(2), +p.y.toFixed(2)]; drag.moved = true; }
+  if (drag.type === 'move') {
+    const dx = p.x - drag.x, dy = p.y - drag.y;
+    if (dx || dy) { r.points = r.points.map((q) => [+(q[0] + dx).toFixed(2), +(q[1] + dy).toFixed(2)]); drag.x = p.x; drag.y = p.y; drag.moved = true; }
+  }
+  paint();
+}
+function onUp(e) {
+  if (!drag) return;
+  const d = drag; drag = null; $('cv').classList.remove('pan');
+  const p = eventPoint(e);
+  if (d.type === 'draw' && drawing) {
+    if (drawing.free) { finishDrawing(); return; }
+    if (drawing.pts.length >= 3) {
+      const [fx, fy] = toScreen(drawing.pts[0]);
+      if (Math.hypot(fx - p.sx, fy - p.sy) <= 8) { finishDrawing(); return; }
+    }
+    const last = drawing.pts[drawing.pts.length - 1];
+    if (!last || Math.hypot(last[0] - p.x, last[1] - p.y) * view.k > 2) drawing.pts.push([p.x, p.y]);
+    paint(); return;
+  }
+  if ((d.type === 'vertex' || d.type === 'move') && d.moved) {
+    undoStack.push(d.before); if (undoStack.length > 80) undoStack.shift(); $('undo').disabled = false;
+    changed();
+  }
+}
+function onWheel(e) {
+  e.preventDefault();
+  const p = eventPoint(e);
+  const f = Math.exp(-e.deltaY * 0.0015);
+  const k = Math.max(0.05, Math.min(80, view.k * f));
+  view.tx = p.sx - p.x * k; view.ty = p.sy - p.y * k; view.k = k; view.auto = false;
+  paint();
+}
+function readout(p) {
+  const pd = P(), c = Math.floor(p.x), r = Math.floor(p.y);
+  if (c < 0 || r < 0 || c >= pd.cols || r >= pd.rows) { $('readout').textContent = ''; return; }
+  const im = images.get(imageKey(S.view === 'session' ? 'session' : 'trial'));
+  const j = pix[S.d].map[r * pd.cols + c];
+  let txt = `row ${r}, col ${c}`;
+  if (j < 0) txt += ' · not imaged';
+  else if (im && !(im instanceof Promise)) {
+    const v = [];
+    for (let ch = 0; ch < im.c; ch++) v.push(fmt(im.data[ch * im.n + j], 2));
+    txt += ` · ch ${v.map((x, i) => `${i + 1}: ${x}`).join(', ')} photons/frame`;
+  }
+  $('readout').textContent = txt;
+}
+function hoverCursor(p) {      // what a press here would do, with the Select tool
+  const list = rois(), cv = $('cv');
+  if (sel >= 0 && list[sel] && list[sel].points.some((pt) => { const [x, y] = toScreen(pt); return Math.abs(x - p.sx) <= 6 && Math.abs(y - p.sy) <= 6; })) { cv.style.cursor = 'pointer'; return; }
+  cv.style.cursor = list.some((r) => inPoly(p.x, p.y, r.points)) ? 'move' : '';
+}
+function nearestEdge(p, pts) {  // [index of the edge's first corner, distance in screen px]
+  let best = -1, dist = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const [ax, ay] = toScreen(pts[i]), [bx, by] = toScreen(pts[(i + 1) % pts.length]);
+    const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy || 1;
+    const u = Math.max(0, Math.min(1, ((p.sx - ax) * dx + (p.sy - ay) * dy) / len));
+    const d = Math.hypot(p.sx - ax - u * dx, p.sy - ay - u * dy);
+    if (d < dist) { dist = d; best = i; }
+  }
+  return [best, dist];
+}
+function onDblClick(e) {
+  if (drawing) { e.preventDefault(); finishDrawing(); return; }
+  if (S.tool !== 'select' || sel < 0 || !rois()[sel]) return;
+  const p = eventPoint(e), r = rois()[sel];
+  const [k, d] = nearestEdge(p, r.points);
+  if (k >= 0 && d <= 7) mutate(() => { r.points.splice(k + 1, 0, [+p.x.toFixed(2), +p.y.toFixed(2)]); });
+}
+
+// --------------------------------------------------------------- trials
+const markOf = (t) => state.trials[String(t)];
+const badHere = (t) => { const m = markOf(t); return !!m && m.paths.includes(S.d + 1); };
+function suggestion(t) {
+  const p = P(), i = t - 1, s = p.stats, why = [];
+  if (!p.present[i]) return why;
+  if (p.failed[i]) why.push('registration flag');
+  if (s.match[i] != null && s.match[i] < p.match_thresh) why.push('poor match');
+  const b = Math.min(s.bright_ch1[i] ?? Infinity, s.bright_ch2[i] ?? Infinity);
+  if (b < +$('th-bright').value) why.push('dim');
+  if (s.sharp[i] != null && s.sharp[i] < +$('th-sharp').value) why.push('blurry');
+  if (s.discard[i] != null && s.discard[i] > +$('th-disc').value) why.push('many discarded frames');
+  if (s.motion_sd[i] != null && s.motion_sd[i] > M.motion_sd_flag && !p.failed[i]) why.push('motion');
+  return why;
+}
+function selectTrial(t, keepView) {
+  S.t = Math.max(1, Math.min(M.n_trials, t));
+  if (!keepView && S.view === 'session') setView('trial', true);
+  renderTrial(); paint(); drawTimeline(); prefetch();
+}
+function setMark(paths) {
+  mutate(() => {
+    const key = String(S.t), old = state.trials[key];
+    if (!paths.length) { delete state.trials[key]; return; }
+    state.trials[key] = { paths, reasons: old ? old.reasons : [], note: old ? old.note : '' };
+  });
+}
+function markBoth() { setMark(M.paths.map((p) => p.path)); }
+function markOne() {
+  const m = markOf(S.t), here = S.d + 1;
+  const cur = m ? m.paths.slice() : [];
+  setMark(cur.includes(here) ? cur.filter((x) => x !== here) : cur.concat(here).sort());
+}
+function renderTrial() {
+  const p = P(), i = S.t - 1, m = markOf(S.t);
+  const chunk = p.chunks.findIndex(([a, b]) => S.t >= a && S.t <= b) + 1;
+  const tmin = M.start_min[i];
+  $('trial-title').textContent = `Trial ${S.t} of ${M.n_trials}` + (tmin != null ? ` · ${fmt(tmin, 1)} min` : '')
+    + (p.chunks.length > 1 ? ` · acquisition ${chunk}` : '');
+  const badges = [];
+  if (!p.present[i]) badges.push(['no registration on this path', true]);
+  if (p.failed[i]) badges.push(['flagged by registration: SILo leaves it out', true]);
+  if (m) badges.push([m.paths.length === M.paths.length ? 'marked bad, all paths' : `marked bad, path ${m.paths.join(', ')}`, true]);
+  const why = suggestion(S.t).filter((w) => w !== 'registration flag');
+  if (why.length) badges.push([`suggested: ${why.join(', ')}`, false]);
+  if (S.t === p.anchor) badges.push(['anchor trial', false]);
+  $('badges').innerHTML = badges.map(([b, bad]) => `<span class="badge${bad ? ' bad' : ''}">${b}</span>`).join('');
+  const rows = STAT_ROWS.map(([k, name, nd]) => {
+    const v = p.stats[k][i];
+    const warn = (k === 'match' && v != null && v < p.match_thresh) || (k === 'motion_sd' && v > M.motion_sd_flag);
+    return `<tr${warn ? ' class="warn"' : ''}><td>${name}</td><td>${fmt(v, nd)}</td></tr>`;
+  });
+  if (p.soma && p.soma.ch1) for (const c of Object.keys(p.soma).sort().reverse()) rows.splice(2, 0, `<tr><td>soma brightness, ${c.replace('ch', 'ch ')}</td><td>${fmt(p.soma[c][i], 3)}</td></tr>`);
+  $('stats').innerHTML = rows.join('');
+  $('reasons').innerHTML = '';
+  for (const r of M.reasons) {
+    const b = document.createElement('button'); b.textContent = r; b.disabled = !m; if (m && m.reasons.includes(r)) b.className = 'on';
+    b.onclick = () => mutate(() => { const mm = markOf(S.t); mm.reasons = mm.reasons.includes(r) ? mm.reasons.filter((x) => x !== r) : mm.reasons.concat(r); });
+    $('reasons').appendChild(b);
+  }
+  const note = $('note'); note.disabled = !m; if (document.activeElement !== note) note.value = m ? m.note : '';
+  $('clear').disabled = !m;
+  const n = M.paths[S.d].good.filter((g, j) => g && !badHere(j + 1)).length;
+  $('sessinfo').textContent = S.useRange ? '' : `(${n} of ${M.n_trials} trials in the session image)`;
+  drawMotion();
+}
+function getTraces() {
+  const key = `${S.d}|${S.t}`, have = traces.get(key);
+  if (have && !(have instanceof Promise)) return have;
+  if (!have) {
+    traces.set(key, getJSON(`/api/traces?path=${S.d + 1}&trial=${S.t}`).then((j) => {
+      traces.set(key, j); if (traces.size > 200) traces.delete(traces.keys().next().value);
+      if (key === `${S.d}|${S.t}`) drawMotion();
+    }).catch(() => traces.delete(key)));
+  }
+  return null;
+}
+function drawMotion() {         // the selected trial's registration motion over time
+  const cv = $('mot'), dpr = window.devicePixelRatio || 1, W = cv.clientWidth || 300, H = 92;
+  if (cv.width !== Math.round(W * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  const tr = P().present[S.t - 1] ? getTraces() : null;
+  ctx.font = '11px system-ui'; ctx.textBaseline = 'middle'; ctx.fillStyle = css('--text-muted');
+  if (!tr || !tr.motion_r || !tr.motion_r.length) { ctx.fillText(P().present[S.t - 1] ? 'loading…' : 'no registration', 4, H / 2); return; }
+  const series = [[tr.motion_r, '--match', 'rows'], [tr.motion_c, '--motion', 'columns']];
+  let lo = 0, hi = 0;
+  for (const [v] of series) for (const x of v) if (x != null) { if (x < lo) lo = x; if (x > hi) hi = x; }
+  const pad = Math.max(0.5, (hi - lo) * 0.08); lo -= pad; hi += pad;
+  const left = 4, right = 34, top = 14, bot = 14, n = tr.motion_r.length;
+  const X = (i) => left + (i / Math.max(1, n - 1)) * (W - left - right), Y = (v) => top + (1 - (v - lo) / (hi - lo)) * (H - top - bot);
+  ctx.strokeStyle = css('--grid'); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(left, Y(0)); ctx.lineTo(W - right, Y(0)); ctx.stroke();
+  for (const [v, c] of series) {
+    ctx.strokeStyle = css(c); ctx.lineWidth = 1.2; ctx.beginPath(); let pen = false;
+    v.forEach((y, i) => { if (y == null) { pen = false; return; } if (pen) ctx.lineTo(X(i), Y(y)); else ctx.moveTo(X(i), Y(y)); pen = true; });
+    ctx.stroke();
+  }
+  ctx.fillStyle = css('--text-muted'); ctx.textAlign = 'left';
+  ctx.fillText(fmt(hi - pad, 1), W - right + 4, Y(hi - pad)); ctx.fillText(fmt(lo + pad, 1), W - right + 4, Y(lo + pad));
+  ctx.fillText(`0 to ${fmt(n / (tr.align_hz || 80), 0)} s`, left, H - 6);
+  series.forEach(([, c, nm], k) => { ctx.fillStyle = css(c); ctx.fillRect(left + k * 58, 3, 8, 8); ctx.fillStyle = css('--text-muted'); ctx.fillText(nm, left + 12 + k * 58, 8); });
+}
+function renderMarks() {
+  const keys = Object.keys(state.trials).map(Number).sort((a, b) => a - b);
+  $('marks-title').textContent = `Marked trials (${keys.length})`;
+  $('marks').innerHTML = keys.length ? '' : '<li class="empty">none</li>';
+  for (const t of keys) {
+    const m = state.trials[String(t)], li = document.createElement('li');
+    li.textContent = `trial ${t} · ${m.paths.length === M.paths.length ? 'all paths' : 'path ' + m.paths.join(', ')}`
+      + (m.reasons.length ? ` · ${m.reasons.join(', ')}` : '') + (m.note ? ` · ${m.note}` : '');
+    li.onclick = () => selectTrial(t);
+    $('marks').appendChild(li);
+  }
+}
+function nextSuggested() {
+  for (let k = 1; k <= M.n_trials; k++) {
+    const t = ((S.t - 1 + k) % M.n_trials) + 1;
+    if (suggestion(t).length && !markOf(t)) { selectTrial(t); return; }
+  }
+}
+function stepChunk(dir) {
+  const ch = P().chunks, i = ch.findIndex(([a, b]) => S.t >= a && S.t <= b);
+  const j = Math.max(0, Math.min(ch.length - 1, i + dir));
+  selectTrial(ch[j][0]);
+}
+
+// -------------------------------------------------------------- timeline
+let tlGeom = null;
+function timelineRows() {
+  const p = P(), s = p.stats;
+  const rows = [
+    { name: 'brightness', series: [['ch 1', s.bright_ch1, '--ch1'], ['ch 2', s.bright_ch2, '--ch2']], ref: 1 },
+  ];
+  if (p.soma && p.soma.ch1) rows.push({ name: 'soma brightness', series: [['ch 1', p.soma.ch1, '--ch1'], ['ch 2', p.soma.ch2 || [], '--ch2']], ref: 1 });
+  rows.push({ name: 'match to session', series: [['match', s.match, '--match']], line: p.match_thresh });
+  rows.push({ name: 'sharpness', series: [['sharpness', s.sharp, '--sharp']], ref: 1 });
+  rows.push({ name: 'motion SD (px)', series: [['motion SD', s.motion_sd, '--motion']], line: M.motion_sd_flag, zero: true });
+  rows.push({ name: 'discarded frames', series: [['discarded', s.discard, '--discard']], zero: true });
+  rows.push({ name: 'online z', series: [['z', s.z_med, '--z']] });
+  return rows.filter((r) => r.series.some(([, v]) => v.some((x) => x != null)));
+}
+function drawTimeline() {
+  if (!M) return;
+  const cv = $('tl'), dpr = window.devicePixelRatio || 1, rows = timelineRows();
+  const W = Math.max(300, $('tlwrap').clientWidth), rowH = 58, top = 14, H = top + rows.length * rowH + 22;
+  cv.style.height = H + 'px';
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  const p = P(), n = M.n_trials, left = 118, right = 44, pw = W - left - right;
+  const hasTime = S.x === 'time' && M.start_min.some((v) => v != null);
+  const xs = hasTime ? M.start_min.map((v, i) => (v == null ? i : v)) : M.start_min.map((_, i) => i + 1);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), span = (x1 - x0) || 1, pad = span / Math.max(2 * (n - 1), 40);
+  const X = (v) => left + ((v - x0 + pad) / (span + 2 * pad)) * pw;
+  const half = Math.max(1.5, pw / (n + 1) / 2);
+  const ink2 = css('--text-secondary'), grid = css('--grid'), muted = css('--text-muted');
+  ctx.font = '11.5px system-ui'; ctx.textBaseline = 'middle';
+  // bands across all rows: chunks, flags, marks
+  const y0 = top, y1 = top + rows.length * rowH;
+  p.chunks.forEach(([a, b], i) => { if (i % 2) { ctx.fillStyle = css('--band'); ctx.globalAlpha = 0.5; ctx.fillRect(X(xs[a - 1]) - half, y0, X(xs[b - 1]) - X(xs[a - 1]) + 2 * half, y1 - y0); ctx.globalAlpha = 1; } });
+  for (let t = 1; t <= n; t++) {
+    const bad = badHere(t), flag = p.failed[t - 1] || !p.present[t - 1];
+    if (!bad && !flag) continue;
+    ctx.fillStyle = bad ? css('--bad') : css('--flag'); ctx.globalAlpha = bad ? 0.26 : 0.22;
+    ctx.fillRect(X(xs[t - 1]) - half, y0, 2 * half, y1 - y0); ctx.globalAlpha = 1;
+  }
+  rows.forEach((row, ri) => {
+    const ry = top + ri * rowH, ph = rowH - 14;
+    let lo = Infinity, hi = -Infinity;
+    for (const [, v] of row.series) for (const x of v) if (x != null) { lo = Math.min(lo, x); hi = Math.max(hi, x); }
+    if (row.line != null) { lo = Math.min(lo, row.line); hi = Math.max(hi, row.line); }
+    if (row.ref != null) { lo = Math.min(lo, row.ref); hi = Math.max(hi, row.ref); }
+    if (row.zero) lo = Math.min(lo, 0);
+    if (!isFinite(lo)) { lo = 0; hi = 1; }
+    if (hi - lo < 1e-9) { hi += 0.5; lo -= 0.5; }
+    const m = (hi - lo) * 0.08; lo -= m; hi += m;
+    const Y = (v) => ry + 6 + (1 - (v - lo) / (hi - lo)) * ph;
+    ctx.strokeStyle = grid; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(left, ry + rowH - 4.5); ctx.lineTo(left + pw, ry + rowH - 4.5); ctx.stroke();
+    ctx.fillStyle = ink2; ctx.textAlign = 'left'; ctx.fillText(row.name, 6, ry + rowH / 2 - 6);
+    ctx.fillStyle = muted; ctx.textAlign = 'left';
+    ctx.fillText(fmt(hi - m, 2), left + pw + 5, Y(hi - m)); ctx.fillText(fmt(lo + m, 2), left + pw + 5, Y(lo + m));
+    if (row.series.length > 1) row.series.forEach(([nm, , c], k) => { ctx.fillStyle = css(c); ctx.fillRect(6 + k * 46, ry + rowH / 2 + 6, 8, 8); ctx.fillStyle = muted; ctx.fillText(nm, 18 + k * 46, ry + rowH / 2 + 10.5); });
+    for (const v of [row.ref, row.line]) {
+      if (v == null) continue;
+      ctx.strokeStyle = v === row.line ? ink2 : grid; ctx.setLineDash(v === row.line ? [5, 4] : []);
+      ctx.beginPath(); ctx.moveTo(left, Y(v)); ctx.lineTo(left + pw, Y(v)); ctx.stroke(); ctx.setLineDash([]);
+    }
+    for (const [, v, c] of row.series) {
+      ctx.strokeStyle = css(c); ctx.fillStyle = css(c); ctx.lineWidth = 1.5; ctx.beginPath();
+      let pen = false;
+      const breaks = new Set(p.chunks.map(([a]) => a - 1));
+      v.forEach((y, i) => { if (y == null) { pen = false; return; } if (breaks.has(i)) pen = false; if (pen) ctx.lineTo(X(xs[i]), Y(y)); else ctx.moveTo(X(xs[i]), Y(y)); pen = true; });
+      ctx.stroke();
+      if (n <= 400) v.forEach((y, i) => { if (y == null) return; ctx.beginPath(); ctx.arc(X(xs[i]), Y(y), n > 150 ? 1.6 : 2.4, 0, 2 * Math.PI); ctx.fill(); });
+    }
+  });
+  // suggestions, selection, axis
+  for (let t = 1; t <= n; t++) {
+    if (!suggestion(t).length || markOf(t)) continue;
+    const x = X(xs[t - 1]); ctx.fillStyle = css('--motion');
+    ctx.beginPath(); ctx.moveTo(x - 4, 2); ctx.lineTo(x + 4, 2); ctx.lineTo(x, 9); ctx.closePath(); ctx.fill();
+  }
+  const sx = X(xs[S.t - 1]); ctx.strokeStyle = css('--accent'); ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(sx, y0 - 4); ctx.lineTo(sx, y1); ctx.stroke();
+  ctx.fillStyle = muted; ctx.textAlign = 'center';
+  const ticks = Math.min(10, n), stepT = Math.max(1, Math.round(n / ticks));
+  for (let t = 1; t <= n; t += stepT) ctx.fillText(hasTime ? fmt(xs[t - 1], 1) : String(t), X(xs[t - 1]), y1 + 11);
+  ctx.textAlign = 'left'; ctx.fillText(hasTime ? 'min' : 'trial', left + pw + 5, y1 + 11);
+  tlGeom = { xs, X, left, pw, rows, y0, y1 };
+  let nSug = 0, nFlag = 0, nBad = 0;
+  for (let t = 1; t <= n; t++) { if (badHere(t)) nBad++; else if (p.failed[t - 1]) nFlag++; else if (suggestion(t).length) nSug++; }
+  $('counts').textContent = `${nBad} marked bad · ${nFlag} flagged by registration · ${nSug} suggested (▼)`;
+}
+function nearestTrial(e) {
+  const r = $('tl').getBoundingClientRect(), x = e.clientX - r.left;
+  let best = 1, d = Infinity;
+  tlGeom.xs.forEach((v, i) => { const dd = Math.abs(tlGeom.X(v) - x); if (dd < d) { d = dd; best = i + 1; } });
+  return best;
+}
+function tlHover(e) {
+  if (!tlGeom) return;
+  const t = nearestTrial(e), tip = $('tip'), p = P();
+  const lines = [`<b>trial ${t}</b>` + (M.start_min[t - 1] != null ? ` · ${fmt(M.start_min[t - 1], 1)} min` : '')];
+  for (const row of tlGeom.rows) for (const [nm, v, c] of row.series) {
+    lines.push(`<span class="k" style="background:var(${c})"></span>${row.series.length > 1 ? row.name + ', ' + nm : row.name}: ${fmt(v[t - 1], 3)}`);
+  }
+  const why = suggestion(t); if (why.length) lines.push(`suggested: ${why.join(', ')}`);
+  if (badHere(t)) lines.push('marked bad on this path');
+  tip.innerHTML = lines.join('<br>'); tip.style.display = 'block';
+  const r = $('tlwrap').getBoundingClientRect();
+  let x = tlGeom.X(tlGeom.xs[t - 1]) + 12; if (x + tip.offsetWidth > r.width) x -= tip.offsetWidth + 24;
+  tip.style.left = x + 'px'; tip.style.top = Math.max(0, e.clientY - r.top - 20) + 'px';
+}
+
+// ------------------------------------------------------- opening sessions
+const RECENT_KEY = 'giant_annotate_raster_recent';
+const recent = () => { try { return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); } catch (e) { return []; } };
+function pickMsg(text, err) { const m = $('p-msg'); m.textContent = text || ''; m.classList.toggle('err', !!err); }
+function tableRow(t) {
+  const li = document.createElement('li');
+  li.innerHTML = `<span></span><span class="tag${t.annotated ? ' done' : ''}">${t.annotated ? 'annotated' : 'not annotated'}</span>`;
+  li.firstChild.textContent = t.name; li.title = t.path;
+  li.onclick = () => openTable(t.path);
+  return li;
+}
+async function browseTo(dir, find) {
+  pickMsg(find ? 'searching…' : '');
+  try {
+    const b = await getJSON(`/api/browse?dir=${encodeURIComponent(dir || '')}${find ? '&find=1' : ''}`);
+    $('p-dir').value = b.dir; $('p-up').disabled = !b.parent; $('p-up').onclick = () => browseTo(b.parent);
+    const dl = $('p-dirs'); dl.innerHTML = '';
+    if (!b.dirs.length) dl.innerHTML = '<li class="none">no folders</li>';
+    for (const name of b.dirs) { const li = document.createElement('li'); li.textContent = name + '/'; li.onclick = () => browseTo(b.dir.replace(/\/$/, '') + '/' + name); dl.appendChild(li); }
+    const list = find ? b.found : b.tables, tl = $('p-tables'); tl.innerHTML = '';
+    $('p-tlabel').textContent = find ? `trial tables below this folder (${list.length}${b.truncated ? ', search stopped early' : ''})` : 'trial tables here';
+    if (!list.length) tl.innerHTML = `<li class="none">${find ? 'none found' : 'none in this folder: enter a folder, or search below it'}</li>`;
+    for (const t of list) tl.appendChild(tableRow(t));
+    pickMsg('');
+  } catch (e) { pickMsg(e.message || String(e), true); }
+}
+async function flushSave() { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; await save(); } }
+async function openTable(path) {
+  pickMsg('reading the session (a first opening reads every trial; large sessions take a few seconds)…');
+  try {
+    if (M && !M.empty) await flushSave();
+    await getJSON('/api/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ table: path }) });
+    const r = recent().filter((x) => x !== path); r.unshift(path); localStorage.setItem(RECENT_KEY, JSON.stringify(r.slice(0, 8)));
+    location.reload();
+  } catch (e) { pickMsg(e.message || String(e), true); }
+}
+function showPicker() {
+  const hasSession = M && !M.empty;
+  $('picker').hidden = false; $('p-cancel').hidden = !hasSession; $('p-closeSession').hidden = !hasSession;
+  const r = recent(), box = $('p-recent'); box.innerHTML = '';
+  if (r.length) {
+    const h = document.createElement('div'); h.className = 'hint'; h.textContent = 'recently opened'; box.appendChild(h);
+    const ul = document.createElement('ul'); ul.style.maxHeight = '14vh';
+    for (const path of r) { const li = document.createElement('li'); li.textContent = path; li.onclick = () => openTable(path); ul.appendChild(li); }
+    box.appendChild(ul);
+  }
+  browseTo(M ? M.browse : '');
+}
+function wirePicker() {
+  $('open').onclick = showPicker;
+  $('p-cancel').onclick = () => { $('picker').hidden = true; };
+  $('p-go').onclick = () => { const v = $('p-dir').value.trim(); if (/\.h5$/.test(v)) openTable(v); else browseTo(v); };
+  $('p-dir').onkeydown = (e) => { if (e.key === 'Enter') $('p-go').onclick(); e.stopPropagation(); };
+  $('p-find').onclick = () => browseTo($('p-dir').value.trim(), true);
+  $('p-closeSession').onclick = async () => {
+    await flushSave();
+    await getJSON('/api/close', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    location.reload();
+  };
+}
+
+// ------------------------------------------------------------ controls
+function segOn(id, v) { [...$(id).children].forEach((b) => b.classList.toggle('on', b.dataset.v === String(v))); }
+function setView(v, quiet) { S.view = v; segOn('seg-view', v); if (!quiet) { renderTrial(); paint(); } }
+function setChannel(c) { S.ch = c; segOn('seg-ch', c); paint(); }
+function setPath(d) {
+  if (d < 0 || d >= M.paths.length) return;
+  S.d = d; sel = -1; drawing = null; segOn('seg-path', d);
+  $('seg-ch').style.display = P().channels > 1 ? '' : 'none';
+  renderRois(); renderTrial(); fitView(); drawTimeline(); prefetch();
+}
+function onKey(e) {
+  const tag = (e.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'select' || tag === 'textarea') { if (e.key === 'Escape') e.target.blur(); return; }
+  if (!$('picker').hidden) { if (e.key === 'Escape' && M && !M.empty) $('picker').hidden = true; return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { undo(); e.preventDefault(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key;
+  if (drawing) {
+    if (k === 'Enter') { finishDrawing(); e.preventDefault(); return; }
+    if (k === 'Escape') { drawing = null; paint(); return; }
+    if (k === 'Backspace') { drawing.pts.pop(); if (!drawing.pts.length) drawing = null; paint(); e.preventDefault(); return; }
+  }
+  if (k === 'Escape') { setTool('select'); return; }
+  if ((k === 'Delete' || k === 'Backspace') && sel >= 0 && S.tool === 'select') { mutate(() => { rois().splice(sel, 1); sel = -1; }); e.preventDefault(); return; }
+  if (k === 'ArrowLeft') { selectTrial(S.t - 1); e.preventDefault(); return; }
+  if (k === 'ArrowRight') { selectTrial(S.t + 1); e.preventDefault(); return; }
+  if (k === '[') { stepChunk(-1); return; }
+  if (k === ']') { stepChunk(1); return; }
+  const u = k.toLowerCase();
+  if (u === 'n') nextSuggested();
+  else if (u === 'b') { if (e.shiftKey) markOne(); else markBoth(); }
+  else if (u === 'c') { if (markOf(S.t)) setMark([]); }
+  else if (u === 'v') setView(S.view === 'session' ? 'trial' : 'session');
+  else if (u === 'd') setPath((S.d + 1) % M.paths.length);
+  else if (u === 's') setTool('soma');
+  else if (u === 'r') setTool('roi');
+  else if (u === 'x') setTool('exclude');
+  else if (u === 'f') fitView();
+  else if (u === 'h') { showRois = !showRois; paint(); }
+  else if (u === 'o') showPicker();
+  else if (u === 'g') { shade = !shade; paint(); }
+  else if (k === '1' || k === '2') setChannel(k);
+  else if (k === '3') setChannel('b');
+}
+function wire() {
+  $('seg-path').innerHTML = M.paths.map((p, d) => `<button data-v="${d}">Path ${p.path}</button>`).join('');
+  $('seg-path').onclick = (e) => { if (e.target.dataset.v != null) setPath(+e.target.dataset.v); };
+  $('seg-view').onclick = (e) => { const b = e.target.closest('button'); if (b) setView(b.dataset.v); };
+  $('seg-ch').onclick = (e) => { const b = e.target.closest('button'); if (b) setChannel(b.dataset.v); };
+  $('seg-tool').onclick = (e) => { const b = e.target.closest('button'); if (b) setTool(b.dataset.v); };
+  $('seg-x').onclick = (e) => { const b = e.target.closest('button'); if (b) { S.x = b.dataset.v; segOn('seg-x', S.x); drawTimeline(); } };
+  $('gain').oninput = (e) => { S.gain = +e.target.value; paint(); };
+  $('gamma').oninput = (e) => { S.gamma = +e.target.value; paint(); };
+  $('auto').onchange = (e) => { S.auto = e.target.checked; paint(); };
+  $('undo').onclick = undo; $('fit').onclick = fitView;
+  $('prev').onclick = () => selectTrial(S.t - 1); $('next').onclick = () => selectTrial(S.t + 1); $('nextsug').onclick = nextSuggested;
+  $('bad-both').onclick = markBoth; $('bad-one').onclick = markOne; $('clear').onclick = () => { if (markOf(S.t)) setMark([]); };
+  $('note').onchange = (e) => { if (markOf(S.t)) mutate(() => { markOf(S.t).note = e.target.value; }); };
+  const range = () => {
+    S.useRange = $('userange').checked;
+    S.first = Math.max(1, Math.min(M.n_trials, +$('r-first').value || 1));
+    S.last = Math.max(S.first, Math.min(M.n_trials, +$('r-last').value || M.n_trials));
+    renderTrial(); paint();
+  };
+  $('userange').onchange = $('r-first').onchange = $('r-last').onchange = range;
+  for (const id of ['th-bright', 'th-sharp', 'th-disc']) $(id).onchange = () => { renderTrial(); drawTimeline(); };
+  const cv = $('cv');
+  cv.addEventListener('mousedown', onDown); window.addEventListener('mousemove', (e) => { if (drag || e.target === cv) onMove(e); });
+  window.addEventListener('mouseup', onUp); cv.addEventListener('wheel', onWheel, { passive: false });
+  cv.addEventListener('dblclick', onDblClick);
+  cv.addEventListener('contextmenu', (e) => e.preventDefault());
+  cv.addEventListener('mouseleave', () => { cursor = null; $('readout').textContent = ''; if (drawing) paint(); });
+  const tl = $('tl');
+  tl.addEventListener('mousemove', tlHover); tl.addEventListener('mouseleave', () => { $('tip').style.display = 'none'; });
+  tl.addEventListener('click', (e) => { if (tlGeom) selectTrial(nearestTrial(e)); });
+  window.addEventListener('keydown', onKey);
+  window.addEventListener('pagehide', () => {      // a change made in the last moment is still saved
+    if (!saveTimer) return;
+    clearTimeout(saveTimer); saveTimer = null;
+    fetch('/api/state', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state }) });
+  });
+  new ResizeObserver(() => { if (view.auto) fitView(); else paint(); drawTimeline(); }).observe($('stage'));
+  window.addEventListener('resize', drawTimeline);
+}
+async function start() {
+  try {
+    M = await getJSON('/api/meta');
+    wirePicker();
+    if (M.empty) { $('loading').hidden = true; setStatus('no session open'); window.addEventListener('keydown', (e) => e.stopPropagation(), true); showPicker(); return; }
+    state = M.state;
+    document.title = `${M.label} · raster annotator`;
+    $('title').textContent = M.label; $('title').title = M.table;
+    $('r-last').value = M.n_trials; S.last = M.n_trials; $('r-first').max = $('r-last').max = M.n_trials;
+    S.t = M.paths[0].anchor;
+    await loadPixels();
+    $('loading').hidden = true; $('main').hidden = false;
+    wire();
+    segOn('seg-view', S.view); segOn('seg-ch', S.ch); segOn('seg-x', S.x); setTool('select'); renderMarks();
+    setPath(0); prefetch();
+    setStatus(M.had_file ? `opened ${M.file}` : `nothing saved yet · ${M.file}`);
+  } catch (e) { $('loading').textContent = `Could not load the session: ${e.message || e}`; setStatus('error', true); }
+}
+start();
+</script>
+</body>
+</html>

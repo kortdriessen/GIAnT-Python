@@ -307,6 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_silo_commands(subparsers)
     add_spine_commands(subparsers)
     _add_view_command(subparsers)
+    _add_annotate_raster_command(subparsers)
     _add_export_f0_command(subparsers)
     _add_export_f0_injected_command(subparsers)
     _add_export_f0_layout_command(subparsers)
@@ -389,6 +390,27 @@ def _add_view_command(subparsers) -> None:
 def _cmd_view(args: argparse.Namespace) -> int:
     """Handle ``giant view``."""
     from .viewer.server import serve
+
+    return serve(args)
+
+
+def _add_annotate_raster_command(subparsers) -> None:
+    """``giant annotate-raster``: ROIs and trial marks of a raster session."""
+    from .annotator.server import add_arguments
+
+    annotate = subparsers.add_parser(
+        "annotate-raster",
+        help="Draw soma ROIs, plain ROIs and exclusion zones and mark bad "
+        "trials of a registered raster session in the browser, on images "
+        "of the whole session; writes the annotations.h5 that giant silo "
+        "reads.",
+    )
+    add_arguments(annotate)
+
+
+def _cmd_annotate_raster(args: argparse.Namespace) -> int:
+    """Handle ``giant annotate-raster``."""
+    from .annotator.server import serve
 
     return serve(args)
 
@@ -608,6 +630,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "annotate": _cmd_annotate,
         "extract": _cmd_extract,
         "view": _cmd_view,
+        "annotate-raster": _cmd_annotate_raster,
         "export-f0": _cmd_export_f0,
         "export-f0-injected": _cmd_export_f0_injected,
         "export-f0-layout": _cmd_export_f0_layout,

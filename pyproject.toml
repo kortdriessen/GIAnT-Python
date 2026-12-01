@@ -52,9 +52,14 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # Bundle the default point-spread-function template used by the BandSILo
-# (band-scan) source-extraction backend, and the pages of `giant view` and
-# `giant spine view`.
-giant_python = ["assets/psfs/*.tif", "viewer/page.html", "spine/view/page.html"]
+# (band-scan) source-extraction backend, and the pages of `giant view`,
+# `giant spine view` and `giant annotate-raster`.
+giant_python = [
+    "assets/psfs/*.tif",
+    "viewer/page.html",
+    "spine/view/page.html",
+    "annotator/page.html",
+]
 
 [tool.setuptools.dynamic]
 version = {attr = "giant_python.__version__"}
