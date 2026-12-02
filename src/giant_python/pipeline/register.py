@@ -33,6 +33,7 @@ from ..io.hdf5 import write_matlab_value
 from ..io.trial_table import read_trial_table
 from ..models.params import (
     ExecutionInput,
+    ExecutionOptions,
     MultiRoiRegistrationParams,
     RegistrationParamsInput,
     resolve_registration_options,
@@ -100,14 +101,66 @@ def output_names(
     )
 
 
+#: CPU threads of each process when several share a CUDA device (reading
+#: and forming the frames; the matching runs on the device)
+GPU_JOB_THREADS = 4
+
+#: Share of a CUDA device's memory that the processes registering at once
+#: take together (the rest is left to the display and other programs)
+GPU_MEMORY_SHARE = 0.85
+
+
+def job_workers(
+    device_type: str, execution: ExecutionOptions, n_jobs: int, n_cpu: int
+) -> tuple:
+    """Processes to register trials in, and the CPU threads of each.
+
+    Parameters
+    ----------
+    device_type : str
+        ``'cpu'`` or ``'cuda'``.
+    execution : ExecutionOptions
+        ``max_workers`` (CPU) and ``gpu_workers`` (CUDA).
+    n_jobs : int
+        Trials to register.
+    n_cpu : int
+        Processors of this machine.
+
+    Returns
+    -------
+    workers : int
+        At least 1, at most ``n_jobs``.
+    threads : int or None
+        None for one process (torch's default).
+    """
+    if device_type == "cpu":
+        workers = max(1, min(execution.max_workers, n_jobs, n_cpu))
+        return workers, (max(1, n_cpu // workers) if workers > 1 else None)
+    workers = max(1, min(execution.gpu_workers, n_jobs))
+    if workers == 1:
+        return 1, None
+    return workers, max(1, min(GPU_JOB_THREADS, n_cpu // workers))
+
+
 def _register_job(job: dict) -> dict:
-    """Register one trial; failures are logged and reported, not raised."""
+    """Register one trial; failures are logged and reported, not raised.
+
+    With ``gpu_fraction`` (several processes on one CUDA device) the
+    process keeps to that share of the device's memory, so that the memory
+    torch holds back for reuse in one process is not missing in another,
+    and gives back what it holds when the trial is done.
+    """
     import torch
 
     from ..registration.multiroi import register_trial
 
     if job["threads"]:
         torch.set_num_threads(job["threads"])
+    fraction = job.get("gpu_fraction")
+    if fraction:
+        torch.cuda.set_per_process_memory_fraction(
+            float(fraction), torch.device(job["device"]).index or 0
+        )
     try:
         res = register_trial(
             job["dat"],
@@ -123,6 +176,36 @@ def _register_job(job: dict) -> dict:
     except Exception as exc:  # reported per trial, as MATLAB continues
         log.exception("registration failed for %s", job["dat"])
         return {"failed": True, "error": repr(exc)}
+    finally:
+        if fraction:
+            torch.cuda.empty_cache()
+
+
+def _retry_alone(jobs: list, results: list) -> list:
+    """Register again, one at a time, the trials that lacked device memory
+    while several shared the device.
+
+    Those are the trials whose registration raised an out-of-memory error
+    and the registered trials without the statistics file they were to get
+    (registration skips the statistics when computing them fails).
+    """
+    from ..registration.stats.io import stats_path
+
+    out = list(results)
+    for i, (job, res) in enumerate(zip(jobs, results)):
+        if res["error"] is not None:
+            again = "out of memory" in res["error"].lower()
+        else:
+            again = (
+                bool(job.get("stats"))
+                and not stats_path(job["movie"]).is_file()
+            )
+        if again:
+            log.info("registering %s again, alone", Path(job["dat"]).name)
+            out[i] = _register_job(
+                {**job, "threads": None, "gpu_fraction": None}
+            )
+    return out
 
 
 def _reusable(movie: Path, adata: Path, settings: dict) -> Optional[bool]:
@@ -272,8 +355,8 @@ def register_multiroi(
         Scientific settings.
     execution : ExecutionOptions, dict or None
         ``device`` selects CPU or CUDA. On the CPU, up to ``max_workers``
-        trials run in parallel processes; on CUDA, trials run one at a time.
-        ``max_trials`` is ignored.
+        trials run in parallel processes; on CUDA, ``gpu_workers`` (one at
+        a time by default). ``max_trials`` is ignored.
     stats : bool
         Also write each registered trial's summary statistics
         (``<stem>_REGSTATS-<hz>Hz.h5`` next to its movie, see
@@ -353,20 +436,21 @@ def register_multiroi(
             where.append((d, t))
     _check_recordings(jobs)
     moco.mkdir(parents=True, exist_ok=True)
-    workers = 1
-    if device.type == "cpu":
-        workers = max(
-            1, min(execution.max_workers, len(jobs), os.cpu_count() or 1)
-        )
-    if workers > 1:
-        for job in jobs:
-            job["threads"] = max(1, (os.cpu_count() or 1) // workers)
+    workers, threads = job_workers(
+        device.type, execution, len(jobs), os.cpu_count() or 1
+    )
+    shared = device.type == "cuda" and workers > 1
+    for job in jobs:
+        job["threads"] = threads
+        job["gpu_fraction"] = GPU_MEMORY_SHARE / workers if shared else None
     results = map_trials(
         _register_job,
         jobs,
         n_workers=workers,
         desc="Registering" if execution.verbose else None,
     )
+    if shared:
+        results = _retry_alone(jobs, results)
     _record(results, where, failed, fn_reg, fn_adata)
     align = params.to_matlab()
     align["nWorkers"] = float(workers)

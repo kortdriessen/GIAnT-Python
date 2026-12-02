@@ -187,6 +187,13 @@ def _add_register_options(parser: argparse.ArgumentParser) -> None:
         help="Parallel trials on the CPU (default: 6).",
     )
     parser.add_argument(
+        "--gpu-workers",
+        type=int,
+        default=ExecutionOptions.gpu_workers,
+        help="Trials registered at once on one CUDA device, each in its "
+        "own process sharing the device's memory (default: 1).",
+    )
+    parser.add_argument(
         "--no-stats",
         dest="stats",
         action="store_false",
@@ -473,6 +480,7 @@ def _cmd_register(args: argparse.Namespace) -> int:
             max_workers=args.max_workers,
             verbose=args.verbose,
             device=args.device,
+            gpu_workers=args.gpu_workers,
         ),
         stats=args.stats,
     )
