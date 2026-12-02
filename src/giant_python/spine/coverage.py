@@ -24,8 +24,6 @@ on the pixels it is read out at.
 
 from __future__ import annotations
 
-import warnings
-
 import numpy as np
 
 from .rois import RoiSet
@@ -114,6 +112,57 @@ def _missing(chans: list) -> np.ndarray:
     return missing
 
 
+def nanpercentile_over_trials(stack: np.ndarray, q: float) -> np.ndarray:
+    """``np.nanpercentile(stack, q, axis=0)``, to the bit, for a stack of
+    images.
+
+    numpy takes the percentile along an axis with NaN one pixel at a time
+    (seconds per call on a field of 500,000 pixels); here the stack is
+    sorted along the trials once (NaN last) and the two neighbours of the
+    percentile are picked per pixel, with numpy's 'linear' interpolation.
+    Where a neighbour is infinite the result is NaN, as numpy's is: its
+    interpolation takes the neighbours' difference first (inf - inf).
+
+    Parameters
+    ----------
+    stack : ndarray of shape (trials, ...)
+    q : float
+        Percentile, 0 to 100.
+
+    Returns
+    -------
+    ndarray of float64, shape ``stack.shape[1:]``
+        NaN where no trial has a value.
+
+    Raises
+    ------
+    ValueError
+        If ``q`` is not within 0 to 100 (as numpy).
+    """
+    if not 0 <= q <= 100:  # also NaN
+        raise ValueError("Percentiles must be in the range [0, 100]")
+    stack = np.asarray(stack, dtype=np.float64)
+    if stack.shape[0] == 0:
+        return np.full(stack.shape[1:], np.nan)
+    flat = np.sort(stack.reshape(stack.shape[0], -1), axis=0)
+    n = np.count_nonzero(~np.isnan(flat), axis=0)
+    virtual = (n - 1) * np.true_divide(q, 100)
+    lo = np.floor(virtual)
+    gamma = virtual - lo
+    lo = np.clip(lo, 0, None).astype(np.intp)
+    hi = np.minimum(lo + 1, np.maximum(n - 1, 0))
+    below = np.take_along_axis(flat, lo[None], axis=0)[0]
+    above = np.take_along_axis(flat, hi[None], axis=0)[0]
+    with np.errstate(invalid="ignore"):
+        # numpy's _lerp, term for term (so NaN at an infinite neighbour too)
+        diff = above - below
+        out = np.where(
+            gamma >= 0.5, above - diff * (1 - gamma), below + diff * gamma
+        )
+    out[n == 0] = np.nan
+    return out.reshape(stack.shape[1:])
+
+
 def _dark(chans: list, missing: np.ndarray, frac: float) -> np.ndarray:
     """Pixels below ``frac`` of their usual level in every channel.
 
@@ -134,9 +183,7 @@ def _dark(chans: list, missing: np.ndarray, frac: float) -> np.ndarray:
     )
     dark = np.ones(shape, bool)
     for c in chans:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN pixels
-            ref = np.nanpercentile(c, 75, axis=0)
+        ref = nanpercentile_over_trials(c, 75)
         with np.errstate(invalid="ignore", divide="ignore"):
             ratio = c / ref[None]
         scale = np.full(shape[0], np.nan)
@@ -147,9 +194,7 @@ def _dark(chans: list, missing: np.ndarray, frac: float) -> np.ndarray:
                 scale[t] = np.percentile(v, 75)
         with np.errstate(invalid="ignore", divide="ignore"):
             rel = c / scale[:, None, None]
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            usual = np.nanpercentile(rel, 75, axis=0)
+        usual = nanpercentile_over_trials(rel, 75)
         with np.errstate(invalid="ignore"):
             dark &= rel < frac * usual[None]
     return dark

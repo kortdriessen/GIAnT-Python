@@ -100,8 +100,14 @@ def baseline_trial_mean(
 ) -> tuple[np.ndarray, int]:
     """Mean of a network baseline file over the kept frames.
 
-    The file is read in blocks of ``chunk`` frames, so a trial never has to
-    fit in memory as float32.
+    The frames are summed in blocks of ``chunk`` frames as float64, so a
+    trial never has to fit in memory in that type. They are read from the
+    file in the stored type and in whole storage chunks along the frames
+    (the network writes 256 frames per chunk): a compressed chunk larger
+    than HDF5's chunk cache is otherwise decompressed again for every block
+    that touches it. Where a storage chunk does not end on a block of
+    ``chunk`` frames, the block's frames are completed from the next read,
+    so the same frames are summed together whatever the storage chunks.
 
     Parameters
     ----------
@@ -110,7 +116,7 @@ def baseline_trial_mean(
     keep : ndarray of bool, shape (frames,)
         Frames to average.
     chunk : int
-        Frames read at once.
+        Frames summed at once.
 
     Returns
     -------
@@ -130,14 +136,26 @@ def baseline_trial_mean(
             )
         total = np.zeros(ds.shape[1:], np.float64)
         count = np.zeros(ds.shape[1:], np.int64)
-        for i0 in range(0, ds.shape[0], chunk):
-            k = keep[i0 : i0 + chunk]
-            if not k.any():
-                continue
-            block = np.asarray(ds[i0 : i0 + k.size], dtype=np.float64)[k]
-            ok = np.isfinite(block)
-            total += np.where(ok, block, 0.0).sum(axis=0)
-            count += ok.sum(axis=0)
+        n = ds.shape[0]
+        depth = ds.chunks[0] if ds.chunks else chunk
+        step = depth * -(-chunk // depth)  # whole storage chunks per read
+        pending = []  # kept frames of the block of `chunk` being filled
+        for j0 in range(0, n, step):
+            j1 = min(n, j0 + step)
+            stored = ds[j0:j1] if keep[j0:j1].any() else None
+            for b0 in range(j0 - j0 % chunk, j1, chunk):
+                b1 = min(n, b0 + chunk)
+                lo, hi = max(b0, j0), min(b1, j1)
+                k = keep[lo:hi]
+                if stored is not None and k.any():
+                    pending.append(stored[lo - j0 : hi - j0][k])
+                if hi < b1 or not pending:  # the next read completes it
+                    continue
+                block = np.asarray(np.concatenate(pending), dtype=np.float64)
+                pending = []
+                ok = np.isfinite(block)
+                total += np.where(ok, block, 0.0).sum(axis=0)
+                count += ok.sum(axis=0)
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = np.where(count > 0, total / np.maximum(count, 1), np.nan)
     return np.ascontiguousarray(mean.T), int(keep.sum())
