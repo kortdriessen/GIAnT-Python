@@ -1208,3 +1208,131 @@ def test_cuda_matches_cpu(recording):
     for (y0, f0), (y1, f1) in zip(*out):
         np.testing.assert_allclose(y0, y1, rtol=1e-9, equal_nan=True)
         np.testing.assert_allclose(f0, f1, rtol=1e-9, equal_nan=True)
+
+
+def test_leading_svd_gives_the_full_svds_leading_components():
+    """The leading components from the Gram matrix are numpy's, up to
+    sign, for wide, tall and rank-deficient data; and the user-ROI trace
+    is the one the full decomposition gives."""
+    from giant_python.extraction.raster import trial_data as td
+
+    rng = np.random.default_rng(0)
+    for shape in ((300, 500), (500, 300), (80, 80)):
+        low = rng.standard_normal((shape[0], 4)) @ rng.standard_normal(
+            (4, shape[1])
+        )
+        x = 5 * low + rng.standard_normal(shape)
+        u, s, vt = td.leading_svd(x, 3)
+        u0, s0, vt0 = np.linalg.svd(x, full_matrices=False)
+        np.testing.assert_allclose(s, s0[:3], rtol=1e-9)
+        np.testing.assert_allclose(
+            (u * s) @ vt, (u0[:, :3] * s0[:3]) @ vt0[:3], atol=1e-8
+        )
+    thin = np.outer(rng.standard_normal(200), rng.standard_normal(300))
+    u, s, vt = td.leading_svd(thin, 3)  # rank 1: falls back to the full SVD
+    np.testing.assert_allclose((u * s) @ vt, thin, atol=1e-9)
+
+    d = (
+        3
+        + rng.standard_normal((400, 600))
+        + np.outer(np.ones(400), np.sin(np.arange(600) / 20))
+    )
+    d[rng.random(d.shape) < 0.05] = np.nan
+    fast = td.roi_svd_trace(d, 0.33)
+    full = td.leading_svd
+    try:
+        td.leading_svd = lambda x, k: tuple(
+            a[..., :k] if i == 0 else a[:k]
+            for i, a in enumerate(np.linalg.svd(x, full_matrices=False))
+        )
+        slow = td.roi_svd_trace(d, 0.33)
+    finally:
+        td.leading_svd = full
+    np.testing.assert_allclose(fast, slow, rtol=1e-7, atol=1e-9)
+
+
+def test_leading_svd_uses_the_full_svd_at_tied_singular_values():
+    """Where two of the leading singular values are equal, the data do not
+    determine how their components split, and an eigensolver may split them
+    otherwise than the SVD: the full SVD's components are returned, exactly,
+    for a tie at the last component asked for and for one among them."""
+    from giant_python.extraction.raster import trial_data as td
+
+    rng = np.random.default_rng(3)
+    q_u, _ = np.linalg.qr(rng.standard_normal((120, 120)))
+    q_v, _ = np.linalg.qr(rng.standard_normal((90, 90)))
+    for values in (
+        [5, 4, 2, 2, 1],
+        [5, 5, 3, 2, 1],
+        [5, 4, 3, 3 * (1 + 1e-9), 1],
+    ):
+        s_true = np.r_[values, 0.5 * rng.random(85)]
+        x = (q_u[:, :90] * s_true) @ q_v.T
+        u, s, vt = td.leading_svd(x, 3)
+        u0, s0, vt0 = np.linalg.svd(x, full_matrices=False)
+        np.testing.assert_array_equal(u, u0[:, :3])
+        np.testing.assert_array_equal(s, s0[:3])
+        np.testing.assert_array_equal(vt, vt0[:3])
+    # clearly separated values still take the fast path (not numpy's bits)
+    x = (q_u[:, :90] * np.r_[5, 4, 3, 2, 1, 0.5 * rng.random(85)]) @ q_v.T
+    u, s, vt = td.leading_svd(x, 3)
+    u0, s0, vt0 = np.linalg.svd(x, full_matrices=False)
+    np.testing.assert_allclose(s, s0[:3], rtol=1e-12)
+    np.testing.assert_allclose(
+        (u * s) @ vt, (u0[:, :3] * s0[:3]) @ vt0[:3], atol=1e-12
+    )
+
+
+def test_leading_svd_and_nansvd_with_no_components():
+    """Zero components give empty arrays of the full SVD's shapes, also for
+    data large enough for the Gram-matrix path."""
+    from giant_python.extraction.raster import trial_data as td
+
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((100, 150))
+    u, s, vt = td.leading_svd(x, 0)
+    assert u.shape == (100, 0) and s.shape == (0,) and vt.shape == (0, 150)
+    d = x.copy()
+    d[rng.random(d.shape) < 0.05] = np.nan
+    u, s, v, _ = td.nansvd(d, 0, 10, 0.33)
+    assert u.shape == (100, 0) and s.shape == (0,) and v.shape == (150, 0)
+
+
+def test_leading_svd_accuracy_over_conditioning_and_types():
+    """From well-conditioned data down to a third singular value 1e-6 of
+    the first, the three leading components reconstruct what the full
+    SVD's do, to 1e-10 of the largest singular value (1e-13 while the third
+    is at least 1e-3 of the first), and the singular values agree ten times
+    less closely; below 1e-7 and for float32 data the full SVD is used, so
+    the result is numpy's exactly."""
+    from giant_python.extraction.raster import trial_data as td
+
+    rng = np.random.default_rng(7)
+    q_u, _ = np.linalg.qr(rng.standard_normal((400, 400)))
+    q_v, _ = np.linalg.qr(rng.standard_normal((300, 300)))
+
+    def data(third):
+        """400 x 300 with singular values 1, 3 * third, third, then less."""
+        tail = third * 0.5 * rng.random(297)
+        s_true = np.r_[1.0, min(0.7, 3 * third), third, tail]
+        return (q_u[:, :300] * np.sort(s_true)[::-1]) @ q_v.T
+
+    for third, tol in (
+        (0.2, 1e-14),
+        (1e-3, 1e-13),
+        (1e-5, 1e-11),
+        (1e-6, 1e-10),
+    ):
+        x = data(third)
+        u, s, vt = td.leading_svd(x, 3)
+        u0, s0, vt0 = np.linalg.svd(x, full_matrices=False)
+        err = np.abs((u * s) @ vt - (u0[:, :3] * s0[:3]) @ vt0[:3]).max()
+        assert err <= tol * s0[0], (third, err)
+        np.testing.assert_allclose(s, s0[:3], rtol=0, atol=10 * tol * s0[0])
+    for x in (data(5e-8), data(0.2).astype(np.float32)):
+        u, s, vt = td.leading_svd(x, 3)
+        u0, s0, vt0 = np.linalg.svd(x, full_matrices=False)
+        np.testing.assert_array_equal(u, u0[:, :3])
+        np.testing.assert_array_equal(s, s0[:3])
+        np.testing.assert_array_equal(vt, vt0[:3])
+        assert u.dtype == x.dtype

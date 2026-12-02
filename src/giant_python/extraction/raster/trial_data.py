@@ -1257,6 +1257,71 @@ def finish_pixels(
         )
 
 
+def leading_svd(x: np.ndarray, k: int) -> tuple:
+    """The ``k`` leading singular triplets of ``x``.
+
+    ``numpy.linalg.svd`` computes every component, which for a soma ROI
+    (thousands of pixels by thousands of frames) takes seconds per call,
+    and :func:`nansvd` calls it up to ten times per ROI and channel while
+    using three components. Here the leading eigenvectors of the smaller
+    Gram matrix give the same components (to rounding, and up to their
+    signs, which the callers do not depend on). Where two of the ``k + 1``
+    leading singular values agree to 1e-7 of the largest, the data do not
+    determine how the components split between them, and an eigensolver may
+    split them otherwise than the SVD does; the full SVD is used then, as
+    for a component at the rounding level of the Gram matrix (a singular
+    value under 1e-7 of the largest) and for data that are not float64.
+    The Gram matrix squares the condition number: the reconstruction from
+    the ``k`` components agrees with the full SVD's to about 1e-15 of the
+    largest singular value for well-conditioned data and to about 1e-11
+    where the smallest of the ``k`` is 1e-6 of the largest.
+
+    Parameters
+    ----------
+    x : ndarray of shape (m, n)
+        Finite data (float64 for the Gram-matrix path; :func:`nansvd`
+        passes float64).
+    k : int
+        Components, 0 to ``min(m, n)``.
+
+    Returns
+    -------
+    u : ndarray of shape (m, k)
+    s : ndarray of shape (k,)
+        Descending.
+    vt : ndarray of shape (k, n)
+    """
+    m, n = x.shape
+    if (
+        k < 1
+        or k >= min(m, n)
+        or min(m, n) < 64
+        or np.asarray(x).dtype != np.float64
+    ):
+        # also data of lower precision: the Gram matrix squares the
+        # condition number, and the limits below are those of float64
+        u, s, vt = np.linalg.svd(x, full_matrices=False)
+        return u[:, :k], s[:k], vt[:k]
+    from scipy.linalg import eigh
+
+    small = x.T if m > n else x  # rows: the smaller side
+    r = small.shape[0]
+    # one component more than asked for, to see a tie at the last one
+    w, vec = eigh(small @ small.T, subset_by_index=[r - k - 1, r - 1])
+    s_more = np.sqrt(np.maximum(w[::-1], 0.0))
+    s, vec = s_more[:k], vec[:, ::-1][:, :k]
+    if not np.all(s > s[0] * 1e-7) or np.any(
+        s_more[:-1] - s_more[1:] <= s[0] * 1e-7
+    ):
+        # a component at the rounding level of the Gram matrix, which the
+        # eigenvectors do not resolve; or two (nearly) equal singular
+        # values, whose components the eigenvectors may split otherwise
+        u, s, vt = np.linalg.svd(x, full_matrices=False)
+        return u[:, :k], s[:k], vt[:k]
+    other = (vec.T @ small) / s[:, None]
+    return (other.T, s, vec.T) if m > n else (vec, s, other)
+
+
 def nansvd(
     d: np.ndarray, num_comps: int = 3, max_iter: int = 20, nan_frac=0.3
 ):
@@ -1321,8 +1386,7 @@ def nansvd(
     k = min(num_comps, min(x.shape))
     for _ in range(max_iter):
         x[gaps] = estimate[gaps]
-        uu, ss, vt = np.linalg.svd(x, full_matrices=False)
-        uu, ss, vt = uu[:, :k], ss[:k], vt[:k]
+        uu, ss, vt = leading_svd(x, k)
         if not gaps.any():
             break  # nothing to fill: further iterations change nothing
         estimate = (uu * ss) @ vt
