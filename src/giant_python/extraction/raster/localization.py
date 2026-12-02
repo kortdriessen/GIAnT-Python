@@ -357,6 +357,22 @@ def activity_score(
         sd_u = _robust_scale(imf, last)
     elif not soft:
         sd_u = None
+    sk = _score_maxima(imf, last, params, sd_u)
+    n_obs = (~nans[1:last]).sum(0)
+    return sk / (300.0 + n_obs), sd_u
+
+
+def _score_maxima(
+    imf: np.ndarray,
+    last: int,
+    params: RasterLocalizationParams,
+    sd_u: float | None,
+) -> np.ndarray:
+    """Sum over frames ``1 .. last-1`` of the squared values at the local
+    maxima in space (3x3) and time of a filtered movie (NaN where not
+    observed); with the soft-threshold score, of ``max(0, u - soft_th)^2``.
+    """
+    soft = params.score == "soft_threshold"
     sk = np.zeros(imf.shape[1:], dtype=np.float64)
     block = 128
     with np.errstate(invalid="ignore"):
@@ -374,8 +390,154 @@ def activity_score(
                     is_max, np.maximum(0.0, v / sd_u - params.soft_th), 0.0
                 )
             sk += (v**2).sum(0)
-    n_obs = (~nans[1:last]).sum(0)
-    return sk / (300.0 + n_obs), sd_u
+    return sk
+
+
+def filter_reach(params: RasterLocalizationParams) -> int:
+    """Pixels over which the spatial filters and the 3x3 maximum carry a
+    value: the Gaussian's radius, the surround's, and one."""
+    reach = math.ceil(2 * params.sigma_px)
+    if params.surround:
+        reach += math.ceil(2 * 5 * params.sigma_px)
+    return reach + 1
+
+
+def _block_tiles(valid: np.ndarray, block: int) -> list[tuple]:
+    """Rectangles of the occupied blocks of a ``block`` px grid: joined along
+    rows, rows of equal column extent joined, each shrunk to its valid
+    pixels."""
+    rows, cols = valid.shape
+    rr, cc = np.nonzero(valid)
+    occ = np.zeros((-(-rows // block), -(-cols // block)), bool)
+    occ[rr // block, cc // block] = True
+    open_, tiles = {}, []  # column extent -> first block row of a rectangle
+    for br in range(occ.shape[0] + 1):
+        runs = set()
+        if br < occ.shape[0]:
+            edge = np.diff(np.r_[0, occ[br].astype(np.int8), 0])
+            runs = set(
+                zip(np.flatnonzero(edge == 1), np.flatnonzero(edge == -1))
+            )
+        for run in [k for k in open_ if k not in runs]:
+            tiles.append((open_.pop(run), br, run[0], run[1]))
+        for run in runs:
+            open_.setdefault(run, br)
+    out = []
+    for b0, b1, c0, c1 in tiles:
+        r0, c0 = b0 * block, c0 * block
+        sub = valid[r0 : b1 * block, c0 : c1 * block]
+        r = np.flatnonzero(sub.any(1))
+        c = np.flatnonzero(sub.any(0))
+        out.append((r0 + r[0], r0 + r[-1] + 1, c0 + c[0], c0 + c[-1] + 1))
+    return out
+
+
+def score_tiles(
+    valid: np.ndarray, margin: int, tile_cost: int = 2000
+) -> list[tuple[int, int, int, int]]:
+    """Rectangles ``(r0, r1, c0, c1)`` that together hold every valid pixel
+    once, chosen so that the rectangles grown by ``margin`` cover little
+    area.
+
+    The scan images a few percent of the frame (the ROIs); the filters of
+    :func:`activity_score_tiled` run on each rectangle grown by ``margin``
+    instead of on the whole frame. Of the single bounding box and the
+    tilings of a few block sizes (:func:`_block_tiles`), the one of the
+    least grown area (plus ``tile_cost`` pixels per rectangle, for its
+    overhead) is returned. The result of the score does not depend on the
+    tiling.
+    """
+    rows, cols = valid.shape
+    if not valid.any():
+        return []
+
+    def cost(tiles):
+        area = 0
+        for r0, r1, c0, c1 in tiles:
+            h = min(rows, r1 + margin) - max(0, r0 - margin)
+            w = min(cols, c1 + margin) - max(0, c0 - margin)
+            area += h * w + tile_cost
+        return area
+
+    r = np.flatnonzero(valid.any(1))
+    c = np.flatnonzero(valid.any(0))
+    options = [[(r[0], r[-1] + 1, c[0], c[-1] + 1)]]
+    options += [_block_tiles(valid, block) for block in (16, 32, 64, 128)]
+    best = min(options, key=cost)
+    return [tuple(int(v) for v in t) for t in best]
+
+
+def activity_score_tiled(
+    y: np.ndarray,
+    nan_v: np.ndarray,
+    valid: np.ndarray,
+    params: RasterLocalizationParams,
+) -> np.ndarray:
+    """:func:`activity_score` from the valid pixels alone, the same values.
+
+    ``y`` (frames, valid pixels; in the row-major order of ``valid``) is the
+    Z-scored, high-passed movie at the valid pixels, NaN at ``nan_v``; it may
+    be overwritten. The filter in time runs per pixel, so on the valid pixels
+    only. The filters in space see zeros outside the observed samples and
+    reach ``filter_reach`` pixels, so they run on rectangles around the
+    valid pixels (:func:`score_tiles`) grown by that reach: every value that
+    enters the score is the sum of the same terms in the same order as on
+    the whole frame. For the squared-maxima score (the soft threshold takes
+    its scale from the whole filtered movie).
+
+    Returns
+    -------
+    ndarray of shape (rows, cols)
+        The activity image, 0 outside the valid pixels as
+        :func:`activity_score`'s.
+    """
+    if params.score != "squared_maxima":
+        raise ValueError(
+            "activity_score_tiled is for the squared-maxima score"
+        )
+    tau = params.tau_frames
+    n_t = y.shape[0]
+    rows, cols = valid.shape
+    y = np.ascontiguousarray(y)  # frame by frame in memory, for the filter
+    temporal_filter(y, tau)
+    y[nan_v] = 0
+    last = n_t - math.ceil(1.5 * tau)
+    margin = filter_reach(params)
+    index = np.full(valid.shape, -1, np.int64)  # of a pixel among the valid
+    index[valid] = np.arange(int(valid.sum()))
+    sk = np.zeros(valid.shape, dtype=np.float64)
+    for r0, r1, c0, c1 in score_tiles(valid, margin):
+        a0, a1 = max(0, r0 - margin), min(rows, r1 + margin)
+        b0, b1 = max(0, c0 - margin), min(cols, c1 + margin)
+        sub = index[a0:a1, b0:b1]
+        pr, pc = np.nonzero(sub >= 0)
+        col = sub[pr, pc]
+        crop = np.zeros((n_t, a1 - a0, b1 - b0), np.float32)
+        crop[:, pr, pc] = y[:, col]
+        nans = np.ones(crop.shape, bool)
+        nans[:, pr, pc] = nan_v[:, col]
+        g = gauss_filter(crop, params.sigma_px)
+        del crop
+        if params.surround:
+            imf = g - gauss_filter(g, 5 * params.sigma_px)
+        else:
+            imf = g
+        del g
+        imf[nans] = np.nan
+        del nans
+        # the rectangle and one pixel around it: the 3x3 neighbourhoods of
+        # its pixels (the frame's own border keeps its zero padding)
+        s0, s1 = max(a0, r0 - 1), min(a1, r1 + 1)
+        t0, t1 = max(b0, c0 - 1), min(b1, c1 + 1)
+        part = _score_maxima(
+            imf[:, s0 - a0 : s1 - a0, t0 - b0 : t1 - b0], last, params, None
+        )
+        own = valid[r0:r1, c0:c1]
+        sk[r0:r1, c0:c1][own] = part[r0 - s0 : r1 - s0, c0 - t0 : c1 - t0][own]
+        del imf
+    n_obs = np.zeros(valid.shape, np.int64)
+    n_obs[valid] = (~nan_v[1:last]).sum(0)
+    return sk / (300.0 + n_obs)
 
 
 def _max3x3(stack: np.ndarray) -> np.ndarray:
@@ -489,6 +651,18 @@ def _network_std(
     return std, net_var, vb_sd
 
 
+def _at_pixels(a, n_frames: int, vidx: np.ndarray) -> np.ndarray:
+    """``a`` (frames, rows, cols) at the pixels ``vidx`` (row-major), as a
+    new float32 array (frames, pixels). ``a`` is an array, or an object that
+    reads the pixels from a file (``at_pixels``:
+    :class:`~giant_python.extraction.raster.trial.PixelReader`), so that the
+    whole frames are never in memory."""
+    if hasattr(a, "at_pixels"):
+        return a.at_pixels(vidx)
+    a = np.asarray(a)
+    return np.array(a.reshape(n_frames, -1)[:, vidx], dtype=np.float32)
+
+
 def summary_image(act_im: np.ndarray, valid: np.ndarray) -> np.ndarray:
     """The image SiLo seeds in: scaled, minus its 5x5 NaN-median."""
     s = np.array(act_im, dtype=np.float64)
@@ -528,9 +702,14 @@ def localize_sources(  # noqa: C901
     Parameters
     ----------
     movie : ndarray of shape (frames, rows, cols)
-        The trial's activity channel, NaN where not imaged or discarded.
+        The trial's activity channel, NaN where not imaged or discarded; or
+        an object that holds it at its imaged pixels (``shape``,
+        ``valid_pixels``, ``at_pixels``:
+        :class:`~giant_python.extraction.raster.trial.SparseMovie`).
     var_factor : ndarray of the same shape, optional
-        SLAP2's variance factor (``varFacDS``); ones for raster imaging.
+        SLAP2's variance factor (``varFacDS``); ones for raster imaging. It,
+        ``baseline`` and ``baseline_sd`` may be objects with ``shape`` and
+        ``at_pixels`` (read from a file at the valid pixels only).
     params : RasterLocalizationParams, optional
         Parameters and options (defaults: GIAnT-MATLAB's SLAP2 SiLo).
     baseline : ndarray of the same shape, optional
@@ -548,35 +727,40 @@ def localize_sources(  # noqa: C901
     RasterLocalization
     """
     p = params or RasterLocalizationParams()
-    movie = np.asarray(movie)
-    check_inputs(movie.shape, p, baseline, var_factor, baseline_sd)
-    n_t = movie.shape[0]
+    sparse = hasattr(movie, "valid_pixels")  # the movie at its imaged pixels
+    if not sparse:
+        movie = np.asarray(movie)
+    shape = tuple(movie.shape)
+    check_inputs(shape, p, baseline, var_factor, baseline_sd)
+    n_t = shape[0]
     baseline_window = math.ceil(p.baseline_window_s * p.align_hz)
     denoise_window = math.ceil(p.denoise_window_s * p.align_hz)
-    nans = np.isnan(movie)
-    valid = nans.mean(0) < p.nan_thresh
+    if sparse:
+        valid = movie.valid_pixels(p.nan_thresh)
+    else:
+        valid = np.isnan(movie).mean(0) < p.nan_thresh
     if not valid.any():
         warnings.warn("Recording had no valid pixels; likely too much motion")
-        empty = np.full(movie.shape[1:], np.nan)
+        empty = np.full(shape[1:], np.nan)
         peaks = np.zeros((0, 4)) if find_peaks else None
         return RasterLocalization(empty, empty.copy(), peaks, valid)
 
-    imf = np.array(
-        movie, dtype=np.float32, order="C"
-    )  # reshape must be a view
-    imf[:, ~valid] = np.nan
-    nans = np.isnan(imf)
-    # per-pixel steps on frames x valid pixels (pixels outside are all NaN)
+    # every step up to the filters in space is per pixel: it runs on
+    # frames x valid pixels (the other pixels are NaN throughout)
     vidx = np.flatnonzero(valid.ravel())
-    shape = imf.shape
-    flat = imf.reshape(n_t, -1)
-    y = flat[:, vidx]
+    if sparse:
+        y = movie.at_pixels(vidx)
+    else:
+        y = np.array(movie.reshape(n_t, -1)[:, vidx], dtype=np.float32)
+    # the score on rectangles around the valid pixels has the same values
+    # as the one on whole frames; the soft threshold takes its scale from
+    # the whole filtered movie
+    tiled = p.score == "squared_maxima"
     vf = (
         np.ones(y.shape, np.float32)
         if var_factor is None
-        else np.asarray(var_factor, np.float32).reshape(n_t, -1)[:, vidx]
+        else _at_pixels(var_factor, n_t, vidx)
     )
-    vf = np.array(vf, dtype=np.float32)
     nan_v = np.isnan(y)
     vf[nan_v] = np.nan
 
@@ -592,15 +776,15 @@ def localize_sources(  # noqa: C901
     ims *= vf
 
     if baseline is not None:
-        baseline = np.asarray(baseline)
-        imb = np.array(baseline.reshape(n_t, -1)[:, vidx], dtype=np.float32)
+        imb = _at_pixels(baseline, n_t, vidx)
         imb[nan_v] = np.nan
     else:
         imb = movmedian_nan(ims, baseline_window)
 
     # Vb (floor) and Vk (slope) of the variance-brightness model; MATLAB's
     # percentiles over all pixels see NaN outside the valid ones
-    first = np.flatnonzero((~nans).any(axis=(1, 2)))[:500]
+    seen = np.flatnonzero((~nan_v).any(axis=1))  # frames with a sample
+    first = seen[:500]
     var_im = _nanvar1(ims[first])
     var_im[nan_v.mean(0) > _VAR_NAN_FRAC] = np.nan  # MATLAB: nanFrac > 0.4
     vb = p.vif * matlab_prctile(var_im, 10)
@@ -625,10 +809,7 @@ def localize_sources(  # noqa: C901
     info: dict = {"Vk": vk, "Vb": vb_used, "sd_source": "model"}
     net_var = None
     if use_sd:
-        bsd_v = np.array(
-            np.asarray(baseline_sd).reshape(n_t, -1)[:, vidx],
-            dtype=np.float32,
-        )
+        bsd_v = _at_pixels(baseline_sd, n_t, vidx)
         bsd_v[nan_v] = np.nan
         with np.errstate(invalid="ignore"):
             fb_var = np.fmax(np.float32(0), np.float32(vk) * imb * vf)
@@ -646,11 +827,11 @@ def localize_sources(  # noqa: C901
     if p.null == "bootstrap":
         from .null import NullUnavailable, noise_model
 
-        noise_frames = np.flatnonzero((~nans).any(axis=(1, 2)))[:1000]
+        noise_frames = seen[:1000]
         try:
             noise = noise_model(y, imb, vf_raw, vidx, shape[1:], noise_frames)
         except NullUnavailable as exc:
-            return _left_out(movie.shape[1:], find_peaks, exc)
+            return _left_out(shape[1:], find_peaks, exc)
 
     if not use_sd:
         with np.errstate(invalid="ignore"):
@@ -664,13 +845,20 @@ def localize_sources(  # noqa: C901
             raise ValueError("no positive noise variance without the floor")
         std = np.maximum(std, np.float32(guard))
     y /= std
-    flat[:, vidx] = y
-    del y
     if p.null != "bootstrap":
         del imb, vf, std
-
-    sk, sd_u = activity_score(imf, nans, p)
-    del imf, flat
+    if tiled:
+        sk, sd_u = activity_score_tiled(y, nan_v, valid, p), None
+        del y
+        nans = None
+    else:
+        imf = np.full(shape, np.nan, np.float32)
+        imf.reshape(n_t, -1)[:, vidx] = y
+        del y
+        nans = np.ones(shape, bool)
+        nans.reshape(n_t, -1)[:, vidx] = nan_v
+        sk, sd_u = activity_score(imf, nans, p)
+        del imf
     info["sd_u"] = sd_u
     if p.null == "bootstrap":
         from .null import NullUnavailable, null_calibration
@@ -689,9 +877,10 @@ def localize_sources(  # noqa: C901
                 p,
                 sd_u,
                 noise_var=nv_arg,
+                nan_v=nan_v if tiled else None,
             )
         except NullUnavailable as exc:
-            return _left_out(movie.shape[1:], find_peaks, exc)
+            return _left_out(shape[1:], find_peaks, exc)
         del imb, vf, vf_raw, net_var, nv_arg, std
 
     summary = summary_image(sk, valid)

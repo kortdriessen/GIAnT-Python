@@ -498,6 +498,221 @@ def null_movie(
     return out
 
 
+def _pixel_index(valid: np.ndarray) -> np.ndarray:
+    """Each valid pixel's number among the valid ones (row-major), -1
+    elsewhere."""
+    index = np.full(valid.shape, -1, np.int64)
+    index[valid] = np.arange(int(valid.sum()))
+    return index
+
+
+def _tile_views(valid: np.ndarray, index: np.ndarray, reach: int) -> list:
+    """For rectangles around the valid pixels grown by ``reach``
+    (:func:`~giant_python.extraction.raster.localization.score_tiles`):
+    the grown rectangle's shape, where its valid pixels sit in it and their
+    numbers, and the same for the pixels of the rectangle itself."""
+    from .localization import score_tiles
+
+    rows, cols = valid.shape
+    views = []
+    for r0, r1, c0, c1 in score_tiles(valid, reach):
+        a0, a1 = max(0, r0 - reach), min(rows, r1 + reach)
+        b0, b1 = max(0, c0 - reach), min(cols, c1 + reach)
+        sub = index[a0:a1, b0:b1]
+        pr, pc = np.nonzero(sub >= 0)
+        own = index[r0:r1, c0:c1]
+        qr, qc = np.nonzero(own >= 0)
+        views.append(
+            (
+                (a1 - a0, b1 - b0),
+                (pr, pc, sub[pr, pc]),
+                (qr + r0 - a0, qc + c0 - b0, own[qr, qc]),
+            )
+        )
+    return views
+
+
+def _filter_valid(x: np.ndarray, views: list, kr, kc) -> np.ndarray:
+    """:func:`_filter_rows_cols` of frames that hold ``x`` (frames, valid
+    pixels) at the valid pixels and zeros elsewhere, at the valid pixels:
+    filtered on rectangles around them, the same sums."""
+    out = np.empty(x.shape, np.float32)
+    for shape, (pr, pc, col), (qr, qc, own) in views:
+        crop = np.zeros((x.shape[0],) + shape, np.float32)
+        crop[:, pr, pc] = x[:, col]
+        out[:, own] = _filter_rows_cols(crop, kr, kc)[:, qr, qc]
+    return out
+
+
+def _variance_factor_valid(lam, a, b, h, views, kt, kr, kc):
+    """:func:`_variance_factor` from rates at the valid pixels (frames,
+    valid pixels), at the valid pixels: the same values."""
+    n_t, n_v = lam.shape
+    lo, hi = max(0, a - h), min(n_t, b + h)
+    full = np.zeros((b - a + 2 * h, n_v), np.float32)
+    full[lo - (a - h) : hi - (a - h)] = lam[lo:hi]
+    mixed = _filter_valid(full, views, kr**2, kc**2)
+    n_out = b - a
+    m = np.zeros((n_out, n_v), np.float32)
+    for j, w in enumerate((kt**2)[::-1]):
+        m += np.float32(w) * mixed[j : j + n_out]
+    w2 = float((kt**2).sum() * (kr**2).sum() * (kc**2).sum())
+    own = np.float32(w2) * lam[a:b].astype(np.float32)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        f = np.sqrt(own / m)
+    f[~(m > 0)] = 1.0
+    f[~(own > 0) & (m > 0)] = 0.0
+    return f
+
+
+def _accumulate_component_valid(
+    out, rate, scale_z, views, noise, block, draw_fn
+):
+    """:func:`_accumulate_component` at the valid pixels: ``out``, ``rate``
+    and ``scale_z`` are (frames, valid pixels); the draws are the same, the
+    filters in space run on rectangles around the valid pixels and the
+    filter in time per pixel."""
+    kt, kr, kc = noise["kt"], noise["kr"], noise["kc"]
+    h = (kt.size - 1) // 2
+    n_t, n_v = out.shape
+    drawn = np.zeros((0, n_v), dtype=np.float32)
+    d0 = 0
+    for a in range(0, n_t, block):
+        b = min(n_t, a + block)
+        hi = min(n_t, b + h)
+        start = d0 + drawn.shape[0]
+        if hi > start:
+            fresh = np.asarray(draw_fn(rate[start:hi]), dtype=np.float32)
+            drawn = np.concatenate([drawn, fresh])
+        drop = max(0, a - h - d0)
+        if drop:
+            drawn = drawn[drop:]
+            d0 += drop
+        f = _filter_valid(drawn, views, kr, kc)
+        f = np.concatenate(
+            [
+                np.zeros((max(0, h - a), n_v), np.float32),
+                f,
+                np.zeros((max(0, b + h - n_t), n_v), np.float32),
+            ]
+        )
+        n_out = f.shape[0] - kt.size + 1  # 'valid' in time: frames a .. b-1
+        g = np.zeros((n_out, n_v), np.float32)
+        for j, w in enumerate(kt[::-1]):
+            g += np.float32(w) * f[j : j + n_out]
+        corr = _variance_factor_valid(rate, a, b, h, views, kt, kr, kc)
+        out[a:b] += g * scale_z[a:b] * corr
+
+
+def null_movie_valid(
+    baseline: np.ndarray,
+    var_factor: np.ndarray,
+    std: np.ndarray,
+    nan_v: np.ndarray,
+    valid: np.ndarray,
+    noise: dict,
+    seed: int,
+    block: int = 256,
+    noise_var: np.ndarray | None = None,
+) -> np.ndarray:
+    """:func:`null_movie` at the valid pixels, the same values.
+
+    The draws are made for the valid pixels only in :func:`null_movie` too;
+    its filters in space reach as far as the noise kernels (a pixel or two)
+    and see zeros outside the valid pixels, so they run on rectangles around
+    the valid pixels here, and the filter in time per pixel.
+
+    Parameters
+    ----------
+    baseline, var_factor, std : ndarray of shape (frames, n_valid)
+    nan_v : ndarray of bool, shape (frames, n_valid)
+        Samples not imaged; NaN in the output.
+    valid : ndarray of bool, shape (rows, cols)
+        The valid pixels, in whose row-major order the columns are.
+    noise, seed, block, noise_var
+        As in :func:`null_movie`.
+
+    Returns
+    -------
+    ndarray of float32, shape (frames, n_valid)
+    """
+    rng = np.random.default_rng(seed)
+    kr, kc = noise["kr"], noise["kc"]
+    views = _tile_views(valid, _pixel_index(valid), max(kr.size, kc.size) // 2)
+    out = np.zeros(nan_v.shape, dtype=np.float32)
+
+    def shot(lam):
+        """Compound-Poisson draws around their rate."""
+        return (rng.poisson(lam) - lam).astype(np.float32)
+
+    if noise_var is None:
+        s = noise["q"] * noise["gain"] / noise["W2"]
+        lam_scale = noise["W2"] / (noise["q"] ** 2 * noise["gain"])
+        with np.errstate(invalid="ignore", divide="ignore"):
+            lam_all = (
+                baseline.astype(np.float64) * lam_scale / var_factor
+            ).astype(np.float32)
+            gain_z = (s * var_factor / std).astype(np.float32)
+        lam_all = _fill_unobserved(lam_all)
+        lam_all[~(lam_all > 0)] = 0.0
+        _accumulate_component_valid(
+            out, lam_all, gain_z, views, noise, block, shot
+        )
+        del lam_all, gain_z
+    else:
+        lam_all, gain_z = _build_shot_arrays(
+            baseline, var_factor, std, noise_var, noise, block
+        )
+        if (lam_all > 0).any():
+            _accumulate_component_valid(
+                out, lam_all, gain_z, views, noise, block, shot
+            )
+        del lam_all, gain_z
+        add_all, inv_std = _build_add_arrays(
+            baseline, var_factor, std, noise_var, noise, block
+        )
+        if add_all is not None:
+            inv_w2 = 1.0 / np.sqrt(noise["W2"])
+            _accumulate_component_valid(
+                out,
+                add_all,
+                inv_std,
+                views,
+                noise,
+                block,
+                lambda av: (
+                    rng.standard_normal(av.shape) * np.sqrt(av) * inv_w2
+                ).astype(np.float32),
+            )
+            del add_all, inv_std
+    out[nan_v] = np.nan
+    return out
+
+
+def _edge_valid(nan_v: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Pixels whose 3x3 neighbourhood holds a sample not imaged (or a pixel
+    outside the frame) in more than half the frames, from the valid pixels'
+    samples: the whole-frame filter's values at the valid pixels (True
+    elsewhere)."""
+    from scipy import ndimage
+
+    edge = np.ones(valid.shape, bool)
+    rows_of, cols_of = np.nonzero(valid)
+    for shape, (pr, pc, col), (qr, qc, own) in _tile_views(
+        valid, _pixel_index(valid), 1
+    ):
+        nans = np.ones((nan_v.shape[0],) + shape, bool)
+        nans[:, pr, pc] = nan_v[:, col]
+        part = (
+            ndimage.maximum_filter(
+                nans, size=(1, 3, 3), mode="constant", cval=1
+            ).mean(0)
+            > 0.5
+        )
+        edge[rows_of[own], cols_of[own]] = part[qr, qc]
+    return edge
+
+
 def _brightness_bins(lp: np.ndarray, draws: int):
     """Bins of log brightness, each holding at least ``_MIN_BIN_VALUES``
     null values (pixels x draws) when there are that many in all.
@@ -581,10 +796,15 @@ def _dark_null_values(
     noise_var,
     params,
     sd_u,
+    nan_v=None,
 ):
     """Null scores on nonpositive-baseline pixels, adding cropped draws when
-    needed to reach ``_MIN_BIN_VALUES`` samples."""
-    from .localization import activity_score
+    needed to reach ``_MIN_BIN_VALUES`` samples. With ``nan_v`` (frames x
+    valid pixels) and the squared-maxima score the cropped draws are made
+    and scored at the valid pixels (the same values; ``nans`` not used)."""
+    from .localization import activity_score, activity_score_tiled
+
+    on_valid = nan_v is not None and params.score == "squared_maxima"
 
     vals = [null_ims[k, dark_ok] for k in range(params.null_draws)]
     n_dark = int(dark_ok.sum())
@@ -607,20 +827,39 @@ def _dark_null_values(
         vr, vc = vidx // cols, vidx % cols
         in_c = (vr >= r0) & (vr < r1) & (vc >= c0) & (vc < c1)
         c_vidx = (vr[in_c] - r0) * (c1 - c0) + (vc[in_c] - c0)
-        c_nans = nans[:, r0:r1, c0:c1]
         c_dark = dark_ok[r0:r1, c0:c1]
+        if on_valid:
+            c_valid = np.zeros((r1 - r0, c1 - c0), bool)
+            c_valid.ravel()[c_vidx] = True
+            c_nan_v = nan_v[:, in_c]
+        else:
+            c_nans = nans[:, r0:r1, c0:c1]
         for j in range(extra):
-            z_c = null_movie(
-                baseline[:, in_c],
-                var_factor[:, in_c],
-                std[:, in_c],
-                c_nans,
-                c_vidx,
-                noise,
-                params.null_seed + params.null_draws + j,
-                noise_var=noise_var[:, in_c],
-            )
-            sk_c, _ = activity_score(z_c, c_nans, params, sd_u)
+            seed = params.null_seed + params.null_draws + j
+            if on_valid:
+                z_c = null_movie_valid(
+                    baseline[:, in_c],
+                    var_factor[:, in_c],
+                    std[:, in_c],
+                    c_nan_v,
+                    c_valid,
+                    noise,
+                    seed,
+                    noise_var=noise_var[:, in_c],
+                )
+                sk_c = activity_score_tiled(z_c, c_nan_v, c_valid, params)
+            else:
+                z_c = null_movie(
+                    baseline[:, in_c],
+                    var_factor[:, in_c],
+                    std[:, in_c],
+                    c_nans,
+                    c_vidx,
+                    noise,
+                    seed,
+                    noise_var=noise_var[:, in_c],
+                )
+                sk_c, _ = activity_score(z_c, c_nans, params, sd_u)
             vals.append(sk_c[c_dark])
             del z_c
     return np.stack(vals)
@@ -831,6 +1070,7 @@ def _apply_dark_calibration(
     params,
     sd_u,
     fallback_ms,
+    nan_v=None,
 ):
     """Fill ``(m_map, s_map)`` at nonpositive-baseline pixels and return the
     dark-region bin tuple when fitted."""
@@ -848,6 +1088,7 @@ def _apply_dark_calibration(
             noise_var,
             params,
             sd_u,
+            nan_v,
         )
         if scale_div is not None:
             d_vals = d_vals / scale_div[dark_ok]
@@ -881,6 +1122,7 @@ def null_calibration(
     params,
     sd_u: float | None,
     noise_var: np.ndarray | None = None,
+    nan_v: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Calibrate a trial's activity image per pixel brightness.
 
@@ -895,8 +1137,16 @@ def null_calibration(
     the noise model, bin brightness (photons per frame), ``m0``, ``s0``,
     the null images calibrated the same way (``null_im``, ``(draws, rows,
     cols)`` float32, NaN outside the valid pixels) and the seconds taken.
+
+    With ``nan_v`` (the samples not imaged, frames x valid pixels) and the
+    squared-maxima score, the null movies are made and scored at the valid
+    pixels (:func:`null_movie_valid`,
+    :func:`~giant_python.extraction.raster.localization.activity_score_tiled`):
+    the same values without whole frames; ``nans`` is then not used.
     """
-    from .localization import activity_score
+    from .localization import activity_score, activity_score_tiled
+
+    on_valid = nan_v is not None and params.score == "squared_maxima"
 
     t0 = time.time()
     photons, nv_map, alpha_map = _photons_and_nv(
@@ -905,17 +1155,31 @@ def null_calibration(
 
     null_ims = []
     for k in range(params.null_draws):
-        z0 = null_movie(
-            baseline,
-            var_factor,
-            std,
-            nans,
-            vidx,
-            noise,
-            params.null_seed + k,
-            noise_var=noise_var,
-        )
-        sk0, _ = activity_score(z0, nans, params, sd_u)
+        seed = params.null_seed + k
+        if on_valid:
+            z0 = null_movie_valid(
+                baseline,
+                var_factor,
+                std,
+                nan_v,
+                valid,
+                noise,
+                seed,
+                noise_var=noise_var,
+            )
+            sk0 = activity_score_tiled(z0, nan_v, valid, params)
+        else:
+            z0 = null_movie(
+                baseline,
+                var_factor,
+                std,
+                nans,
+                vidx,
+                noise,
+                seed,
+                noise_var=noise_var,
+            )
+            sk0, _ = activity_score(z0, nans, params, sd_u)
         sk0[~valid] = np.nan
         null_ims.append(sk0)
         del z0
@@ -923,14 +1187,17 @@ def null_calibration(
 
     # pixels that rarely have a full 3x3 neighbourhood (the edges of the
     # imaged area) can never be maxima there; they do not set the scale
-    from scipy import ndimage
+    if on_valid:
+        edge = _edge_valid(nan_v, valid)
+    else:
+        from scipy import ndimage
 
-    edge = (
-        ndimage.maximum_filter(
-            nans, size=(1, 3, 3), mode="constant", cval=1
-        ).mean(0)
-        > 0.5
-    )
+        edge = (
+            ndimage.maximum_filter(
+                nans, size=(1, 3, 3), mode="constant", cval=1
+            ).mean(0)
+            > 0.5
+        )
     finite_null = np.isfinite(null_ims).all(0)
     ok = valid & ~edge & (photons > 0) & finite_null
     dark_pos = (
@@ -967,6 +1234,7 @@ def null_calibration(
         params,
         sd_u,
         fb,
+        nan_v if on_valid else None,
     )
     if m_map is None:
         if dark_fit is None:

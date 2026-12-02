@@ -246,3 +246,79 @@ def test_channel_means_equal_the_joint_nanmean():
     assert got.dtype == want.dtype
     np.testing.assert_array_equal(got, want)
     np.testing.assert_array_equal(missing, gaps > 0.33)
+
+
+def test_lazy_loading_gives_the_same_trial(tmp_path):
+    """Read 256 frames at a time, with the variance factor left on disk: the
+    movie, the mean image and the half images of the whole-movie read, bit
+    for bit; the reader gives the array's values at chosen pixels."""
+    from giant_python.extraction.raster.trial import PixelReader, SparseMovie
+
+    n, rows, cols = 600, 7, 9  # more than two blocks of 256 frames
+    rng = np.random.default_rng(5)
+    data = rng.poisson(3, (2 * n, cols, rows)).astype(np.float32)
+    data[rng.random(data.shape) < 0.2] = np.nan
+    data[:, 2, 3] = np.nan  # a pixel never imaged
+    data[: 2 * n : 3, 4, 1] = np.nan
+    vf = rng.uniform(0.5, 2, (n, cols, rows)).astype(np.float32)
+    stem = "E1T1DMD1"
+    name = f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5"
+    with h5py.File(tmp_path / name, "w") as f:
+        f["data"] = data
+    with h5py.File(tmp_path / f"{stem}_ALIGNMENTDATA.h5", "w") as f:
+        f["alignHz"] = np.array([[80.0]])
+        f["recNegErr"] = np.full((1, n), -0.5)
+        f["slap2/varFacDS"] = vf
+    for ch in (1, 2):
+        a = load_registered_trial(tmp_path, name, 2, ch, half_ims=True)
+        b = load_registered_trial(
+            tmp_path, name, 2, ch, half_ims=True, lazy=True
+        )
+        assert isinstance(b.movie, SparseMovie)
+        assert np.asarray(b.movie).dtype == a.movie.dtype
+        assert b.mean_im.dtype == a.mean_im.dtype
+        np.testing.assert_array_equal(b.movie, a.movie)
+        np.testing.assert_array_equal(b.mean_im, a.mean_im)
+        np.testing.assert_array_equal(b.half_ims, a.half_ims)
+        np.testing.assert_array_equal(b.discard, a.discard)
+        assert isinstance(b.var_factor, PixelReader)
+        assert b.var_factor.shape == a.var_factor.shape
+        vidx = np.array([0, 5, 17, rows * cols - 1])
+        np.testing.assert_array_equal(
+            b.var_factor.at_pixels(vidx), a.var_factor.reshape(n, -1)[:, vidx]
+        )
+        np.testing.assert_array_equal(np.asarray(b.var_factor), a.var_factor)
+        # the valid pixels and the movie at them, also with an exclusion zone
+        zone = np.zeros((rows, cols), bool)
+        zone[1:3, 2:6] = True
+        dense = a.movie.copy()
+        for movie, ref in ((b.movie, dense), (b.movie.excluding(zone), None)):
+            if ref is None:
+                ref = dense.copy()
+                ref[:, zone] = np.nan
+            valid = np.isnan(ref).mean(0) < 0.33
+            np.testing.assert_array_equal(movie.valid_pixels(0.33), valid)
+            vidx = np.flatnonzero(valid.ravel())
+            want = ref.reshape(n, -1)[:, vidx]
+            got = movie.at_pixels(vidx)
+            np.testing.assert_array_equal(got, want)
+            assert got.flags["F_CONTIGUOUS"] == want.flags["F_CONTIGUOUS"]
+
+
+def test_pixel_reader_reads_only_the_tiles_it_needs(tmp_path):
+    """A dataset stored in small tiles is read tile by tile: the values of
+    the whole array at the pixels asked for."""
+    from giant_python.extraction.raster.trial import PixelReader
+
+    rng = np.random.default_rng(6)
+    n, rows, cols = 50, 37, 53
+    data = rng.standard_normal((n, cols, rows)).astype(np.float16)
+    with h5py.File(tmp_path / "b.h5", "w") as f:
+        f.create_dataset("baseline", data=data, chunks=(16, 8, 8))
+        f.create_dataset("frames", data=data, chunks=(1, cols, rows))
+    whole = data.astype(np.float32).transpose(0, 2, 1).reshape(n, -1)
+    vidx = np.sort(rng.choice(rows * cols, 300, replace=False))
+    for name in ("baseline", "frames"):
+        got = PixelReader(tmp_path / "b.h5", name, 16).at_pixels(vidx)
+        np.testing.assert_array_equal(got, whole[:, vidx])
+        assert got.dtype == np.float32

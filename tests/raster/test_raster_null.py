@@ -354,7 +354,7 @@ def test_bootstrap_uses_the_per_frame_variance_factor(monkeypatch):
     base = np.full((t, rows, cols), 40.0, np.float32)
     movie = base + np.sqrt(4 * base * vf) * rng.standard_normal(base.shape)
     seen = {}
-    real_model, real_movie = null_mod.noise_model, null_mod.null_movie
+    real_model, real_movie = null_mod.noise_model, null_mod.null_movie_valid
 
     def spy_model(resid, baseline, var_factor, *a, **k):
         """Record the variance factor given to the noise model."""
@@ -367,7 +367,8 @@ def test_bootstrap_uses_the_per_frame_variance_factor(monkeypatch):
         return real_movie(baseline, var_factor, *a, **k)
 
     monkeypatch.setattr(null_mod, "noise_model", spy_model)
-    monkeypatch.setattr(null_mod, "null_movie", spy_movie)
+    # the squared-maxima score makes its null movies at the valid pixels
+    monkeypatch.setattr(null_mod, "null_movie_valid", spy_movie)
     p = RasterLocalizationParams(null="bootstrap")
     localize_sources(movie.astype(np.float32), vf, p, base, find_peaks=False)
     for key in ("model", "movie"):
@@ -483,3 +484,63 @@ def test_trial_without_calibration_pixels_is_left_out():
     assert not loc.valid.any()
     assert np.isnan(loc.act_im).all() and np.isnan(loc.summary).all()
     assert loc.peaks.shape == (0, 4)
+
+
+@pytest.mark.parametrize("with_sd", [False, True])
+def test_null_at_the_valid_pixels_equals_the_whole_frame_null(with_sd):
+    """The null movie, its score and the calibrated activity image made at
+    the valid pixels are those made on whole frames, bit for bit: with the
+    model's noise SD and with the network's (shot and additive noise, and
+    the extra cropped draws for pixels of nonpositive baseline)."""
+    from giant_python.extraction.raster import localization as loc
+    from giant_python.extraction.raster import null as null_mod
+
+    rng = np.random.default_rng(4)
+    n, rows, cols = 700, 90, 110
+    valid = np.zeros((rows, cols), bool)
+    valid[0:7, 0:50] = True  # at the frame's border
+    valid[40:47, 20:60] = True
+    valid[44:80, 54:61] = True
+    valid[70:90, 95:110] = True
+    base = rng.uniform(0.2, 5, (rows, cols))
+    base[40:47, 40:44] = 30  # rates change across the noise kernels
+    movie = rng.poisson(base, (n, rows, cols)).astype(np.float32)
+    movie[:, ~valid] = np.nan
+    movie[rng.random(movie.shape) < 0.02] = np.nan
+    movie[[5, 300, 301]] = np.nan
+    vf = rng.uniform(0.6, 2.5, movie.shape).astype(np.float32)
+    bl = np.broadcast_to(base.astype(np.float32), movie.shape).copy()
+    sd = None
+    if with_sd:
+        bl[:, 72:80, 100:108] = 0.0  # no baseline there, but noise
+        sd = np.sqrt(np.maximum(bl, 0.3) * 1.5).astype(np.float32)
+    p = RasterLocalizationParams(
+        null="bootstrap", surround=False, null_draws=2
+    )
+    ref_cal = null_mod.null_calibration
+    seen = {}
+
+    def whole_frames(*a, **k):
+        """The calibration as before this path existed: on whole frames."""
+        nan_v = k.pop("nan_v")
+        seen["dark"] = k.get("noise_var") is not None
+        a = list(a)
+        nans = np.ones(movie.shape, bool)
+        nans.reshape(n, -1)[:, a[6]] = nan_v
+        a[4] = nans
+        return ref_cal(*a, **k)
+
+    got = loc.localize_sources(movie, vf, p, bl, sd, find_peaks=False)
+    null_mod.null_calibration = whole_frames
+    try:
+        want = loc.localize_sources(movie, vf, p, bl, sd, find_peaks=False)
+    finally:
+        null_mod.null_calibration = ref_cal
+    assert seen["dark"] == with_sd
+    np.testing.assert_array_equal(got.act_im, want.act_im)
+    np.testing.assert_array_equal(got.summary, want.summary)
+    for k in ("photons", "m0", "s0", "counts", "null_im"):
+        np.testing.assert_array_equal(
+            got.info["null"][k], want.info["null"][k]
+        )
+    assert np.isfinite(got.info["null"]["null_im"]).any()

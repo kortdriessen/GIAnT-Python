@@ -485,3 +485,53 @@ def test_zero_baseline_additive_null_calibration():
         tail_r = float(np.quantile(reg, 0.995)) - med_r
         assert abs(med_r) < 0.4
         assert 0.65 * 2.576 < tail_r < 1.35 * 2.576
+
+
+def _sparse_scene(seed, rows=150, cols=170, n=120):
+    """A Z-scored movie on a few thin ROIs far apart (one at the frame's
+    border), with samples and whole frames missing: (dense, nans, valid)."""
+    rng = np.random.default_rng(seed)
+    valid = np.zeros((rows, cols), bool)
+    valid[0:6, 0:40] = True  # at the border
+    valid[70:76, 30:60] = True
+    valid[72:110, 54:60] = True  # touching the one above
+    valid[130:138, 120:170] = True
+    valid[20:26, 140:150] = True
+    dense = rng.standard_normal((n, rows, cols)).astype(np.float32)
+    dense[:, ~valid] = np.nan
+    dense[rng.random(dense.shape) < 0.02] = np.nan
+    dense[[7, 50]] = np.nan
+    return dense, np.isnan(dense), valid
+
+
+@pytest.mark.parametrize("surround", [True, False])
+def test_tiled_score_equals_the_whole_frame_score(surround):
+    """The score on rectangles around the valid pixels is the score on the
+    whole frame, bit for bit, whatever the tiling."""
+    from giant_python.extraction.raster import localization as loc
+
+    p = RasterLocalizationParams(surround=surround)
+    dense, nans, valid = _sparse_scene(1)
+    ref, _ = activity_score(dense.copy(), nans, p)
+    y = dense[:, valid]  # a copy, row-major
+    tiles = loc.score_tiles(valid, loc.filter_reach(p))
+    assert len(tiles) > 1
+    covered = np.zeros(valid.shape, int)
+    for r0, r1, c0, c1 in tiles:
+        covered[r0:r1, c0:c1] += 1
+    assert (covered[valid] == 1).all() and covered.max() == 1
+    got = loc.activity_score_tiled(y.copy(), np.isnan(y), valid, p)
+    np.testing.assert_array_equal(got, ref)
+    # another tiling (every block of 16 px on its own): the same values
+    real = loc.score_tiles
+    try:
+        loc.score_tiles = lambda v, m: [
+            (r, min(r + 16, v.shape[0]), c, min(c + 16, v.shape[1]))
+            for r in range(0, v.shape[0], 16)
+            for c in range(0, v.shape[1], 16)
+            if v[r : r + 16, c : c + 16].any()
+        ]
+        got = loc.activity_score_tiled(y.copy(), np.isnan(y), valid, p)
+    finally:
+        loc.score_tiles = real
+    np.testing.assert_array_equal(got, ref)

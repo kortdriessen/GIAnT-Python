@@ -24,7 +24,6 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from .baseline_map import read_network_sd
 from .localization import (
     RasterLocalization,
     RasterLocalizationParams,
@@ -86,10 +85,12 @@ class RegisteredTrial:
 
     Attributes
     ----------
-    movie : ndarray of shape (frames, rows, cols)
-        The activity channel, NaN at discarded frames.
-    var_factor : ndarray of the same shape, or None
-        ``slap2.varFacDS`` (None for raster imaging).
+    movie : ndarray of shape (frames, rows, cols), or SparseMovie
+        The activity channel, NaN at discarded frames; a
+        :class:`SparseMovie` when loaded with ``lazy``.
+    var_factor : ndarray of the same shape, a PixelReader, or None
+        ``slap2.varFacDS`` (None for raster imaging); a
+        :class:`PixelReader` when loaded with ``lazy``.
     mean_im : ndarray of shape (rows, cols, channels)
         Mean over all frames, NaN where more than ``nan_thresh`` is missing.
     discard : ndarray of bool
@@ -150,26 +151,10 @@ def half_mean_images(
     -------
     ndarray of float32, shape (2, rows, cols, channels)
     """
-    n_ch, rows, cols = stack.shape[1:]
-    total = np.zeros((2, n_ch, rows, cols))
-    count = np.zeros((2, n_ch, rows, cols))
-    block = 256  # frames at a time: a half's frames are not copied at once
-    for a in range(0, stack.shape[0], block):
-        chunk = stack[a : a + block]
-        for h in (0, 1):
-            x = chunk[half[a : a + block] == h]
-            ok = ~np.isnan(x)
-            total[h] += np.where(ok, x, 0.0).sum(axis=0, dtype=np.float64)
-            count[h] += ok.sum(axis=0)
-    out = np.empty((2, rows, cols, n_ch), np.float32)
-    for h in (0, 1):
-        with np.errstate(invalid="ignore", divide="ignore"):
-            m = total[h] / count[h]
-            seen = count[h].mean(axis=0) / np.float64((half == h).sum())
-            missing = 1 - seen > nan_thresh
-        m[:, missing] = np.nan
-        out[h] = m.transpose(1, 2, 0)
-    return out
+    sums = _HalfSums(stack.shape[1:])
+    for a in range(0, stack.shape[0], sums.block):
+        sums.add(stack[a : a + sums.block], half[a : a + sums.block])
+    return sums.images(half, nan_thresh)
 
 
 def _channel_means(stack: np.ndarray, nan_thresh: float) -> tuple:
@@ -202,6 +187,294 @@ def _channel_means(stack: np.ndarray, nan_thresh: float) -> tuple:
     with np.errstate(invalid="ignore", divide="ignore"):
         missing = gaps / total > nan_thresh
     return means, missing
+
+
+class PixelReader:
+    """A ``(frames, rows, cols)`` dataset left in its HDF5 file and read at
+    chosen pixels: stored as MATLAB's rows x cols x frames, so
+    ``(frames, cols, rows)`` in the file.
+
+    :func:`~giant_python.extraction.raster.localization.localize_sources`
+    takes one for the variance factor and for the baseline: it needs them at
+    the valid pixels only, a few percent of the frame.
+    """
+
+    def __init__(self, path, dataset: str, block: int = 256) -> None:
+        self.path, self.dataset, self.block = Path(path), dataset, block
+        with h5py.File(self.path, "r") as f:
+            n, cols, rows = f[dataset].shape
+        self.shape = (n, rows, cols)
+
+    def at_pixels(self, vidx: np.ndarray) -> np.ndarray:
+        """float32 ``(frames, len(vidx))`` at the row-major pixels ``vidx``.
+
+        Only the storage chunks that hold a requested pixel are read (the
+        baseline is stored in tiles of 64 x 64 pixels); of a dataset stored
+        frame by frame, the rectangle around the requested pixels.
+        """
+        n, rows, cols = self.shape
+        vidx = np.asarray(vidx, np.int64)
+        # in memory pixel by pixel, as numpy lays out ``array[:, vidx]``:
+        # sums over the frames of arrays made from it then add in the same
+        # order as with the whole array, to the last bit
+        out = np.empty((len(vidx), n), np.float32).T
+        if not len(vidx):
+            return out
+        r, c = vidx // cols, vidx % cols
+        with h5py.File(self.path, "r") as f:
+            d = f[self.dataset]  # (frames, cols, rows)
+            chunks = d.chunks or d.shape
+            if chunks[1] < cols or chunks[2] < rows:
+                tile = (c // chunks[1]) * (
+                    rows // chunks[2] + 1
+                ) + r // chunks[2]
+                for t in np.unique(tile):
+                    k = np.flatnonzero(tile == t)
+                    c0 = int(c[k[0]] // chunks[1]) * chunks[1]
+                    r0 = int(r[k[0]] // chunks[2]) * chunks[2]
+                    part = d[:, c0 : c0 + chunks[1], r0 : r0 + chunks[2]]
+                    out[:, k] = part[:, c[k] - c0, r[k] - r0]
+            else:
+                c0, c1 = int(c.min()), int(c.max()) + 1
+                r0, r1 = int(r.min()), int(r.max()) + 1
+                for a in range(0, n, self.block):
+                    part = d[a : a + self.block, c0:c1, r0:r1]
+                    out[a : a + part.shape[0]] = part[:, c - c0, r - r0]
+        return out
+
+    def __array__(self, dtype=None, copy=None):
+        """The whole dataset (for code that wants the array)."""
+        with h5py.File(self.path, "r") as f:
+            a = np.asarray(f[self.dataset][()], np.float32)
+        a = np.ascontiguousarray(a.transpose(0, 2, 1))
+        return a if dtype is None else a.astype(dtype, copy=False)
+
+
+class SparseMovie:
+    """A trial's activity channel kept at the pixels imaged in each block of
+    frames (the scan images a few percent of the registered frame).
+
+    Stands in for the ``(frames, rows, cols)`` array, NaN where a pixel was
+    not imaged, at a discarded frame, or in an exclusion zone:
+    :func:`~giant_python.extraction.raster.localization.localize_sources`
+    asks it for the valid pixels and for the movie at those.
+
+    Parameters
+    ----------
+    shape : tuple
+        ``(frames, rows, cols)``.
+    blocks : list
+        ``(first frame, last frame + 1, pixels, values)`` per block of
+        frames: the row-major pixels with a sample in the block (sorted) and
+        their float32 values ``(frames of the block, pixels)``.
+    discard : ndarray of bool, shape (frames,)
+        Discarded frames.
+    seen : ndarray of int, shape (rows * cols,)
+        Samples of each pixel in the frames not discarded.
+    """
+
+    def __init__(self, shape, blocks, discard, seen, exclude=None) -> None:
+        self.shape = tuple(int(v) for v in shape)
+        self.blocks, self.discard, self.seen = blocks, discard, seen
+        self.exclude = exclude
+
+    def excluding(self, mask: np.ndarray) -> "SparseMovie":
+        """The movie with the pixels of ``mask`` (rows, cols) set to NaN."""
+        mask = np.asarray(mask, bool)
+        if self.exclude is not None:
+            mask = mask | self.exclude
+        return SparseMovie(
+            self.shape, self.blocks, self.discard, self.seen, mask
+        )
+
+    def valid_pixels(self, nan_thresh: float) -> np.ndarray:
+        """Pixels with a sample in at least ``1 - nan_thresh`` of the frames
+        (``np.isnan(movie).mean(0) < nan_thresh`` of the array)."""
+        n = self.shape[0]
+        missing = (n - self.seen).astype(np.float64).reshape(self.shape[1:])
+        if self.exclude is not None:
+            missing[self.exclude] = n
+        return missing / n < nan_thresh
+
+    def at_pixels(self, vidx: np.ndarray) -> np.ndarray:
+        """float32 ``(frames, len(vidx))`` at the row-major pixels ``vidx``,
+        laid out in memory as numpy lays out ``array[:, vidx]``."""
+        n, rows, cols = self.shape
+        vidx = np.asarray(vidx, np.int64)
+        out = np.empty((len(vidx), n), np.float32).T
+        out[:] = np.nan
+        where = np.full(rows * cols, -1, np.int64)
+        for a, b, pixels, values in self.blocks:
+            where[pixels] = np.arange(pixels.size)
+            j = where[vidx]
+            has = j >= 0
+            out[a:b, has] = values[:, j[has]]
+            where[pixels] = -1
+        out[self.discard] = np.nan
+        if self.exclude is not None:
+            out[:, self.exclude.ravel()[vidx]] = np.nan
+        return out
+
+    def __array__(self, dtype=None, copy=None):
+        """The whole movie as an array."""
+        n, rows, cols = self.shape
+        out = self.at_pixels(np.arange(rows * cols)).reshape(self.shape)
+        out = np.ascontiguousarray(out)
+        return out if dtype is None else out.astype(dtype, copy=False)
+
+
+class _HalfSums:
+    """The sums of :func:`half_mean_images`, fed 256 frames at a time."""
+
+    block = 256  # frames at a time: a half's frames are not copied at once
+
+    def __init__(self, shape: tuple) -> None:
+        self.total = np.zeros((2,) + tuple(shape))
+        self.count = np.zeros((2,) + tuple(shape))
+
+    def add(self, chunk: np.ndarray, half: np.ndarray) -> None:
+        """Add the frames ``chunk`` (frames, channels, rows, cols) whose
+        halves are ``half``."""
+        for h in (0, 1):
+            x = chunk[half == h]
+            ok = ~np.isnan(x)
+            self.total[h] += np.where(ok, x, 0.0).sum(axis=0, dtype=np.float64)
+            self.count[h] += ok.sum(axis=0)
+
+    def images(self, half: np.ndarray, nan_thresh: float) -> np.ndarray:
+        """float32 ``(2, rows, cols, channels)``."""
+        n_ch, rows, cols = self.total.shape[1:]
+        out = np.empty((2, rows, cols, n_ch), np.float32)
+        for h in (0, 1):
+            with np.errstate(invalid="ignore", divide="ignore"):
+                m = self.total[h] / self.count[h]
+                seen = self.count[h].mean(axis=0) / np.float64(
+                    (half == h).sum()
+                )
+                missing = 1 - seen > nan_thresh
+            m[:, missing] = np.nan
+            out[h] = m.transpose(1, 2, 0)
+        return out
+
+
+_READ_FRAMES = 64  # frames read at a time (a divisor of _HalfSums.block)
+_MIN_PIXELS = 64  # sums run over at least this many pixels at a time
+
+
+def _sum_after(start: np.ndarray, x: np.ndarray, ok: np.ndarray) -> np.ndarray:
+    """``start`` plus the frames of ``x`` (frames, pixels) one after the
+    other, 0 where not ``ok``: one addition per frame and pixel in frame
+    order, as a sum over the frames of the whole movie adds them."""
+    seq = np.empty((x.shape[0] + 1, x.shape[1]), start.dtype)
+    seq[0] = start
+    seq[1:] = x
+    seq[1:][~ok] = 0
+    return np.add.reduce(seq, axis=0)
+
+
+def _read_h5_trial(  # noqa: C901
+    path,
+    num_channels: int,
+    activity_channel: int,
+    nan_thresh: float,
+    half,
+    discard: np.ndarray,
+) -> tuple:
+    """The activity channel, the channels' mean image and the half images of
+    a registered HDF5 movie, read 64 frames at a time and kept at the pixels
+    imaged.
+
+    The values of reading the whole movie (:func:`_channel_means`,
+    :func:`half_mean_images`): each pixel's frames are summed in the same
+    order, and a pixel without a sample in a block adds nothing there. Memory
+    holds a block of frames and the imaged pixels' samples, a few percent of
+    the movie.
+
+    Returns
+    -------
+    movie : SparseMovie
+    mean_im : ndarray of shape (rows, cols, channels), NaN where missing
+    halves : ndarray of shape (2, rows, cols, channels), or None
+    """
+    with h5py.File(path, "r") as f:
+        d = f[next(iter(f.keys()))]  # (pages, cols, rows)
+        n_frames = d.shape[0] // num_channels
+        if d.shape[0] != n_frames * num_channels:
+            warnings.warn(
+                f"{Path(path).name}: {d.shape[0]} pages are not a multiple "
+                f"of {num_channels} channels; the last "
+                f"{d.shape[0] - n_frames * num_channels} are left out"
+            )
+        rows, cols = d.shape[2], d.shape[1]
+        n_px = rows * cols
+        total = np.zeros((num_channels, n_px), np.float32)
+        finite = np.zeros((num_channels, n_px), np.int64)
+        seen = np.zeros(n_px, np.int64)
+        blocks = []
+        if half is not None:
+            h_total = np.zeros((2, num_channels, n_px))
+            h_count = np.zeros((2, num_channels, n_px))
+            h_run = np.zeros((2, num_channels, n_px))  # of the 256 frames
+        pad = np.arange(min(n_px, _MIN_PIXELS))
+        for a in range(0, n_frames, _READ_FRAMES):
+            b = min(n_frames, a + _READ_FRAMES)
+            raw = np.asarray(
+                d[a * num_channels : b * num_channels], dtype=np.float32
+            )
+            got = ~np.isnan(raw).all(axis=0)  # (cols, rows): any sample
+            pc, pr = np.nonzero(got)
+            pixels = np.unique(pr * cols + pc)  # row-major, sorted
+            if pixels.size:
+                if pixels.size < _MIN_PIXELS:
+                    # a sum over the frames of a single pixel is added in
+                    # another order than a sum over an image's
+                    pixels = np.union1d(pixels, pad)
+                stored = (pixels % cols) * rows + pixels // cols
+                at = raw.reshape(raw.shape[0], -1)[:, stored]
+                for ch in range(num_channels):
+                    x = np.ascontiguousarray(at[ch::num_channels])
+                    ok = ~np.isnan(x)
+                    total[ch, pixels] = _sum_after(total[ch, pixels], x, ok)
+                    finite[ch, pixels] += ok.sum(axis=0)
+                    if ch == activity_channel - 1:
+                        seen[pixels] += ok[~discard[a:b]].sum(axis=0)
+                        blocks.append((a, b, pixels, x))
+                    if half is None:
+                        continue
+                    for h in (0, 1):
+                        sel = half[a:b] == h
+                        if sel.any():
+                            h_run[h, ch, pixels] = _sum_after(
+                                h_run[h, ch, pixels], x[sel], ok[sel]
+                            )
+                            h_count[h, ch, pixels] += ok[sel].sum(axis=0)
+            del raw
+            if half is not None and (
+                b % _HalfSums.block == 0 or b == n_frames
+            ):
+                h_total += h_run
+                h_run[:] = 0
+    shape2 = (num_channels, rows, cols)
+    gaps = (n_frames - finite).reshape(shape2)
+    total = total.reshape(shape2)
+    means = np.empty((rows, cols, num_channels), np.float32)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for ch in range(num_channels):
+            means[:, :, ch] = np.true_divide(
+                total[ch], n_frames - gaps[ch], out=total[ch], casting="unsafe"
+            )
+        missing = (
+            gaps.sum(axis=0) / np.float64(n_frames * num_channels) > nan_thresh
+        )
+    means[missing] = np.nan
+    halves = None
+    if half is not None:
+        sums = _HalfSums(shape2)
+        sums.total[:] = h_total.reshape((2,) + shape2)
+        sums.count[:] = h_count.reshape((2,) + shape2)
+        halves = sums.images(half, nan_thresh)
+    movie = SparseMovie((n_frames, rows, cols), blocks, discard, seen)
+    return movie, means, halves
 
 
 def _check_channels(num_channels, activity_channel) -> None:
@@ -253,6 +526,7 @@ def load_registered_trial(
     discard_initial_s: float = 0.0,
     nan_thresh: float = 0.33,
     half_ims: bool = False,
+    lazy: bool = False,
 ) -> RegisteredTrial:
     """Read a registered trial as ``loadAndProcessTrialAsync`` does.
 
@@ -273,6 +547,12 @@ def load_registered_trial(
         Also return the mean images of two halves of the frames
         (alternating 0.5 s blocks), which the patchwise across-trial
         alignment weights its patches with.
+    lazy : bool
+        Keep memory low (the same values): an HDF5 movie is read 256 frames
+        at a time and its activity channel kept at the imaged pixels (a
+        :class:`SparseMovie` instead of an array), and the variance factor
+        is returned as a :class:`PixelReader` (read when localization knows
+        the valid pixels).
 
     Returns
     -------
@@ -293,39 +573,60 @@ def load_registered_trial(
     _check_channels(num_channels, activity_channel)
     moco_dir = Path(moco_dir)
     path = moco_dir / fn
-    if path.suffix == ".h5":
-        with h5py.File(path, "r") as f:
-            name = next(iter(f.keys()))
-            raw = f[name][
-                ()
-            ]  # (pages, cols, rows): MATLAB's rows x cols x pages
-    else:
-        raw = _read_tiff_pages(path)  # (pages, MATLAB col, MATLAB row)
-    raw = np.asarray(raw, dtype=np.float32).transpose(0, 2, 1)
-    n_frames = raw.shape[0] // num_channels
-    if raw.shape[0] != n_frames * num_channels:
-        warnings.warn(
-            f"{fn}: {raw.shape[0]} pages are not a multiple of "
-            f"{num_channels} channels; the last "
-            f"{raw.shape[0] - n_frames * num_channels} are left out"
-        )
-    stack = raw[: n_frames * num_channels].reshape(
-        n_frames, num_channels, raw.shape[1], raw.shape[2]
-    )
-    mean_im, missing = _channel_means(stack, nan_thresh)
-    mean_im[missing] = np.nan
     stem = fn[: fn.index("_REGISTERED")]
-    halves = None
-    if half_ims:
+    if lazy and path.suffix == ".h5":
+        with h5py.File(path, "r") as f:
+            n_frames = f[next(iter(f.keys()))].shape[0] // num_channels
+        half = None
+        if half_ims:
+            with h5py.File(moco_dir / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
+                hz = float(np.asarray(f["alignHz"]).ravel()[0])
+            half = trial_halves(n_frames, int(math.floor(0.5 * hz + 0.5)))
         with h5py.File(moco_dir / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
             hz = float(np.asarray(f["alignHz"]).ravel()[0])
-        halves = half_mean_images(
-            stack,
-            trial_halves(n_frames, int(math.floor(0.5 * hz + 0.5))),
-            nan_thresh,
+            rne = np.asarray(f["recNegErr"]).ravel()
+        # the discards come from the alignment alone: known before the movie
+        # is read, so the valid pixels can be counted while reading
+        discard = discard_frames(
+            rne[:n_frames], hz, motion_thresh, discard_initial_s
         )
-    movie = np.ascontiguousarray(stack[:, activity_channel - 1])
-    del stack, raw
+        movie, mean_im, halves = _read_h5_trial(
+            path, num_channels, activity_channel, nan_thresh, half, discard
+        )
+    else:
+        if path.suffix == ".h5":
+            with h5py.File(path, "r") as f:
+                name = next(iter(f.keys()))
+                raw = f[name][
+                    ()
+                ]  # (pages, cols, rows): MATLAB's rows x cols x pages
+        else:
+            raw = _read_tiff_pages(path)  # (pages, MATLAB col, MATLAB row)
+        raw = np.asarray(raw, dtype=np.float32).transpose(0, 2, 1)
+        n_frames = raw.shape[0] // num_channels
+        if raw.shape[0] != n_frames * num_channels:
+            warnings.warn(
+                f"{fn}: {raw.shape[0]} pages are not a multiple of "
+                f"{num_channels} channels; the last "
+                f"{raw.shape[0] - n_frames * num_channels} are left out"
+            )
+        stack = raw[: n_frames * num_channels].reshape(
+            n_frames, num_channels, raw.shape[1], raw.shape[2]
+        )
+        mean_im, missing = _channel_means(stack, nan_thresh)
+        mean_im[missing] = np.nan
+        stem = fn[: fn.index("_REGISTERED")]
+        halves = None
+        if half_ims:
+            with h5py.File(moco_dir / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
+                hz = float(np.asarray(f["alignHz"]).ravel()[0])
+            halves = half_mean_images(
+                stack,
+                trial_halves(n_frames, int(math.floor(0.5 * hz + 0.5))),
+                nan_thresh,
+            )
+        movie = np.ascontiguousarray(stack[:, activity_channel - 1])
+        del stack, raw
 
     with h5py.File(moco_dir / f"{stem}_ALIGNMENTDATA.h5", "r") as f:
         align_hz = float(np.asarray(f["alignHz"]).ravel()[0])
@@ -333,12 +634,20 @@ def load_registered_trial(
         vf = None
         if "slap2" in f and "varFacDS" in f["slap2"]:
             # HDF5 holds MATLAB's rows x cols x frames as (frames, cols, rows)
-            vf = np.asarray(f["slap2/varFacDS"][()], np.float32)
-            vf = np.ascontiguousarray(vf.transpose(0, 2, 1))
+            if lazy:
+                vf = PixelReader(
+                    moco_dir / f"{stem}_ALIGNMENTDATA.h5",
+                    "slap2/varFacDS",
+                    128,
+                )
+            else:
+                vf = np.asarray(f["slap2/varFacDS"][()], np.float32)
+                vf = np.ascontiguousarray(vf.transpose(0, 2, 1))
     discard = discard_frames(
         rne[:n_frames], align_hz, motion_thresh, discard_initial_s
     )
-    movie[discard] = np.nan
+    if not isinstance(movie, SparseMovie):
+        movie[discard] = np.nan
     return RegisteredTrial(movie, vf, mean_im, discard, align_hz, halves)
 
 
@@ -384,6 +693,7 @@ def localize_trial(
         discard_initial_s,
         p.nan_thresh,
         half_ims,
+        True,  # one channel and blocks of frames in memory, not the movie
     )
     p = replace(p, align_hz=trial.align_hz)
     baseline = None
@@ -391,13 +701,19 @@ def localize_trial(
     if baseline_dir:
         stem = fn[: fn.index("_REGISTERED")]
         bpath = Path(baseline_dir) / f"{stem}_BASELINE-80Hz.h5"
-        with h5py.File(bpath, "r") as f:
-            # (frame, MATLAB col, MATLAB row) as written by slap2-f0
-            baseline = np.ascontiguousarray(
-                np.asarray(f["baseline"][()], np.float32).transpose(0, 2, 1)
-            )
+        # (frame, MATLAB col, MATLAB row) as written by slap2-f0; read at
+        # the valid pixels only, once localization knows them
+        baseline = PixelReader(bpath, "baseline")
         if p.use_baseline_sd:
-            baseline_sd = read_network_sd(bpath)
+            with h5py.File(bpath, "r") as f:
+                has_sd = "sd" in f
+                if has_sd and f["sd"].ndim != 3:
+                    raise ValueError(
+                        f"{bpath}: /sd must be (frame, col, row), not "
+                        f"{f['sd'].shape}"
+                    )
+            if has_sd:
+                baseline_sd = PixelReader(bpath, "sd")
     check_inputs(trial.movie.shape, p, baseline, trial.var_factor, baseline_sd)
     try:
         loc = localize_sources(
@@ -409,9 +725,14 @@ def localize_trial(
             find_peaks=find_peaks,
         )
     except Exception:  # MATLAB's catch: retry without the outer pixels
-        movie = trial.movie.copy()
-        movie[:, [0, -1], :] = np.nan
-        movie[:, :, [0, -1]] = np.nan
+        if isinstance(trial.movie, SparseMovie):
+            border = np.ones(trial.movie.shape[1:], bool)
+            border[1:-1, 1:-1] = False
+            movie = trial.movie.excluding(border)
+        else:
+            movie = trial.movie.copy()
+            movie[:, [0, -1], :] = np.nan
+            movie[:, :, [0, -1]] = np.nan
         loc = localize_sources(
             movie,
             trial.var_factor,
