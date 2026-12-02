@@ -250,11 +250,30 @@ class _Writer:
         grp = self.f.require_group(parent) if parent else self.f
         write_matlab_value(grp, name, value)
 
-    def create(self, path: str, size: tuple, dtype) -> h5py.Dataset:
-        """An empty contiguous dataset of MATLAB size ``size``."""
+    def create(
+        self, path: str, size: tuple, dtype, compressed: bool = False
+    ) -> h5py.Dataset:
+        """An empty dataset of MATLAB size ``size``: contiguous, or with
+        ``compressed`` deflated in chunks of one column of images (the
+        first HDF5 axis, along which :func:`_profile_blocks` writes and
+        readers take blocks), split along the last axis if a column
+        exceeds 1 GiB."""
         parent, name = path.rsplit("/", 1)
         grp = self.f.require_group(parent) if parent else self.f
-        return grp.create_dataset(name, shape=tuple(size[::-1]), dtype=dtype)
+        shape = tuple(size[::-1])
+        options = {}
+        if compressed and all(shape):
+            chunk = [1] + list(shape[1:])
+            item = np.dtype(dtype).itemsize
+            while np.prod(chunk) * item > 2**30 and chunk[-1] > 1:
+                chunk[-1] = (chunk[-1] + 1) // 2
+            options = dict(
+                chunks=tuple(chunk),
+                compression="gzip",
+                compression_opts=1,
+                shuffle=True,
+            )
+        return grp.create_dataset(name, shape=shape, dtype=dtype, **options)
 
 
 def _profile_blocks(ds, images, cols_per_block: int = 64) -> None:
@@ -758,10 +777,14 @@ def _write_per_trial(
     coords[:, :, 0] = 0
     for t, fp in per_trial_fp.items():
         coords[t] = _centroids(fp, rows, cols, zero_if_empty=False)
+    # every trial's footprints as images: almost all zeros, and trials x
+    # sources x rows x cols values (100 GB per path for 200 trials of a
+    # 0.6 megapixel field if stored as they are), so they are deflated
     ds = pw.create(
         f"{name}/sources/spatial/per_trial_profiles",
         (n_trials, n_kept, 1, h, w),
         np.float32,
+        compressed=True,
     )
 
     def block(c0, c1):

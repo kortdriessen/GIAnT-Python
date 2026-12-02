@@ -330,8 +330,28 @@ def test_per_trial_summary(written):
     np.testing.assert_array_equal(prof[1, :, 0, rows, cols], fp)
     snr = p["sources"]["temporal"]["per_trial_SNR"]
     np.testing.assert_array_equal(snr[1], [1, np.nan, 4])
+    # the footprint images are deflated, one chunk per image column
+    with h5py.File(per, "r") as f:
+        ds = f["Path1/sources/spatial/per_trial_profiles"]
+        assert ds.compression == "gzip" and ds.shuffle
+        assert ds.chunks == (1,) + ds.shape[1:]
+
     coords = p["sources"]["spatial"]["per_trial_coords"]
     assert (coords[:, :, 0] == 0).all() and np.isnan(coords[0, :, 1:]).all()
+
+
+def test_compressed_dataset_splits_large_columns(tmp_path):
+    """A column of images above 1 GiB is split along the last axis."""
+    from giant_python.extraction.raster.summary import _Writer
+
+    with h5py.File(tmp_path / "big.h5", "w") as f:
+        ds = _Writer(f).create(
+            "a/profiles", (3000, 400, 1, 800, 9), np.float32, compressed=True
+        )
+        assert ds.shape == (9, 800, 1, 400, 3000)
+        assert ds.chunks == (1, 800, 1, 400, 750)
+        plain = _Writer(f).create("a/plain", (2, 3), np.float32)
+        assert plain.chunks is None and plain.compression is None
 
 
 def test_short_trial_and_no_peaks(tmp_path):

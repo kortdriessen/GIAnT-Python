@@ -363,6 +363,12 @@ not NaN::
            ├── per_trial_act_im_peaks       (trials x max_peaks x 3 [z_loc, y_loc, x_loc])
            └── per_trial_num_peaks          (trials x 1)
 
+``per_trial_profiles`` is stored deflate-compressed (with the shuffle filter)
+in chunks of one image column, as it is written and read; the footprints are
+mostly zeros, which would otherwise take trials x sources x pixels x 4 bytes.
+Readers that use the HDF5 library, MATLAB's ``h5read`` included, see the same
+values.
+
 Band registration lookup table: external input
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
