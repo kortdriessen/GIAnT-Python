@@ -182,20 +182,27 @@ def _register_job(job: dict) -> dict:
             torch.cuda.empty_cache()
 
 
-def _retry_alone(jobs: list, results: list) -> list:
+def _retry_alone(jobs: list, results: list, device_errors=False) -> list:
     """Register again, one at a time, the trials that lacked device memory
     while several shared the device.
 
     Those are the trials whose registration raised an out-of-memory error
     and the registered trials without the statistics file they were to get
-    (registration skips the statistics when computing them fails).
+    (registration skips the statistics when computing them fails). With
+    ``device_errors`` (the processes shared the device through the
+    Multi-Process Service, where a fault of one process can end the
+    others' work on the device), also the trials whose registration raised
+    any error of the device.
     """
     from ..registration.stats.io import stats_path
 
     out = list(results)
     for i, (job, res) in enumerate(zip(jobs, results)):
         if res["error"] is not None:
-            again = "out of memory" in res["error"].lower()
+            error = res["error"].lower()
+            again = "out of memory" in error or (
+                device_errors and ("cuda" in error or "cudnn" in error)
+            )
         else:
             again = (
                 bool(job.get("stats"))
@@ -207,6 +214,102 @@ def _retry_alone(jobs: list, results: list) -> list:
                 {**job, "threads": None, "gpu_fraction": None}
             )
     return out
+
+
+def _shared_device_service(device, mode: str):
+    """Start the Multi-Process Service for the processes that will share a
+    CUDA device, as ``ExecutionOptions.gpu_mps`` asks.
+
+    Returns
+    -------
+    giant_python.registration.mps.Daemon or None
+        The run's daemon, already in this process's environment so that
+        the worker processes started next use it. None with ``'off'``,
+        when a daemon is there already (the processes use that one: it is
+        left alone), and with ``'auto'`` where none can be started (the
+        reason is logged; the processes then take turns on the device).
+
+    Raises
+    ------
+    RuntimeError
+        With ``'on'`` where the service cannot be started.
+    """
+    from ..registration import mps
+
+    if mode == "off":
+        return None
+    there = mps.external()
+    if there is not None:
+        log.info("sharing the device through the MPS daemon at %s", there)
+        return None
+    try:
+        daemon = mps.start(str(device))
+    except mps.Unavailable as exc:
+        if mode == "on":
+            raise RuntimeError(
+                f"the Multi-Process Service was asked for (gpu_mps='on') "
+                f"but cannot be used: {exc}"
+            ) from exc
+        # a machine without the service is nothing to warn about; a
+        # service that is there and does not work is
+        log.log(
+            logging.INFO if exc.expected else logging.WARNING,
+            "the workers take turns on the device (no Multi-Process "
+            "Service: %s)",
+            exc,
+        )
+        return None
+    _end_idle_workers()  # workers kept from an earlier call would not use it
+    daemon.enter()
+    log.info("the workers share the device through a Multi-Process Service")
+    return daemon
+
+
+def _register_jobs(jobs: list, workers: int, device, execution) -> list:
+    """Register the jobs in ``workers`` processes; results in job order.
+
+    Several processes on one CUDA device share it through the
+    Multi-Process Service where ``execution.gpu_mps`` allows and it can be
+    started (:func:`_shared_device_service`); the service is stopped when
+    they are done, also when they fail. Trials that lacked the device
+    while it was shared are then registered again alone
+    (:func:`_retry_alone`).
+    """
+    shared = device.type == "cuda" and workers > 1
+    service = None
+    if shared:
+        service = _shared_device_service(device, execution.gpu_mps)
+    try:
+        results = map_trials(
+            _register_job,
+            jobs,
+            n_workers=workers,
+            desc="Registering" if execution.verbose else None,
+        )
+    finally:
+        if service is not None:
+            _end_idle_workers()  # they hold the service until they end
+            service.stop()
+    if shared:
+        results = _retry_alone(
+            jobs, results, device_errors=service is not None
+        )
+    return results
+
+
+def _end_idle_workers() -> None:
+    """End the worker processes that joblib keeps for reuse.
+
+    Before the processes that share a device are started: kept ones have
+    the environment they were started with. After: they hold the device
+    (and its Multi-Process Service) until they end.
+    """
+    try:
+        from joblib.externals.loky import get_reusable_executor
+
+        get_reusable_executor().shutdown(wait=True)
+    except Exception:  # the pool is joblib's: without it, go on
+        log.debug("joblib's workers could not be ended", exc_info=True)
 
 
 def _reusable(movie: Path, adata: Path, settings: dict) -> Optional[bool]:
@@ -457,14 +560,7 @@ def register_multiroi(
         job["threads"] = threads
         job["gpu_fraction"] = GPU_MEMORY_SHARE / workers if shared else None
         job["layout"] = layouts[job["dat"]]
-    results = map_trials(
-        _register_job,
-        jobs,
-        n_workers=workers,
-        desc="Registering" if execution.verbose else None,
-    )
-    if shared:
-        results = _retry_alone(jobs, results)
+    results = _register_jobs(jobs, workers, device, execution)
     _record(results, where, failed, fn_reg, fn_adata)
     align = params.to_matlab()
     align["nWorkers"] = float(workers)

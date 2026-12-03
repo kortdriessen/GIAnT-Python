@@ -194,6 +194,17 @@ def _add_register_options(parser: argparse.ArgumentParser) -> None:
         "own process sharing the device's memory (default: 1).",
     )
     parser.add_argument(
+        "--mps",
+        choices=("auto", "on", "off"),
+        default=ExecutionOptions.gpu_mps,
+        help="With several --gpu-workers: share the device through "
+        "NVIDIA's Multi-Process Service, so that the workers' calls run "
+        "side by side instead of taking turns. 'auto' (default) starts a "
+        "daemon for this run where that works and goes on without it "
+        "otherwise; 'on' requires it; 'off' never starts it. The results "
+        "are the same.",
+    )
+    parser.add_argument(
         "--no-stats",
         dest="stats",
         action="store_false",
@@ -502,6 +513,7 @@ def _cmd_register(args: argparse.Namespace) -> int:
             verbose=args.verbose,
             device=args.device,
             gpu_workers=args.gpu_workers,
+            gpu_mps=args.mps,
         ),
         stats=args.stats,
     )
