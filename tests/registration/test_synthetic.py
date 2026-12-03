@@ -721,6 +721,103 @@ def test_register_multiroi_keeps_fractional_lines(
     )
 
 
+def test_pipeline_reads_each_recording_once(recording, tmp_path, monkeypatch):
+    """The trials of one recording share its layout, read once for the
+    check before anything is written (reading it opens every file of a
+    CYCLE-split recording), and are registered as with a layout read for
+    every trial."""
+    from giant_python.pipeline.register import register_multiroi
+
+    layout, _ = recording
+    reads = []
+    monkeypatch.setattr(
+        multiroi, "raster_layout", lambda path: reads.append(path) or layout
+    )
+    dat = Path(layout.files[0])
+    edges = [(1.0, 3000.0), (2500.5, 5500.25), (5000.0, 8000.0)]
+    table = tmp_path / "trial_table.h5"
+    save_struct_h5(
+        table,
+        {
+            "datadr": str(dat.parent),
+            "savedr": str(tmp_path),
+            "filename": np.array([[dat.name] * 3], dtype=object),
+            "epoch": np.array([[1.0] * 3]),
+            "true_trial_ix": np.array([[1.0, 2.0, 3.0]]),
+            "slap2_info": {
+                "first_line": np.array([[a for a, _ in edges]]),
+                "last_line": np.array([[b for _, b in edges]]),
+            },
+        },
+    )
+    settings = {"maxshift": 5, "save_tif": False}
+    fields = register_multiroi(
+        table, settings, execution={"device": "cpu", "max_workers": 1}
+    )
+    assert reads == [dat]
+    assert not fields["registration_failed"].any()
+    moco = tmp_path / "motion_correction"
+    params = multiroi.MultiRoiRegistrationParams(**settings)
+    for t, (first, last) in enumerate(edges):
+        alone = [tmp_path / f"alone{t}.h5", tmp_path / f"alone{t}_a.h5"]
+        multiroi.register_trial(dat, first, last, *alone, params)
+        with h5py.File(moco / fields["fn_reg_ds"][0, t]) as a:
+            with h5py.File(alone[0]) as b:
+                np.testing.assert_array_equal(a["data"][()], b["data"][()])
+        got = load_struct_h5(moco / fields["fn_adata"][0, t])
+        ref = load_struct_h5(alone[1])
+        for key in ("DSframes", "motionDSr", "motionDSc", "recNegErr"):
+            np.testing.assert_array_equal(got[key], ref[key])
+        np.testing.assert_array_equal(
+            got["slap2"]["varFacDS"], ref["slap2"]["varFacDS"]
+        )
+    assert len(reads) == 1 + len(edges)  # the trials alone read it each
+
+
+def test_a_job_registers_with_the_layout_it_carries(
+    recording, tmp_path, monkeypatch
+):
+    """A registration job takes the recording's layout with it, also
+    through pickling (as to a worker process), and does not read it
+    again; the outputs are those of a trial that reads its own layout."""
+    import pickle
+
+    from giant_python.pipeline import register
+
+    layout, _ = recording
+    params = multiroi.MultiRoiRegistrationParams(maxshift=5, save_tif=False)
+    dat = Path(layout.files[0])
+    job = {
+        "dat": dat,
+        "first": 1.0,
+        "last": 3000.0,
+        "movie": tmp_path / "job.h5",
+        "adata": tmp_path / "job_a.h5",
+        "params": params,
+        "device": "cpu",
+        "threads": None,
+        "stats": False,
+        "layout": layout,
+    }
+
+    def no_read(path):
+        """The layout must come with the job."""
+        raise AssertionError("the layout was read again")
+
+    monkeypatch.setattr(multiroi, "raster_layout", no_read)
+    res = register._register_job(pickle.loads(pickle.dumps(job)))
+    assert res == {"failed": False, "error": None}
+    monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
+    multiroi.register_trial(
+        dat, 1.0, 3000.0, tmp_path / "own.h5", tmp_path / "own_a.h5", params
+    )
+    assert digests(job["movie"], job["adata"]) == digests(
+        tmp_path / "own.h5", tmp_path / "own_a.h5"
+    )
+    # the check hands the layouts out by data file
+    assert register._check_recordings([job, dict(job)]) == {dat: layout}
+
+
 def test_unsupported_options_raise():
     """MATLAB options that are not ported are rejected."""
     with pytest.raises(NotImplementedError):

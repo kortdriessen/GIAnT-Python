@@ -171,6 +171,7 @@ def _register_job(job: dict) -> dict:
             job["params"],
             device=job["device"],
             stats=job.get("stats", True),
+            layout=job.get("layout"),
         )
         return {"failed": res.registration_failed, "error": None}
     except Exception as exc:  # reported per trial, as MATLAB continues
@@ -273,17 +274,28 @@ def _check_column_major(f: h5py.File) -> None:
         )
 
 
-def _check_recordings(jobs: list) -> None:
+def _check_recordings(jobs: list) -> dict:
     """Reject the request if a recording to register is not supported.
 
     Each data file is checked once, before anything is written.
+
+    Returns
+    -------
+    dict
+        The layout of each data file, as read for the check. The jobs take
+        it with them (``job["layout"]``), so that a recording's layout is
+        read once for all its trials: reading it opens every file of a
+        CYCLE-split recording and parses the metadata for each, which took
+        7 and 27 seconds for the two paths of a 48-minute recording of 145
+        files per path, for every trial.
     """
     from ..registration.multiroi import check_recording
 
     problems = {}
+    layouts = {}
     for dat in dict.fromkeys(job["dat"] for job in jobs):
         try:
-            check_recording(dat)
+            layouts[dat] = check_recording(dat)
         except (OSError, ValueError) as exc:
             problems[dat] = exc
     if problems:
@@ -292,6 +304,7 @@ def _check_recordings(jobs: list) -> None:
             f"{len(problems)} recording(s) cannot be registered, so nothing "
             f"was written: {listed}"
         )
+    return layouts
 
 
 def _stage(grp: h5py.Group, fields: dict) -> dict:
@@ -434,7 +447,7 @@ def register_multiroi(
                 }
             )
             where.append((d, t))
-    _check_recordings(jobs)
+    layouts = _check_recordings(jobs)
     moco.mkdir(parents=True, exist_ok=True)
     workers, threads = job_workers(
         device.type, execution, len(jobs), os.cpu_count() or 1
@@ -443,6 +456,7 @@ def register_multiroi(
     for job in jobs:
         job["threads"] = threads
         job["gpu_fraction"] = GPU_MEMORY_SHARE / workers if shared else None
+        job["layout"] = layouts[job["dat"]]
     results = map_trials(
         _register_job,
         jobs,
