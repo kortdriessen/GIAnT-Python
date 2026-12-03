@@ -85,6 +85,41 @@ def test_frame_former_matches_definition(recording):
         part.sums([20], 20)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_frame_sums_do_not_depend_on_the_line_groups(
+    recording, monkeypatch, device
+):
+    """Frame formation weights the lines' samples in groups that bound its
+    memory; the sums are, bit for bit, those of all lines taken at once,
+    whatever the groups (also one line per group, and for frames spread
+    over the whole recording, which reach all its cycles in one band)."""
+    from giant_python.registration import frames as frames_module
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    layout, _ = recording
+    samples = read_raster_samples(layout, (0, layout.num_cycles))
+    former = FrameFormer(layout, samples, 0, device=device)
+    p = layout.lines_per_cycle
+    spread = np.linspace(40, layout.total_lines - 40, 12).astype(int)
+    close = np.arange(3000, 3000 + 16 * 20, 20)
+    got = {}
+    for limit in (2**40, 2**26, 20000, 1):
+        monkeypatch.setattr(frames_module, "LINE_BYTES", limit)
+        got[limit] = [former.sums(t, 20) for t in (spread, close)]
+    width = former._line_width
+    assert 8 * width * layout.num_cycles > 20000 > 8 * width  # several
+    assert p > 1
+    for limit, sums in got.items():
+        for (num, den), (num0, den0) in zip(sums, got[2**40]):
+            np.testing.assert_array_equal(
+                num.cpu().numpy(), num0.cpu().numpy()
+            )
+            np.testing.assert_array_equal(
+                den.cpu().numpy(), den0.cpu().numpy()
+            )
+
+
 def test_register_trial_recovers_motion(recording, tmp_path, monkeypatch):
     """Recovered motion follows the known motion (up to a constant)."""
     layout, truth = recording
