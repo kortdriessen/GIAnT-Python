@@ -11,7 +11,7 @@ The correlation for all shifts of a batch of frames is six matrix products
 ``(frames x pixels) @ (pixels x shifts)``.
 """
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -20,12 +20,45 @@ class RegistrationError(RuntimeError):
     """Raised when a frame cannot be matched (e.g. NaN motion)."""
 
 
+def shift_index(
+    rows: torch.Tensor, cols: torch.Tensor, width: int, search: int
+) -> torch.Tensor:
+    """Where each pixel's template value lies for every shift.
+
+    Parameters
+    ----------
+    rows, cols : torch.Tensor of int
+        Zero-based positions of the frame's pixels in the template.
+    width : int
+        Columns of the template.
+    search : int
+        Largest shift ``S`` on each axis.
+
+    Returns
+    -------
+    torch.Tensor of int
+        ``(pixels, shifts)`` positions in the flattened template padded by
+        ``S`` on every side, the row shift varying fastest. It depends on
+        the frame's pixels, the template's width and ``S`` only, so a
+        caller that matches many frames to templates of one size can form
+        it once (``shift_tables(..., index=...)``).
+    """
+    s = int(search)
+    n = 2 * s + 1
+    wp = int(width) + 2 * s
+    sh = torch.arange(-s, s + 1, device=rows.device)
+    offset = sh.repeat(n) * wp + sh.repeat_interleave(n)  # dr fastest
+    base = (rows + s) * wp + (cols + s)
+    return base[:, None] + offset[None, :]
+
+
 def shift_tables(
     template: torch.Tensor,
     rows: torch.Tensor,
     cols: torch.Tensor,
     search: int,
     dtype=torch.float32,
+    index: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Template values at each pixel for every shift.
 
@@ -42,6 +75,9 @@ def shift_tables(
         Largest shift ``S`` on each axis.
     dtype : torch.dtype
         Precision of the tables.
+    index : torch.Tensor, optional
+        :func:`shift_index` of these pixels, this template's width and
+        ``search``, if the caller has it (default: formed here).
 
     Returns
     -------
@@ -52,7 +88,6 @@ def shift_tables(
     """
     h, w = template.shape
     s = int(search)
-    n = 2 * s + 1
     finite = template[~torch.isnan(template)]
     centre = finite.mean() if finite.numel() else template.new_zeros(())
     # NaN padding makes shifts that leave the template unusable
@@ -61,10 +96,10 @@ def shift_tables(
         (h + 2 * s, wp), float("nan"), dtype=dtype, device=template.device
     )
     padded[s : s + h, s : s + w] = (template - centre).to(dtype)
-    sh = torch.arange(-s, s + 1, device=template.device)
-    offset = sh.repeat(n) * wp + sh.repeat_interleave(n)  # dr fastest
-    base = (rows + s) * wp + (cols + s)
-    v = padded.reshape(-1)[base[:, None] + offset[None, :]]
+    if index is None:  # formed for this call only, and freed at once
+        v = padded.reshape(-1)[shift_index(rows, cols, w, s)]
+    else:
+        v = padded.reshape(-1)[index]
     valid = ~torch.isnan(v)
     value = torch.nan_to_num(v, nan=0.0)
     return valid.to(dtype), value, value * value

@@ -880,3 +880,151 @@ def test_split_recording_reads_and_registers_alike(
         np.testing.assert_array_equal(
             getattr(out["one"], f), getattr(out["two"], f)
         )
+
+
+class _Collector:
+    """Stands in for the output sink: keeps what the frame loop hands it."""
+
+    def __init__(self):
+        """Nothing collected yet."""
+        self.frames = {}
+
+    def add(self, k, regs, var_factor, motion=None):
+        """Keep frame ``k``; return the sum of its channels."""
+        regs = torch.stack(list(regs)) if not torch.is_tensor(regs) else regs
+        self.frames[k] = (regs.clone(), var_factor.clone(), motion)
+        return regs.sum(0) if regs.shape[0] > 1 else regs[0]
+
+    def add_missing(self, k):
+        """Keep a missing frame."""
+        self.frames[k] = None
+
+
+def _loop_step_by_step(source, state, ds, params, sink, chunk=32):
+    """The sequential schedule written one step at a time (as it was
+    before its device calls were gathered): the whole matching template
+    cropped, ``match_maps`` on the frame's device, every channel resampled
+    alone."""
+    from giant_python.registration.interpolation import interp_frame
+    from giant_python.registration.matching import match_maps
+    from giant_python.registration.outputs import matlab_round
+    from giant_python.registration.sources import has_samples
+
+    m = int(params.maxshift)
+    window = source.window
+    h, w = window.shape
+    motion = np.zeros((3, ds.size))
+    init_r = init_c = 0
+    prev = (0.0, 0.0)
+    for a in range(0, ds.size, chunk):
+        vals, fresh = source.frames(ds[a : a + chunk])
+        present = has_samples(vals)
+        mov = torch.sqrt(vals.sum(0))
+        for i in range(vals.shape[1]):
+            if not present[i]:
+                motion[:, a + i] = np.nan
+                sink.add_missing(a + i)
+                continue
+            tmpl = state.matching_template()[
+                m - init_r : m - init_r + h, m - init_c : m - init_c + w
+            ]
+            search = max(abs(init_c), abs(init_r), params.clip_shift)
+            mot, pk, _ = match_maps(
+                mov[i : i + 1], fresh[i : i + 1], tmpl,
+                window.rows, window.cols, search,
+            )  # fmt: skip
+            if torch.isnan(pk[0]):
+                mr, mc = prev
+            else:
+                mr, mc = init_r + float(mot[0, 0]), init_c + float(mot[0, 1])
+            motion[:, a + i] = mr, mc, float(pk[0])
+            prev = (mr, mc)
+            fimg = window.image(fresh[i], 0.0)
+            regs = [
+                interp_frame(
+                    window.image(vals[ch, i], float("nan")), fimg, mr, mc, m
+                )
+                for ch in range(vals.shape[0])
+            ]
+            total = sink.add(a + i, [r for r, _ in regs], regs[0][1], (mr, mc))
+            state.add(regs[0][0] + regs[1][0] if len(regs) > 1 else total)
+            init_r = int(np.clip(matlab_round(mr), -m, m))
+            init_c = int(np.clip(matlab_round(mc), -m, m))
+    return motion
+
+
+@pytest.mark.parametrize("clip_shift", [5, 1])
+def test_frame_loop_equals_the_loop_step_by_step(
+    recording, monkeypatch, clip_shift
+):
+    """The frame loop gathers its device calls (the template's part, the
+    shifted positions formed once, the peak found in memory, the channels
+    resampled together): every frame's motion, peak, registered channels
+    and variance factor are, bit for bit, those of the loop written one
+    step at a time. With ``clip_shift=1`` some frames are searched wider
+    than usual (the positions are then formed for the frame), and some
+    frames are missing."""
+    layout, _ = recording
+    monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
+    params = multiroi.MultiRoiRegistrationParams(
+        maxshift=6, clip_shift=clip_shift
+    )
+    got = {}
+    lay, former, init, ds, dtk = multiroi.open_trial(
+        layout.files[0], 1.0, 9000.0, params, "cpu"
+    )
+    gone = ds[[70, 71, 120]]  # frames without samples
+    blank_frames(monkeypatch, lambda t: np.isin(t, gone))
+    for name in ("gathered", "stepwise"):
+        source = multiroi.make_source(
+            lay, former, 1.0, 9000.0, init, ds, dtk, False
+        )
+        state, _ = multiroi.build_template(source, init, params, torch.float32)
+        sink = _Collector()
+        if name == "gathered":
+            motion = np.stack(
+                multiroi.register_sequential(
+                    source, state, ds, params, sink, torch.float32
+                )
+            )
+        else:
+            motion = _loop_step_by_step(source, state, ds, params, sink)
+        got[name] = (motion, sink.frames, state.template.clone())
+    (mot_a, frames_a, tmpl_a), (mot_b, frames_b, tmpl_b) = got.values()
+    np.testing.assert_array_equal(mot_a, mot_b)
+    np.testing.assert_array_equal(tmpl_a.numpy(), tmpl_b.numpy())
+    assert (
+        frames_a.keys() == frames_b.keys() and len(frames_a) == mot_a.shape[1]
+    )
+    missing = [k for k, v in frames_a.items() if v is None]
+    assert missing == [k for k, v in frames_b.items() if v is None]
+    assert missing == [70, 71, 120]
+    assert np.isnan(mot_a[0, missing]).all()
+    searched_wider = np.nanmax(np.abs(np.round(mot_a[:2]))) > clip_shift
+    assert searched_wider == (clip_shift == 1)
+    for k, a in frames_a.items():
+        if a is None:
+            continue
+        b = frames_b[k]
+        np.testing.assert_array_equal(a[0].numpy(), b[0].numpy())
+        np.testing.assert_array_equal(a[1].numpy(), b[1].numpy())
+        assert a[2] == b[2]
+
+
+def test_held_downsampled_frames_do_not_change_the_outputs(
+    recording, tmp_path, monkeypatch
+):
+    """The downsampled frames behind recNegErr are copied from the device
+    in groups; the group's size does not change a byte of the outputs."""
+    layout, _ = recording
+    monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
+    params = multiroi.MultiRoiRegistrationParams(maxshift=5, save_tif=False)
+    made = []
+    for held in (1, 7, 32, 10**6):
+        monkeypatch.setattr(multiroi, "DS_HELD", held)
+        paths = (tmp_path / f"m{held}.h5", tmp_path / f"a{held}.h5")
+        multiroi.register_trial(layout.files[0], 1, 3000, *paths, params)
+        made.append(digests(*paths))
+    assert all(d == made[0] for d in made)
+    rec = load_struct_h5(tmp_path / "a7.h5")["recNegErr"]
+    assert np.isfinite(rec).all() and rec.size == 150
