@@ -17,7 +17,7 @@ MultiRoiRegistration's ``getImageWrapper`` does after trimming:
   the trial's samples reach.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
@@ -68,6 +68,9 @@ class Window:
     trim_cols: np.ndarray
     rows: torch.Tensor
     cols: torch.Tensor
+    _flat: Optional[torch.Tensor] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def shape(self) -> tuple:
@@ -76,8 +79,9 @@ class Window:
 
     def image(self, values: torch.Tensor, fill: float) -> torch.Tensor:
         """Place per-pixel values ``(..., pixels)`` into window images."""
-        flat = self.rows * self.shape[1] + self.cols
-        return window_image(values, flat, self.shape, fill)
+        if self._flat is None:  # formed once: the same for every frame
+            self._flat = self.rows * self.shape[1] + self.cols
+        return window_image(values, self._flat, self.shape, fill)
 
 
 class PlainFrames:
