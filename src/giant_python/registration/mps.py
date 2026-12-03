@@ -91,7 +91,10 @@ def external() -> Optional[str]:
     str or None
         The folder it listens in: ``CUDA_MPS_PIPE_DIRECTORY`` if that is
         set, or the default folder if a daemon's control socket is there.
+        None off Linux, whatever the environment says.
     """
+    if not sys.platform.startswith("linux"):
+        return None  # the service exists on Linux only
     given = os.environ.get(PIPE_VARIABLE)
     if given:
         return given

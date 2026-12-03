@@ -253,6 +253,58 @@ def test_one_worker_and_the_cpu_start_no_service(monkeypatch):
     assert register._register_jobs([], 4, torch.device("cpu"), ex) == []
 
 
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_other_systems_go_on_without_the_service(
+    monkeypatch, caplog, platform
+):
+    """On Windows or macOS the default (``gpu_mps='auto'``) starts no
+    process, looks for no program, leaves the environment alone (also
+    with the service's variable set) and does not warn: the workers run
+    as they did before the option existed. Only ``'on'`` refuses."""
+
+    def never(*args, **kwargs):
+        """Nothing of the service may be touched."""
+        raise AssertionError("the service was reached for")
+
+    monkeypatch.setattr(mps.sys, "platform", platform)
+    monkeypatch.setattr(mps.subprocess, "Popen", never)
+    monkeypatch.setattr(mps.subprocess, "run", never)
+    monkeypatch.setattr(mps.shutil, "which", never)
+    monkeypatch.setattr(mps.tempfile, "mkdtemp", never)
+    monkeypatch.setattr(register, "_end_idle_workers", never)
+    monkeypatch.setenv(mps.PIPE_VARIABLE, "C:/somewhere")
+    ran = []
+
+    def run(func, jobs, n_workers, desc):
+        """The workers: one trial fine, one with an error of the device."""
+        ran.append((n_workers, os.environ[mps.PIPE_VARIABLE]))
+        return [
+            {"failed": False, "error": None},
+            {"failed": True, "error": "RuntimeError('CUDA error: x')"},
+        ]
+
+    monkeypatch.setattr(register, "map_trials", run)
+    monkeypatch.setattr(register, "_register_job", never)
+    jobs = [
+        {"dat": Path("a.dat"), "movie": Path("a.h5"), "stats": False},
+        {"dat": Path("b.dat"), "movie": Path("b.h5"), "stats": False},
+    ]
+    dev = torch.device("cuda")
+    with caplog.at_level("INFO", logger=register.log.name):
+        results = register._register_jobs(
+            jobs, 2, dev, ExecutionOptions(gpu_workers=2)
+        )
+    assert ran == [(2, "C:/somewhere")]
+    assert [r["failed"] for r in results] == [False, True]  # as before
+    assert [r.levelname for r in caplog.records] == ["INFO"]
+    assert "Linux" in caplog.text
+    assert mps.external() is None
+    with pytest.raises(RuntimeError, match="Linux"):
+        register._register_jobs(
+            jobs, 2, dev, ExecutionOptions(gpu_workers=2, gpu_mps="on")
+        )
+
+
 def test_device_errors_are_retried_only_after_sharing():
     """Without the service only trials short of memory are registered
     again alone, as before."""
