@@ -26,13 +26,27 @@ column m and row r is lit when c1 + 1/N <= m/(N - 1) - shear[r]/N
 x, r = row + y (the header's x, the y on the DMD).
 :func:`read_raster_samples` (mask_unlit=True) marks them invalid, so
 that frames give them no weight.
+
+Pixels left out of a recording
+------------------------------
+A file ``raster_exclusion.h5`` (:data:`EXCLUSION_FILE`) in the folder of a
+recording's ``.dat`` files lists DMD pixels that are to be left out of it
+(:func:`raster_exclusion`). :func:`raster_layout` drops their slots, as it
+drops the integration superpixels, so no reader of the recording gets their
+samples: they are in no frame, do not count for the registration window or
+the motion estimate, and are not imaged in the registered movie or anything
+made from it.
 """
 
+import dataclasses
+import hashlib
 import logging
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import h5py
 import numpy as np
 from numpy.typing import ArrayLike
 
@@ -42,6 +56,12 @@ log = logging.getLogger(__name__)
 
 INVALID_SAMPLE = -32768
 """Raw value marking a sample the acquisition did not record."""
+
+EXCLUSION_FILE = "raster_exclusion.h5"
+"""Name of the file, in the folder of a recording's ``.dat`` files, that
+lists DMD pixels to leave out (:func:`raster_exclusion`)."""
+
+_DMD_NAME = re.compile(r"DMD(\d+)", re.IGNORECASE)
 
 _PLACEHOLDER_Z = -10203
 """First entry of slap2_utils fastZs for old-format metadata."""
@@ -95,6 +115,11 @@ class RasterLayout:
     line_shear : ndarray of float, optional
         Shear of each DMD row in pixels (the DMD's lineShear), which the
         curtain follows; zeros when the metadata do not record it.
+    exclusion : str
+        Digest of the exclusion mask applied (:func:`raster_exclusion`);
+        empty when no pixel was to be left out.
+    n_excluded : int
+        Raster pixels of the recording that were left out.
     """
 
     files: tuple[str, ...]
@@ -117,6 +142,8 @@ class RasterLayout:
     slot_pixel: np.ndarray
     dmd_curtain: np.ndarray | None = None
     line_shear: np.ndarray | None = None
+    exclusion: str = ""
+    n_excluded: int = 0
 
     @property
     def num_cycles(self) -> int:
@@ -217,6 +244,109 @@ def _dmd_curtain(meta: object, n_rows: int) -> tuple[np.ndarray | None, np.ndarr
     return curtain, shear
 
 
+_EXCLUSIONS: dict = {}  # (file, size, mtime, DMD) -> (mask or None, digest)
+
+
+def raster_exclusion(path: str | Path) -> tuple[np.ndarray | None, str]:
+    """Return the DMD pixels that are to be left out of a recording.
+
+    They are listed in :data:`EXCLUSION_FILE` in the folder of the .dat
+    file, as that folder is given (a folder of links to the recordings has
+    its own): a dataset DMD<n>/mask, rows x cols of the DMD, nonzero
+    where a pixel is left out, for the DMD that the file's name names
+    (..._DMD1-TRIAL000001.dat).
+
+    Parameters
+    ----------
+    path : str or Path
+        A .dat file.
+
+    Returns
+    -------
+    mask : ndarray of bool, (rows, cols), or None
+        None without the file, without a mask for this DMD, or when the
+        mask leaves nothing out.
+    digest : str
+        The first 16 hexadecimal digits of the SHA-256 of the mask (shape
+        and packed bits), which registration records with its outputs;
+        empty without a mask.
+
+    Raises
+    ------
+    ValueError
+        If the file is there and the recording's name does not name a DMD.
+    """
+    path = Path(path)
+    file = path.parent / EXCLUSION_FILE
+    try:
+        st = file.stat()
+    except OSError:
+        return None, ""
+    dmd = _DMD_NAME.search(path.name)
+    if dmd is None:
+        raise ValueError(
+            f"{file} lists pixels to leave out, but the name of {path.name} "
+            "does not say which DMD it is"
+        )
+    key = (str(file), st.st_size, st.st_mtime_ns, int(dmd.group(1)))
+    if key not in _EXCLUSIONS:
+        mask, digest = None, ""
+        with h5py.File(file, "r") as f:
+            name = f"DMD{key[3]}/mask"
+            if name in f:
+                mask = np.asarray(f[name][()]) != 0
+        if mask is not None and mask.any():
+            h = hashlib.sha256(repr(mask.shape).encode())
+            h.update(np.packbits(mask).tobytes())
+            digest = h.hexdigest()[:16]
+        else:
+            mask = None
+        while len(_EXCLUSIONS) > 16:
+            _EXCLUSIONS.pop(next(iter(_EXCLUSIONS)))
+        _EXCLUSIONS[key] = (mask, digest)
+    return _EXCLUSIONS[key]
+
+
+def exclude_pixels(layout: RasterLayout, mask: np.ndarray, digest: str = "") -> RasterLayout:
+    """Return a layout without the slots of the DMD pixels in a mask.
+
+    Parameters
+    ----------
+    layout : RasterLayout
+        The recording's layout.
+    mask : ndarray of bool, (n_rows, n_cols)
+        True where a pixel is left out.
+    digest : str
+        What the layout records as its exclusion (default: none given).
+
+    Returns
+    -------
+    RasterLayout
+        The same recording with fewer slots; n_excluded counts the
+        raster pixels it lost.
+
+    Raises
+    ------
+    ValueError
+        If the mask is not the DMD's size.
+    """
+    mask = np.asarray(mask, bool)
+    if mask.shape != (layout.n_rows, layout.n_cols):
+        raise ValueError(
+            f"the exclusion mask is {mask.shape}, the DMD {(layout.n_rows, layout.n_cols)}"
+        )
+    out = mask.ravel()[layout.slot_pixel - 1]
+    keep = ~out
+    return dataclasses.replace(
+        layout,
+        slot_line=layout.slot_line[keep],
+        slot_pos=layout.slot_pos[keep],
+        slot_pixel=layout.slot_pixel[keep],
+        exclusion=digest,
+        n_excluded=int(np.unique(layout.slot_pixel[out]).size),
+    )
+
+
 def raster_layout(path: str | Path) -> RasterLayout:
     """Read the raster sample layout of a SLAP2 recording.
 
@@ -230,7 +360,38 @@ def raster_layout(path: str | Path) -> RasterLayout:
     -------
     RasterLayout
         The layout; only raster superpixels (IDs within the DMD) are listed,
-        as with getImage(..., spTypeFlag = 1).
+        as with getImage(..., spTypeFlag = 1), and without the pixels that the
+        recording's folder says to leave out (:func:`raster_exclusion`).
+
+    Raises
+    ------
+    ValueError
+        If the recording has interleaved channels, or if its files differ in layout.
+    """
+    layout = _read_layout(path)
+    mask, digest = raster_exclusion(path)
+    if mask is None:
+        return layout
+    total = np.unique(layout.slot_pixel).size
+    layout = exclude_pixels(layout, mask, digest)
+    log.info(
+        "%s: %d of %d raster pixels left out (%s, mask %s)",
+        Path(path).name,
+        layout.n_excluded,
+        total,
+        EXCLUSION_FILE,
+        digest,
+    )
+    return layout
+
+
+def _read_layout(path: str | Path) -> RasterLayout:
+    """Return the layout of a recording as its files give it.
+
+    Returns
+    -------
+    RasterLayout
+        The layout with every raster pixel.
 
     Raises
     ------

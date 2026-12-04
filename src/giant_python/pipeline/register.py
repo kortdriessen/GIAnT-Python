@@ -33,6 +33,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ..io.hdf5 import write_matlab_value
+from ..io.slap2_raster import raster_exclusion
 from ..io.trial_table import read_trial_table
 from ..models.params import (
     ExecutionInput,
@@ -798,7 +799,6 @@ def register_multiroi(
     last = np.asarray(tt.slap2_info.last_line, dtype=float).reshape(n_dmd, n_trials)
     moco = Path(tt.savedr) / "motion_correction"
     device = resolve_device(execution.device)
-    settings = settings_record(params)
     fn_reg = np.full((n_dmd, n_trials), "", dtype=object)
     fn_adata = np.full((n_dmd, n_trials), "", dtype=object)
     present = recorded_cells(files)
@@ -812,7 +812,10 @@ def register_multiroi(
                 continue
             movie, adata = output_names(epoch[d, t], t + 1, d + 1, params)
             fn_reg[d, t], fn_adata[d, t] = movie, adata
+            dat = Path(tt.datadr) / str(files[d, t])
             if not params.overwrite_existing:
+                # outputs made with other DMD pixels left out are not kept
+                settings = settings_record(params, raster_exclusion(dat)[1])
                 saved = _reusable(moco / movie, moco / adata, settings)
                 if saved is not None:
                     log.info("%s is already registered; skipping", adata)
@@ -837,7 +840,7 @@ def register_multiroi(
                         })
                     continue
             jobs.append({
-                "dat": Path(tt.datadr) / str(files[d, t]),
+                "dat": dat,
                 # fractional for continuous recordings; MATLAB keeps
                 # them unrounded (ceil(first:dt:last))
                 "first": float(first[d, t]),

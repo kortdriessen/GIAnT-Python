@@ -856,6 +856,9 @@ def alignment_fields(
             "onlineCompensation": record,
             # the frames left out samples behind the DMD curtain
             "unlitMasked": np.int8(1),
+            # raster pixels of the recording left out on request
+            # (io.slap2_raster.raster_exclusion); they are in no frame
+            "excludedPixels": np.float64(layout.n_excluded),
         },
     }
 
@@ -1108,7 +1111,7 @@ def register_trial(
         )
         if qc is not None:
             fields["growthQC"] = qc.fields()
-        sink.finish(fields, settings_record(params))
+        sink.finish(fields, settings_record(params, layout.exclusion))
     except BaseException:
         sink.abort()
         raise

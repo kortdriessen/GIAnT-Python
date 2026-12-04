@@ -46,6 +46,7 @@ from scipy.interpolate import PchipInterpolator
 from ...io.slap2_raster import (
     INVALID_SAMPLE,
     RasterLayout,
+    raster_exclusion,
     raster_layout,
     read_raster_samples,
 )
@@ -2677,7 +2678,8 @@ def recording_layout(dat_path: str | Path) -> RasterLayout:
     if any(size is None for f, size, _ in inputs if f.endswith(".dat")):
         return raster_layout(dat_path)
     path = _layout_path(dat_path)
-    key = (raster_layout, path, inputs)  # the reader too: tests replace it
+    # the reader too: tests replace it; and the pixels it is to leave out
+    key = (raster_layout, path, inputs, raster_exclusion(path)[1])
     with _LAYOUTS_LOCK:
         layout = _LAYOUTS.get(key)
         if layout is None:

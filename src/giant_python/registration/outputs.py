@@ -66,18 +66,23 @@ def unlit_masked(adata_path: str | Path) -> bool:
         return bool(np.asarray(f["slap2/unlitMasked"][()]).ravel()[0])
 
 
-def settings_record(params: MultiRoiRegistrationParams) -> dict:
+def settings_record(params: MultiRoiRegistrationParams, exclusion: str = "") -> dict:
     """Build the record of the settings that produced a trial's outputs, as saved with them.
 
     The trial table's align_params fields (MATLAB names) without
     overwriteExisting, which only decides whether outputs are made,
     plus frameVersion (:data:`FRAME_VERSION`); NaN (no junction limit)
-    is stored as None.
+    is stored as None. For a recording that had DMD pixels left out, also
+    rasterExclusion: the digest of their mask
+    (:func:`~giant_python.io.slap2_raster.raster_exclusion`), so that
+    outputs made with other pixels are not taken for these.
 
     Parameters
     ----------
     params : MultiRoiRegistrationParams
         Settings of the registration.
+    exclusion : str
+        The recording's exclusion digest (empty: no pixel left out).
 
     Returns
     -------
@@ -87,6 +92,8 @@ def settings_record(params: MultiRoiRegistrationParams) -> dict:
     record = params.to_matlab()
     record.pop("overwriteExisting")
     record["frameVersion"] = FRAME_VERSION
+    if exclusion:
+        record["rasterExclusion"] = exclusion
     return {
         key: None if isinstance(value, float) and math.isnan(value) else value
         for key, value in record.items()
