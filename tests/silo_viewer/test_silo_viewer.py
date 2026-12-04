@@ -124,6 +124,27 @@ def test_run_reads_the_summary(tmp_path):
         with pytest.raises(ValueError):
             bad()
 
+    block = run.trial_activity(1, 1)  # the activity channel (2)
+    assert block.dtype == np.float32 and block.shape == (N_FRAMES, 3)
+    for source in range(3):
+        np.testing.assert_allclose(
+            block[:, source],
+            trace("dF_denoised", source, 1)[N_FRAMES : 2 * N_FRAMES],
+            rtol=1e-6,
+        )
+    np.testing.assert_allclose(
+        run.trial_activity(1, 2, channel=1, kind="F0")[:, 2],
+        trace("F0", 2, 0)[2 * N_FRAMES :],
+        rtol=1e-6,
+    )
+    for bad in (
+        lambda: run.trial_activity(1, N_TRIALS),
+        lambda: run.trial_activity(1, 0, channel=3),
+        lambda: run.trial_activity(1, 0, kind="nope"),
+    ):
+        with pytest.raises(ValueError):
+            bad()
+
     one = run.source(1, 0)
     assert one["pixels"] == 9 and one["snr"] == 1.0
     assert one["trial_snr"] == [0.0, None, 2.0]
@@ -243,6 +264,12 @@ def test_api(server):
     assert d.size == TOTAL and d.sum() == 5
     t = json.loads(_get(url + "/api/trials?path=1")[0])
     assert t["n_frames"] == [N_FRAMES] * N_TRIALS
+    body, head = _get(url + "/api/activity?path=1&trial=2")
+    assert head["X-Shape"] == f"{N_FRAMES},3"
+    block = np.frombuffer(body, "<f4").reshape(N_FRAMES, 3)
+    np.testing.assert_allclose(
+        block[:, 1], trace("dF_denoised", 1, 1)[2 * N_FRAMES :], rtol=1e-6
+    )
     b = json.loads(_get(url + "/api/browse")[0])
     assert {"name": "run", "is_run": True} in b["dirs"]
 
@@ -255,6 +282,7 @@ def test_api_errors_and_open(server, tmp_path):
         ("/api/image?path=9&kind=act", 400),
         ("/api/trace?path=1&id=99&kind=dF_ls", 400),
         ("/api/source?path=1&id=99", 400),
+        ("/api/activity?path=1&trial=99", 400),
         ("/api/nothing", 404),
     ):
         with pytest.raises(urllib.error.HTTPError) as e:

@@ -63,6 +63,18 @@ button:disabled { opacity:.45; cursor:default; }
 #help .card { width:min(960px, 94vw); overflow:auto; display:grid; grid-template-columns:1fr 1fr; gap:4px 34px; }
 #help h3 { grid-column:1/-1; } #help h4 { margin:10px 0 4px; color:var(--dim); font-size:11px; letter-spacing:.08em; text-transform:uppercase; }
 #help dl { display:grid; grid-template-columns:104px 1fr; gap:3px 8px; margin:0; } #help dd { margin:0; color:#cfcdc6; }
+#modes { display:none; margin:10px 0 2px; } #modes button { flex:1; border-radius:0; padding:5px 6px; } #modes button:first-child { border-radius:6px 0 0 6px; } #modes button:last-child { border-radius:0 6px 6px 0; border-left:0; }
+#mv { position:absolute; inset:0; display:none; gap:2px; background:var(--line); }
+.mvp { position:relative; flex:1 1 0; min-width:0; background:var(--bg); }
+.mvp canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:crosshair; }
+.mvp .ttl { position:absolute; left:10px; top:7px; right:10px; pointer-events:none; text-shadow:0 0 4px #000, 0 0 2px #000; display:flex; gap:12px; flex-wrap:wrap; align-items:baseline; }
+.mvp .ttl b { font-size:14px; } .mvp .ttl span { color:#cfcdc6; } .mvp .ttl .warn { color:var(--warn); }
+.mvp .rd { position:absolute; left:8px; bottom:6px; background:#000a; border-radius:6px; padding:3px 8px; color:#d6d4cc; font:12px ui-monospace, monospace; pointer-events:none; white-space:pre; } .mvp .rd:empty { display:none; }
+#mvbar { flex:0 0 auto; display:none; flex-direction:column; background:var(--panel2); border-top:1px solid var(--line); }
+#mvctl { display:flex; gap:6px 14px; align-items:center; flex-wrap:wrap; padding:7px 10px 4px; }
+#mvctl .grp { display:flex; gap:4px; align-items:center; } #mvctl .lab { color:var(--dim); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+#mv-play { min-width:74px; font-weight:600; } #mv-time { font-variant-numeric:tabular-nums; }
+#mvtl { position:relative; height:92px; } #mvtl canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:ew-resize; }
 .sw { display:inline-block; width:12px; height:3px; vertical-align:middle; margin-right:4px; border-radius:2px; }
 label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; white-space:nowrap; }
 #spark { flex:0 0 auto; width:170px; height:18px; background:#141619; border-radius:3px; cursor:pointer; }
@@ -72,6 +84,17 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
   <div class="brand"><b>SILo Viewer</b><span>GIAnT-Python</span></div>
   <div class="row"><button class="primary" id="b-open">Open completed SILo run…</button><button id="b-help">Keys <kbd>?</kbd></button></div>
   <div id="runinfo" class="note"></div>
+  <div id="modes"><button id="mode-run" class="on" title="One path: images, seeds, footprints and the traces of a source">Images and traces</button><button id="mode-movie" title="Every path side by side, with the fitted activity played over the image (Tab)">Movie <kbd>Tab</kbd></button></div>
+  <div id="moviebody" style="display:none">
+    <h2>Layers</h2>
+    <div id="mlayers"></div>
+    <div id="mparams"></div>
+    <div class="row" id="mextras"></div>
+    <h2>Drawn on top</h2>
+    <div class="row"><label class="ck"><input type="checkbox" id="mv-fp">footprint outlines <kbd>p</kbd></label><label class="ck"><input type="checkbox" id="mv-roi" checked>ROIs <kbd>r</kbd></label></div>
+    <h2>What is played</h2>
+    <div class="note" id="mvnote"></div>
+  </div>
   <div id="sidebody" style="display:none">
     <h2>Imaging path</h2>
     <div class="row" id="paths"></div>
@@ -90,6 +113,7 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
 <div id="main">
   <div id="imgwrap">
     <canvas id="cv"></canvas>
+    <div id="mv"></div>
     <div id="title"></div><div id="hud"></div><div id="read"></div>
     <div id="empty"><h1>SILo Viewer</h1><div>Images, seeds, footprints and traces of one completed SILo run.</div><button class="primary" id="b-open2">Open completed SILo run…</button></div>
   </div>
@@ -113,6 +137,17 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
     <div id="chiprow"><div id="chips"><span class="note">Click a footprint or a seed in the image to see its traces here.</span></div>
       <div class="grp"><span class="lab">Trial</span><button id="tr-prev" title="Previous trial ([)">◀</button><input type="number" id="tr-num" min="1" style="width:62px" placeholder="all"><button id="tr-next" title="Next trial (])">▶</button><button id="tr-all" title="The whole recording (0)">all</button></div></div>
     <div id="tplot"><canvas id="tcv"></canvas><div id="tread"></div></div>
+  </div>
+  <div id="mvbar">
+    <div id="mvctl">
+      <div class="grp"><span class="lab">Trial</span><button id="mv-tprev" title="Previous trial ([)">◀</button><input type="number" id="mv-trial" min="1" style="width:64px"><button id="mv-tnext" title="Next trial (])">▶</button></div>
+      <div class="grp"><button id="mv-start" title="Start of the trial (0)">⏮</button><button id="mv-back" title="One frame back (←; Shift: 10)">◀</button><button id="mv-play" class="primary" title="Play or pause (Space)">▶ Play</button><button id="mv-fwd" title="One frame on (→; Shift: 10)">▶</button></div>
+      <div class="grp"><span class="lab">Speed</span><select id="mv-speed" title="Against real time"><option value="2">2 ×</option><option value="1">real time</option><option value="0.5">1/2</option><option value="0.25" selected>1/4</option><option value="0.1">1/10</option><option value="0.05">1/20</option></select></div>
+      <div class="grp"><span class="lab">Average</span><select id="mv-avg" title="Frames averaged into the picture (while playing never fewer than the frames a screen refresh covers, so nothing is skipped)"><option value="1" selected>1 frame</option><option value="2">2 frames</option><option value="4">4 frames</option><option value="8">8 frames</option><option value="16">16 frames</option></select></div>
+      <label class="ck" title="At the end of a trial go on with the next one"><input type="checkbox" id="mv-cont" checked>play on into the next trial</label>
+      <span id="mv-time"></span><span class="note" id="mv-status"></span>
+    </div>
+    <div id="mvtl"><canvas id="mvtlc"></canvas></div>
   </div>
 </div>
 </div>
@@ -161,6 +196,13 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
     <dt><kbd>1</kbd> <kbd>2</kbd></dt><dd>show or hide the least-squares / denoised trace</dd>
     <dt><kbd>t</kbd></dt><dd>next channel</dd>
     <dt><kbd>a</kbd> (pointer on the traces)</dt><dd>Y limits on auto / fixed</dd></dl>
+    <h4>Movie (<kbd>Tab</kbd> switches)</h4><dl>
+    <dt><kbd>Space</kbd></dt><dd>play or pause</dd>
+    <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>one frame back / on (<kbd>⇧</kbd>: 10)</dd>
+    <dt><kbd>[</kbd> <kbd>]</kbd> <kbd>0</kbd></dt><dd>previous / next trial / start of the trial</dd>
+    <dt>strip under the images</dt><dd>the summed fitted activity of each path over the trial; press or drag to go to a time</dd>
+    <dt><kbd>m</kbd> <kbd>a</kbd></dt><dd>make the base image / the fitted activity the active layer (<kbd>⇧</kbd>: show or hide); the image keys and the grab keys work as above, for every panel at once</dd>
+    <dt><kbd>p</kbd> <kbd>r</kbd></dt><dd>footprint outlines / ROIs</dd></dl>
     <h4>What you see</h4>
     <div class="note">Activity image: the combined image the seeds were found in, in robust SDs above its median. Seeds: every seed of the run, marked by what became of it. A seed removed by the kinetics test or the evidence test was extracted and then dropped; "never extracted" seeds (only known when the run kept its plan files) were dropped before the fit. Footprints: for every saved source the pixels its trace is solved from, with their weights (each footprint sums to 1). Traces are the run's own, trials one after another; time is recorded time, without the gaps between trials. F0 and F0 core are drawn on the same axis as the traces, in the same units, so in dF a baseline far below the events is a line near zero; "F0 + dF" puts the traces on top of it. Noise is the robust SD of dF_ls − dF_denoised.</div></div>
 </div></div>
@@ -173,15 +215,19 @@ const CMAPS = {
   inferno: ['#000004', '#1f0c48', '#550f6d', '#88226a', '#ba3655', '#e35933', '#f98e09', '#f9cb35', '#fcffa4'],
   viridis: ['#440154', '#472d7b', '#3b528b', '#2c728e', '#21918c', '#28ae80', '#5ec962', '#addc30', '#fde725'],
   hot: ['#000000', '#5a0000', '#b40000', '#ff1000', '#ff6a00', '#ffc400', '#ffff30', '#ffffff'],
+  'giant view': ['#000004', '#3b0f70', '#8c2981', '#de4968', '#fe9f6d', '#fcfdbf'],
   green: ['#000000', '#00ff66'], cyan: ['#000000', '#00e5ff'], red: ['#000000', '#ff3b30'], magenta: ['#000000', '#ff2bd6'],
 };
 const CMAP_NAMES = Object.keys(CMAPS), LUT = {};
+const CMAP_POS = { 'giant view': [0, 0.25, 0.5, 0.75, 0.9, 1] };       // where its colours sit (the others: evenly)
 function lut(name) {
   if (LUT[name]) return LUT[name];
   const st = CMAPS[name].map((h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)]);
   const out = new Uint8Array(256 * 3);
   for (let i = 0; i < 256; i++) {
-    const f = i / 255 * (st.length - 1), k = Math.min(st.length - 2, Math.floor(f)), u = f - k;
+    let k, u; const pos = CMAP_POS[name];
+    if (pos) { const x = i / 255; k = 0; while (k < pos.length - 2 && x > pos[k + 1]) k++; u = (x - pos[k]) / (pos[k + 1] - pos[k]); }
+    else { const f = i / 255 * (st.length - 1); k = Math.min(st.length - 2, Math.floor(f)); u = f - k; }
     for (let c = 0; c < 3; c++) out[i * 3 + c] = Math.round(st[k][c] * (1 - u) + st[k + 1][c] * u);
   }
   return (LUT[name] = out);
@@ -200,17 +246,20 @@ const fmt = (v, n = 2) => (v == null || !Number.isFinite(v) ? '–' : Math.abs(v
 
 // ------------------------------------------------------------------ state
 const S = {
-  meta: null, run: null, d: null, view: { cx: 0, cy: 0, z: 1 }, layer: 'base', grab: null, sel: null, hover: null, numbers: false,
+  mode: 'run', meta: null, run: null, d: null, view: { cx: 0, cy: 0, z: 1 }, layer: 'base', grab: null, sel: null, hover: null, numbers: false,
   L: {
     base: { vis: true, kind: 'mean', ch: 1, cmap: 'gray', lo: 0, hi: 1, gamma: 0.7, op: 1 },
     act: { vis: true, cmap: 'magma', lo: 2, hi: 15, gamma: 1, op: 0.85, blend: 'ramp' },
     fp: { vis: true, op: 0.7, cut: 0.1, gamma: 0.6, width: 1.2, by: 'source', fill: false },
     seeds: { vis: true, size: 3, width: 1.4, op: 1, show: { kept: true, kinetics: true, evidence: true, unused: true } },
     rois: { vis: true, width: 1.6, op: 1 },
+    // movie mode: the base image's low and high are in units of each panel's own range (0 and 1: its automatic range)
+    mbase: { vis: true, kind: 'mean', ch: 1, cmap: 'gray', lo: 0, hi: 1, gamma: 0.7, op: 1 },
+    mact: { vis: true, cmap: 'giant view', lo: 0, hi: 1, gamma: 0.5, op: 1, blend: 'ramp' },
   },
 };
 const LAYERS = ['base', 'act', 'fp', 'seeds', 'rois'];
-const LAYER_NAMES = { base: 'Base image', act: 'Activity image', fp: 'Footprints', seeds: 'Seeds', rois: 'ROIs' };
+const LAYER_NAMES = { mbase: 'Base image', mact: 'Fitted activity', base: 'Base image', act: 'Activity image', fp: 'Footprints', seeds: 'Seeds', rois: 'ROIs' };
 const LAYER_KEYS = { m: 'base', a: 'act', p: 'fp', s: 'seeds', r: 'rois' };
 const PARAMS = {
   base: [['o', 'op', 'opacity', 0, 1, 0.04], ['l', 'lo', 'low', null, null, null], ['h', 'hi', 'high', null, null, null], ['g', 'gamma', 'gamma', 0.2, 3, 0.05]],
@@ -218,6 +267,8 @@ const PARAMS = {
   fp: [['o', 'op', 'opacity', 0, 1, 0.04], ['l', 'cut', 'hide below (× peak)', 0, 0.95, 0.05], ['g', 'gamma', 'gamma', 0.2, 3, 0.05], ['w', 'width', 'outline width', 0.4, 6, 0.2]],
   seeds: [['o', 'op', 'opacity', 0, 1, 0.04], ['e', 'size', 'size (px)', 0.5, 15, 0.25], ['w', 'width', 'line width', 0.4, 6, 0.2]],
   rois: [['o', 'op', 'opacity', 0, 1, 0.04], ['w', 'width', 'line width', 0.4, 6, 0.2]],
+  mbase: [['o', 'op', 'opacity', 0, 1, 0.04], ['l', 'lo', 'low (× range)', -0.5, 1, 0.01], ['h', 'hi', 'high (× range)', 0.05, 3, 0.02], ['g', 'gamma', 'gamma', 0.2, 3, 0.05]],
+  mact: [['o', 'op', 'opacity', 0, 1, 0.04], ['l', 'lo', 'low (counts)', null, null, null], ['h', 'hi', 'high (counts)', null, null, null], ['g', 'gamma', 'gamma', 0.2, 3, 0.05]],
 };
 let P = null;                       // the data of the path on screen
 const off = { base: document.createElement('canvas'), act: document.createElement('canvas'), fp: document.createElement('canvas') };
@@ -456,7 +507,7 @@ function renderTitle() {
 const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 let hudTimer = null;
 function hud(text, sticky) { const el = $('hud'); el.textContent = text; el.style.display = 'block'; clearTimeout(hudTimer); if (!sticky) hudTimer = setTimeout(() => (el.style.display = 'none'), 2600); }
-function drawAll() { drawImage(); }
+function drawAll() { if (S.mode === 'movie') MV.draw(); else drawImage(); }
 
 // pointer on the image
 function toImage(e) { const g = geom(), r = cv.getBoundingClientRect(); return [(e.clientX - r.left - g.X0) / g.z, (e.clientY - r.top - g.Y0) / g.z]; }
@@ -532,8 +583,11 @@ function zoomSel() {
 // ------------------------------------------------------------------ side bar
 function renderSide() {
   const has = !!S.run; $('sidebody').style.display = has ? '' : 'none'; $('empty').style.display = has ? 'none' : 'flex';
-  if (!has) { $('runinfo').textContent = 'No run is open.'; return; }
+  if (!has) { $('runinfo').textContent = 'No run is open.'; $('modes').style.display = 'none'; $('moviebody').style.display = 'none'; return; }
   $('runinfo').innerHTML = `<b style="color:var(--text)">${esc(S.run.name)}</b><br>${esc(S.run.folder)}`;
+  $('modes').style.display = 'flex'; $('mode-run').classList.toggle('on', S.mode === 'run'); $('mode-movie').classList.toggle('on', S.mode === 'movie');
+  $('moviebody').style.display = S.mode === 'movie' ? '' : 'none';
+  if (S.mode === 'movie') { $('sidebody').style.display = 'none'; MV.side(); return; }
   $('paths').innerHTML = S.run.paths.map((p) => `<button data-d="${p.path}" class="${p.path === S.d ? 'on' : ''}" title="${p.shape[0]} × ${p.shape[1]} px, ${p.trials} trials">Path ${p.path}</button>`).join('');
   $('paths').querySelectorAll('button').forEach((b) => (b.onclick = () => showPath(+b.dataset.d)));
   if (!P) return;
@@ -553,14 +607,15 @@ function renderSide() {
 }
 function paramRange(k, row) {
   let [, , , lo, hi, step] = row;
-  if (lo == null) { const r = P.range[baseKind()] || [0, 1], span = Math.max(1e-9, r[1] - r[0]); lo = r[0] - 0.5 * span; hi = r[1] + 1.5 * span; step = span / 200; }
+  if (lo == null && k === 'mact') { const m = MV.autoHi || Math.max(1, S.L.mact.hi); lo = 0; hi = Math.max(4 * m, S.L.mact.hi); step = m / 100; }
+  else if (lo == null) { const r = P.range[baseKind()] || [0, 1], span = Math.max(1e-9, r[1] - r[0]); lo = r[0] - 0.5 * span; hi = r[1] + 1.5 * span; step = span / 200; }
   return [lo, hi, step];
 }
 function renderParams() {
-  const k = S.layer, L = S.L[k];
-  $('params').innerHTML = PARAMS[k].map((row) => { const [key, f, label] = row, [lo, hi, step] = paramRange(k, row);
+  const k = S.layer, L = S.L[k], box = $(S.mode === 'movie' ? 'mparams' : 'params');
+  box.innerHTML = PARAMS[k].map((row) => { const [key, f, label] = row, [lo, hi, step] = paramRange(k, row);
     return `<div class="param ${S.grab === f ? 'grab' : ''}" data-f="${f}"><kbd>${key}</kbd><span>${label}</span><input type="range" min="${lo}" max="${hi}" step="${step}" value="${L[f]}"><span class="val">${fmt(L[f])}</span></div>`; }).join('');
-  $('params').querySelectorAll('.param').forEach((el) => { const f = el.dataset.f; el.querySelector('input').oninput = (e) => { L[f] = +e.target.value; el.querySelector('.val').textContent = fmt(L[f]); drawAll(); }; });
+  box.querySelectorAll('.param').forEach((el) => { const f = el.dataset.f; el.querySelector('input').oninput = (e) => { L[f] = +e.target.value; el.querySelector('.val').textContent = fmt(L[f]); drawAll(); }; });
 }
 function renderExtras() {
   const k = S.layer, L = S.L[k], B = (id, label, on) => `<button id="${id}" class="${on ? 'on' : ''}">${label}</button>`; let h = '';
@@ -927,7 +982,7 @@ async function openRun(dir) {
   } catch (e) { $('o-err').textContent = e.message; }
 }
 function startRun() {
-  document.title = S.run ? `${S.run.name} · SILo Viewer` : 'SILo Viewer'; P = null; S.sel = null;
+  document.title = S.run ? `${S.run.name} · SILo Viewer` : 'SILo Viewer'; P = null; S.sel = null; MV.reset(); setMode('run', true);
   if (!S.run) { renderSide(); drawAll(); T.reset(); return; }
   const dm = /d=(\d+)/.exec(location.hash), want = dm ? +dm[1] : null, paths = S.run.paths.map((p) => p.path);
   S.L.base.ch = S.run.activity_channel; S.L.base.kind = 'mean';
@@ -940,6 +995,304 @@ $('b-help').onclick = () => ($('help').style.display = 'flex'); $('help').onclic
 $('open').onclick = (e) => { if (e.target.id === 'open') $('open').style.display = 'none'; };
 $('b-fit').onclick = fit; $('b-zoomsel').onclick = zoomSel;
 
+// ------------------------------------------------------------------ movie mode: every path side by side, fitted activity over the image
+// The fitted activity of a frame is, per pixel, the sum over the saved sources of footprint weight x dF_denoised: what
+// giant view renders into each trial's own movie, here on the consensus canvas with the footprints of the summary.
+const PATH_COLORS = ['#4aa3ff', '#ff9f43', '#7bd88f', '#ff6bd6'];
+function nice(x) { if (!Number.isFinite(x) || x === 0) return x; const p = Math.pow(10, Math.floor(Math.log10(Math.abs(x))) - 1); return parseFloat((Math.round(x / p) * p).toPrecision(6)); }
+function setMode(m, quiet) {
+  if (m === S.mode || (m === 'movie' && !S.run)) return;
+  S.mode = m; S.grab = null; $('hud').style.display = 'none';
+  const mv = m === 'movie';
+  for (const id of ['cv', 'title', 'read', 'split', 'tracewrap']) $(id).style.display = mv ? 'none' : '';
+  $('mv').style.display = mv ? 'flex' : 'none'; $('mvbar').style.display = mv ? 'flex' : 'none';
+  if (mv) { MV.runLayer = S.layer; S.layer = MV.layer || 'mact'; MV.enter(); } else { MV.layer = S.layer; S.layer = MV.runLayer || 'base'; MV.pause(); }
+  if (quiet) return;
+  renderSide(); drawAll(); if (!mv) T.draw();
+}
+const MV = {
+  ready: false, Q: [], trial: null, t: 0, dur: 0, playing: false, speed: 0.25, avg: 1, win: 1, cont: true, autoHi: null, showFp: false, showRoi: true,
+  gen: 0, seq: 0, autoFor: -1, loading: false, last: 0, layer: 'mact', runLayer: 'base', tl: document.createElement('canvas'), tlKey: '',
+  hz() { return S.run ? S.run.analyze_hz : 200; },
+  reset() { this.pause(); this.ready = false; this.Q = []; this.trial = null; this.t = 0; this.dur = 0; this.autoHi = null; this.gen++; this.seq++; this.autoFor = -1; this.tlKey = ''; $('mv').innerHTML = ''; $('mv-time').textContent = ''; $('mv-status').textContent = ''; },
+  enter() { if (!this.ready) this.init(); else this.draw(); },
+  init() {
+    this.ready = true; const gen = this.gen;
+    S.L.mbase.ch = S.run.activity_channel; S.L.mbase.kind = 'mean';
+    this.Q = S.run.paths.map((info, k) => {
+      const el = document.createElement('div'); el.className = 'mvp'; el.innerHTML = '<canvas></canvas><div class="ttl"></div><div class="rd"></div>'; $('mv').appendChild(el);
+      const [h, w] = info.shape;
+      const q = { d: info.path, k, info, el, cv: el.querySelector('canvas'), ttl: el.querySelector('.ttl'), rd: el.querySelector('.rd'), img: {}, range: {}, fp: null, union: null, imaged: 0,
+        rois: [], roiSegs: null, bounds: null, discard: null, act: null, nf: 0, ns: 0, pop: null, amp: null, buf: new Float32Array(h * w), blank: false,
+        view: null, off: { base: document.createElement('canvas'), act: document.createElement('canvas') }, aid: null, baseKey: '' };
+      this.pointer(q); return q;
+    });
+    for (const q of this.Q) {
+      const live = () => this.gen === gen;
+      api(`/api/trials?path=${q.d}`).then((r) => r.json()).then((j) => { const b = [0]; for (const n of j.n_frames) b.push(b[b.length - 1] + n); q.bounds = b; if (live() && this.Q.every((x) => x.bounds)) this.first(); }).catch((e) => hud(e.message));
+      api(`/api/frames?path=${q.d}`).then((r) => r.arrayBuffer()).then((b) => { q.discard = new Uint8Array(b); if (live()) { this.tlKey = ''; this.draw(); } }).catch(() => {});
+      api(`/api/footprints?path=${q.d}`).then(async (r) => {
+        const [n, m] = r.headers.get('X-Shape').split(',').map(Number), buf = await r.arrayBuffer();
+        q.fp = makeFp(new Int32Array(buf, 0, n + 1), new Int32Array(buf, 4 * (n + 1), m), new Float32Array(buf, 4 * (n + 1 + m), m), q.info.shape[1]);
+        const seen = new Uint8Array(q.buf.length), u = []; for (let i = 0; i < m; i++) { const px = q.fp.pix[i]; if (!seen[px]) { seen[px] = 1; u.push(px); } }
+        q.union = Int32Array.from(u); if (live()) this.draw();
+      }).catch((e) => hud(e.message));
+      api(`/api/sources?path=${q.d}`).then((r) => r.json()).then((j) => { q.rois = j.rois; if (j.rois.length) this.image(q, 'rois'); }).catch(() => {});
+      this.image(q, `mean${S.run.activity_channel}`);
+    }
+    this.side();
+  },
+  image(q, kind) {                      // an image of a panel's path, fetched once
+    if (q.img[kind] !== undefined) return q.img[kind] && !q.img[kind].then ? q.img[kind] : null;
+    const gen = this.gen;
+    q.img[kind] = api(`/api/image?path=${q.d}&kind=${kind}`).then(async (r) => {
+      const [h, w] = r.headers.get('X-Shape').split(',').map(Number), data = new Float32Array(await r.arrayBuffer());
+      q.img[kind] = { data, h, w };
+      if (kind === 'rois') q.roiSegs = roiOutlines(q.img[kind], q.rois.length);
+      else { q.range[kind] = [percentile(data, 0.01), percentile(data, 0.998)]; if (kind === `mean${S.run.activity_channel}`) { let c = 0; for (let i = 0; i < data.length; i++) if (data[i] === data[i]) c++; q.imaged = c; } }
+      if (this.gen === gen) this.draw();
+    }).catch((e) => { q.img[kind] = null; hud(e.message); });
+    return null;
+  },
+  nTrials() { return Math.max(0, ...this.Q.map((q) => (q.bounds ? q.bounds.length - 1 : 0))); },
+  frames(q, t) { return q.bounds && t < q.bounds.length - 1 ? q.bounds[t + 1] - q.bounds[t] : 0; },
+  hasFrames(t) { return this.Q.some((q) => this.frames(q, t) > 0); },
+  first() {                             // the trial the trace panel shows, else the first one with frames
+    let t = T.curTrial && S.d != null && P && P.bounds ? T.curTrial() : -1;
+    if (t < 0 || !this.hasFrames(t)) { t = 0; const n = this.nTrials(); while (t < n - 1 && !this.hasFrames(t)) t++; }
+    this.load(t, 0);
+  },
+  load(t, at, keep) {                   // read a trial's traces for every path, then show time `at` (seconds)
+    const n = this.nTrials(); if (!n) return; t = clamp(t, 0, n - 1);
+    const seq = ++this.seq, was = this.playing && keep; this.loading = true; this.trial = t; $('mv-status').textContent = 'reading the trial…'; $('mv-trial').value = t + 1;
+    Promise.all(this.Q.map((q) => this.frames(q, t) ? api(`/api/activity?path=${q.d}&trial=${t}`).then(async (r) => ({ shape: r.headers.get('X-Shape').split(',').map(Number), a: new Float32Array(await r.arrayBuffer()) })) : Promise.resolve(null))).then((res) => {
+      if (seq !== this.seq) return;
+      this.Q.forEach((q, i) => {
+        const x = res[i]; q.act = x ? x.a : null; q.nf = x ? x.shape[0] : 0; q.ns = x ? x.shape[1] : 0; q.amp = new Float32Array(q.ns); q.pop = null;
+        if (x) { const pop = (q.pop = new Float32Array(q.nf)); for (let i2 = 0; i2 < q.nf; i2++) { let sum = 0, any = false; const o = i2 * q.ns; for (let s2 = 0; s2 < q.ns; s2++) { const v = x.a[o + s2]; if (v === v) { sum += v; any = true; } } pop[i2] = any ? sum : NaN; } }
+      });
+      this.dur = Math.max(1, ...this.Q.map((q) => q.nf)) / this.hz(); this.t = clamp(at || 0, 0, this.dur); this.loading = false; this.tlKey = ''; $('mv-status').textContent = '';
+      if (!was) this.pause(); this.draw();
+    }).catch((e) => { if (seq === this.seq) { this.loading = false; $('mv-status').textContent = e.message; this.pause(); } });
+  },
+  compose(q, i0, i1) {                  // the fitted activity of frames [i0, i1) (their mean) into q.buf; false if every frame is blank
+    const n = q.fp ? Math.min(q.ns, q.fp.n) : 0, a = q.act, amp = q.amp, buf = q.buf, U = q.union; let cnt = 0;
+    for (let k = 0; k < U.length; k++) buf[U[k]] = 0;
+    if (!a || !n) return false;
+    amp.fill(0);
+    for (let i = i0; i < i1; i++) { const o = i * q.ns; let any = false; for (let s2 = 0; s2 < n; s2++) { const v = a[o + s2]; if (v === v) { amp[s2] += v; any = true; } } if (any) cnt++; }
+    if (!cnt) return false;
+    const F = q.fp;
+    for (let s2 = 0; s2 < n; s2++) { const v = amp[s2] / cnt; if (!(v > 0)) continue; for (let k = F.ptr[s2]; k < F.ptr[s2 + 1]; k++) buf[F.pix[k]] += F.w[k] * v; }
+    return true;
+  },
+  auto() {                              // high end of the colour scale, as giant view sets it: the 99.9th percentile over the imaged pixels (here over frames spread through the trial, every path)
+    const vals = []; let total = 0;
+    for (const q of this.Q) {
+      if (!q.act || !q.fp || !q.union || !q.imaged) continue;
+      const m = Math.min(q.nf, 150);
+      for (let j = 0; j < m; j++) { const i = Math.floor((j + 0.5) * q.nf / m); if (!this.compose(q, i, i + 1)) continue; total += q.imaged; for (let k = 0; k < q.union.length; k++) { const v = q.buf[q.union[k]]; if (v > 0) vals.push(v); } }
+    }
+    if (!vals.length) return false;
+    const v = Float32Array.from(vals).sort(), k = Math.floor(0.001 * total);
+    const hi = k < v.length ? v[v.length - 1 - k] : v[Math.floor(0.99 * (v.length - 1))];
+    this.autoHi = nice(hi) || hi; S.L.mact.lo = 0; S.L.mact.hi = this.autoHi; return true;
+  },
+  // ---- drawing
+  fitView(q) { const [h, w] = q.info.shape, r = q.cv.getBoundingClientRect(); q.view = { cx: w / 2, cy: h / 2, z: Math.max(0.05, Math.min((r.width - 24) / w, (r.height - 40) / h)) }; },
+  fit() { for (const q of this.Q) this.fitView(q); this.draw(); },
+  baseKind() { return `${S.L.mbase.kind}${S.L.mbase.ch}`; },
+  window(q) { const i = clamp(Math.floor(this.t * this.hz()), 0, Math.max(0, q.nf - 1)); return [i, Math.min(q.nf, i + Math.max(1, this.win))]; },
+  draw() {
+    if (S.mode !== 'movie' || !this.ready) return;
+    if (this.autoHi == null && this.autoFor !== this.seq && !this.loading && this.trial != null && this.Q.every((q) => !this.frames(q, this.trial) || (q.fp && q.imaged))) { this.autoFor = this.seq; if (this.auto()) this.side(); }
+    for (const q of this.Q) this.panel(q);
+    this.timeline(); this.label();
+  },
+  panel(q) {
+    const dpr = window.devicePixelRatio || 1, r = q.cv.getBoundingClientRect(); if (r.width < 2) return;
+    if (q.cv.width !== Math.round(r.width * dpr) || q.cv.height !== Math.round(r.height * dpr)) { q.cv.width = Math.round(r.width * dpr); q.cv.height = Math.round(r.height * dpr); }
+    if (!q.view) this.fitView(q);
+    const ctx = q.cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, r.width, r.height); ctx.imageSmoothingEnabled = false;
+    const [h, w] = q.info.shape, z = q.view.z, X0 = r.width / 2 - q.view.cx * z, Y0 = r.height / 2 - q.view.cy * z, B = S.L.mbase, A = S.L.mact;
+    ctx.fillStyle = '#0b0c0d'; ctx.fillRect(X0, Y0, w * z, h * z);
+    const kind = this.baseKind(), noF0 = B.kind === 'f0' && !q.info.has_f0, im = noF0 ? null : this.image(q, kind);
+    if (B.vis && im) {
+      const rg = q.range[kind], span = rg[1] - rg[0], key = [kind, B.cmap, B.lo, B.hi, B.gamma].join('|');
+      if (q.baseKey !== key) { paintScalar(q.off.base, im, { cmap: B.cmap, lo: rg[0] + B.lo * span, hi: rg[0] + B.hi * span, gamma: B.gamma }, false); q.baseKey = key; }
+      ctx.globalAlpha = B.op; ctx.drawImage(q.off.base, X0, Y0, w * z, h * z); ctx.globalAlpha = 1;
+    }
+    q.blank = false;
+    if (q.act && q.fp && q.union) {
+      const [i0, i1] = this.window(q); q.blank = !this.compose(q, i0, i1);
+      if (A.vis && !q.blank) {
+        if (!q.aid) { q.off.act.width = w; q.off.act.height = h; q.aid = q.off.act.getContext('2d').createImageData(w, h); }
+        const o = q.aid.data, t = lut(A.cmap), lo = A.lo, sc = 1 / Math.max(1e-12, A.hi - A.lo), g = A.gamma, ramp = A.blend === 'ramp', U = q.union, buf = q.buf;
+        for (let k = 0; k < U.length; k++) {
+          const px = U[k], j = px * 4; let u = (buf[px] - lo) * sc; u = u < 0 ? 0 : u > 1 ? 1 : u; if (g !== 1) u = Math.pow(u, g);
+          const c = (u * 255 + 0.5 | 0) * 3; o[j] = t[c]; o[j + 1] = t[c + 1]; o[j + 2] = t[c + 2]; o[j + 3] = ramp ? Math.min(255, u * 2.2 * 255) : 255;
+        }
+        q.off.act.getContext('2d').putImageData(q.aid, 0, 0);
+        ctx.globalAlpha = A.op; ctx.globalCompositeOperation = A.blend === 'add' ? 'lighter' : 'source-over';
+        ctx.drawImage(q.off.act, X0, Y0, w * z, h * z); ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+      }
+    }
+    const segs = (s2, col, lw) => { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); for (let k = 0; k < s2.length; k += 4) { ctx.moveTo(X0 + s2[k] * z, Y0 + s2[k + 1] * z); ctx.lineTo(X0 + s2[k + 2] * z, Y0 + s2[k + 3] * z); } ctx.stroke(); };
+    if (q.fp && (this.showFp || (S.sel && S.sel.type === 'source' && S.d === q.d))) {
+      const D = fpDer(q.fp, q.info.shape, S.L.fp.cut);
+      if (this.showFp) { ctx.globalAlpha = 0.55; for (let i = 0; i < q.fp.n; i++) if (D.size[i]) segs(D.segs[i], FP_COLORS[q.fp.col[i]], 1); ctx.globalAlpha = 1; }
+      if (S.sel && S.sel.type === 'source' && S.d === q.d && S.sel.id < q.fp.n) segs(D.segs[S.sel.id], '#ffffff', 1.6);
+    }
+    if (this.showRoi && q.roiSegs) q.rois.forEach((label, k) => {
+      const s2 = q.roiSegs[k + 1] || []; if (!s2.length) return; segs(s2, '#ff5fa2', 1.4);
+      let mx = Infinity, my = Infinity; for (let i = 0; i < s2.length; i += 4) if (s2[i + 1] < my || (s2[i + 1] === my && s2[i] < mx)) { my = s2[i + 1]; mx = s2[i]; }
+      ctx.fillStyle = '#ff5fa2'; ctx.font = '12px system-ui'; ctx.fillText(label, X0 + mx * z, Y0 + my * z - 4);
+    });
+    const none = this.trial != null && q.bounds && !this.frames(q, this.trial);
+    const html = `<b style="color:${PATH_COLORS[q.k % PATH_COLORS.length]}">Path ${q.d}</b><span>${B.kind === 'mean' ? 'mean' : 'F0'} image, channel ${B.ch}</span>` +
+      (noF0 ? '<span class="warn">this summary has no F0 image</span>' : '') + (q.fp ? `<span>${q.fp.n} sources</span>` : '<span>reading the footprints…</span>') +
+      (none ? '<span class="warn">no traces in this trial</span>' : q.blank && q.act ? '<span class="warn">discarded frame</span>' : '');
+    if (q.ttlHtml !== html) { q.ttl.innerHTML = html; q.ttlHtml = html; }
+  },
+  label() {
+    if (this.trial == null) { $('mv-time').textContent = ''; return; }
+    const hz = this.hz(), f = Math.floor(this.t * hz);
+    $('mv-time').textContent = `trial ${this.trial + 1} of ${this.nTrials()} · ${this.t.toFixed(3)} s of ${this.dur.toFixed(2)} s · frame ${f + 1}` + (this.win > 1 ? ` (mean of ${this.win})` : '');
+    const pl = this.playing ? '❚❚ Pause' : '▶ Play'; if ($('mv-play').textContent !== pl) $('mv-play').textContent = pl;
+  },
+  tlGeom() { const r = $('mvtlc').getBoundingClientRect(); return { W: r.width, H: r.height, px: 58, pw: Math.max(10, r.width - 58 - 16), py: 6, ph: Math.max(10, r.height - 6 - 20), left: r.left }; },
+  timeline() {                          // the summed fitted activity of each path over the trial, with the time shown
+    const c = $('mvtlc'), dpr = window.devicePixelRatio || 1, g = this.tlGeom(); if (g.W < 2) return;
+    if (c.width !== Math.round(g.W * dpr) || c.height !== Math.round(g.H * dpr)) { c.width = Math.round(g.W * dpr); c.height = Math.round(g.H * dpr); this.tlKey = ''; }
+    const key = `${this.seq}|${this.trial}|${c.width}|${c.height}|${this.Q.map((q) => (q.pop ? 1 : 0) + (q.discard ? 2 : 0)).join('')}`;
+    if (this.tlKey !== key) {
+      this.tlKey = key; const o = this.tl; o.width = c.width; o.height = c.height; const x = o.getContext('2d'); x.setTransform(dpr, 0, 0, dpr, 0, 0);
+      x.fillStyle = '#101214'; x.fillRect(g.px, g.py, g.pw, g.ph);
+      const hz = this.hz(), nmax = Math.max(1, Math.round(this.dur * hz)); let top = 0;
+      for (const q of this.Q) if (q.pop) for (let i = 0; i < q.nf; i++) if (q.pop[i] > top) top = q.pop[i];
+      const q0 = this.Q.find((q) => q.discard && q.bounds && q.nf);
+      if (q0) { x.fillStyle = '#ff5a5a2e'; const b0 = q0.bounds[this.trial]; let run = -1; for (let i = 0; i <= q0.nf; i++) { const d = i < q0.nf && q0.discard[b0 + i]; if (d && run < 0) run = i; if (!d && run >= 0) { x.fillRect(g.px + run / nmax * g.pw, g.py, Math.max(1, (i - run) / nmax * g.pw), g.ph); run = -1; } } }
+      this.Q.forEach((q) => {
+        if (!q.pop || !(top > 0)) return; x.strokeStyle = PATH_COLORS[q.k % PATH_COLORS.length]; x.lineWidth = 1; x.globalAlpha = 0.9; x.beginPath();
+        const cols = Math.ceil(g.pw), per = nmax / cols;
+        for (let cc = 0; cc < cols; cc++) { let lo = Infinity, hi = -Infinity; const e = Math.min(q.nf, Math.floor((cc + 1) * per) + 1); for (let i = Math.floor(cc * per); i < e; i++) { const v = q.pop[i]; if (v === v) { if (v < lo) lo = v; if (v > hi) hi = v; } }
+          if (lo <= hi) { const X = g.px + cc + 0.5; x.moveTo(X, g.py + g.ph - 1 - hi / top * (g.ph - 3)); x.lineTo(X, g.py + g.ph - 0.5 - lo / top * (g.ph - 3)); } }
+        x.stroke(); x.globalAlpha = 1;
+      });
+      x.font = '11px system-ui'; x.fillStyle = '#9a9890'; x.textAlign = 'center';
+      if (this.dur > 0) {
+        const raw = this.dur / Math.max(2, g.pw / 90), pw10 = Math.pow(10, Math.floor(Math.log10(raw))), mm = raw / pw10, st = (mm < 1.5 ? 1 : mm < 3.5 ? 2 : mm < 7.5 ? 5 : 10) * pw10;
+        for (let v = 0; st > 0 && v <= this.dur + 1e-9; v += st) x.fillText(`${+v.toFixed(3)} s`, g.px + v / this.dur * g.pw, g.py + g.ph + 14);
+      }
+      x.textAlign = 'left'; this.Q.forEach((q, i) => { x.fillStyle = PATH_COLORS[q.k % PATH_COLORS.length]; x.fillText(`Path ${q.d}`, 4, g.py + 11 + i * 14); });
+      x.fillStyle = '#6b6a64'; x.fillText('summed', 4, g.py + g.ph - 12); x.fillText('activity', 4, g.py + g.ph);
+    }
+    const ctx = c.getContext('2d'); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, c.width, c.height); ctx.drawImage(this.tl, 0, 0); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (this.dur > 0) { const X = Math.round(g.px + this.t / this.dur * g.pw) + 0.5; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(X, g.py - 3); ctx.lineTo(X, g.py + g.ph + 3); ctx.stroke(); }
+  },
+  // ---- time
+  seek(t) { this.t = clamp(t, 0, Math.max(0, this.dur - 0.5 / this.hz())); if (!this.playing) this.win = this.avg; this.draw(); },
+  step(n) { this.pause(); this.seek(this.t + n / this.hz()); },
+  stepTrial(dir) { if (this.trial == null) return; const n = this.nTrials(); let t = this.trial + dir; while (t >= 0 && t < n && !this.hasFrames(t)) t += dir; if (t >= 0 && t < n) this.load(t, 0, true); },
+  pause() { this.playing = false; this.win = this.avg; if (this.ready) this.label(); },
+  toggle() {
+    if (this.playing) { this.pause(); this.draw(); return; }
+    if (this.trial == null || this.loading) return;
+    if (this.t >= this.dur - 1.5 / this.hz()) this.t = 0;
+    this.playing = true; this.last = performance.now(); requestAnimationFrame((now) => this.tick(now));
+  },
+  tick(now) {
+    if (!this.playing || S.mode !== 'movie') return;
+    const dt = Math.min(0.1, Math.max(0, (now - this.last) / 1000)); this.last = now;
+    if (!this.loading) {
+      const adv = dt * this.speed; this.win = Math.max(this.avg, Math.max(1, Math.round(adv * this.hz()))); this.t += adv;
+      if (this.t >= this.dur) {
+        const n = this.nTrials(); let t = this.trial + 1; while (t < n && !this.hasFrames(t)) t++;
+        if (this.cont && t < n) this.load(t, 0, true); else { this.t = Math.max(0, this.dur - 1 / this.hz()); this.pause(); }
+      }
+      this.draw();
+    }
+    requestAnimationFrame((n2) => this.tick(n2));
+  },
+  // ---- pointer on a panel: wheel zooms, drag pans, double-click fits
+  pointer(q) {
+    const at = (e) => { const r = q.cv.getBoundingClientRect(), z = q.view.z; return [(e.clientX - r.left - r.width / 2) / z + q.view.cx, (e.clientY - r.top - r.height / 2) / z + q.view.cy, r]; };
+    q.cv.addEventListener('wheel', (e) => {
+      e.preventDefault(); if (S.grab) { nudge(e.deltaY < 0 ? 1 : -1, e.shiftKey); return; } if (!q.view) return;
+      const [ix, iy, r] = at(e), z = clamp(q.view.z * Math.exp(-e.deltaY * 0.0015), 0.05, 80);
+      q.view.z = z; q.view.cx = ix - (e.clientX - r.left - r.width / 2) / z; q.view.cy = iy - (e.clientY - r.top - r.height / 2) / z; this.panel(q);
+    }, { passive: false });
+    q.cv.addEventListener('mousedown', (e) => { if (q.view) this.drag = { q, x: e.clientX, y: e.clientY, cx: q.view.cx, cy: q.view.cy }; });
+    q.cv.addEventListener('dblclick', () => { this.fitView(q); this.panel(q); });
+    q.cv.addEventListener('mouseleave', () => (q.rd.textContent = ''));
+    q.cv.addEventListener('mousemove', (e) => {
+      if (this.drag || !q.view) return; const [x, y] = at(e), c = Math.floor(x), r = Math.floor(y), [h, w] = q.info.shape;
+      if (c < 0 || r < 0 || c >= w || r >= h) { q.rd.textContent = ''; return; }
+      const im = this.image(q, this.baseKind()), parts = [`row ${r}, col ${c}`];
+      if (im) parts.push(`${S.L.mbase.kind === 'mean' ? 'mean' : 'F0'} ${fmt(im.data[r * w + c])}`);
+      if (q.act) parts.push(`fitted activity ${fmt(q.buf[r * w + c])} counts`);
+      q.rd.textContent = parts.join(' · ');
+    });
+  },
+  // ---- side bar
+  side() {
+    if (S.mode !== 'movie') return;
+    if (S.layer !== 'mbase' && S.layer !== 'mact') S.layer = 'mact';
+    const L = S.L, chans = Math.max(1, ...this.Q.map((q) => q.info.channels)), B = (id, label, on) => `<button id="${id}" class="${on ? 'on' : ''}">${label}</button>`;
+    const sub = { mbase: `${L.mbase.kind === 'mean' ? 'mean' : 'F0'}, channel ${L.mbase.ch} · ${L.mbase.cmap}`, mact: `${L.mact.cmap} · ${L.mact.blend}` }, keys = { mbase: 'm', mact: 'a' };
+    $('mlayers').innerHTML = ['mbase', 'mact'].map((k) => `<div class="layer ${S.layer === k ? 'sel' : ''} ${L[k].vis ? '' : 'off'}" data-k="${k}"><input type="checkbox" ${L[k].vis ? 'checked' : ''}><div><span class="nm">${LAYER_NAMES[k]}</span> <small>${sub[k]}</small></div><kbd>${keys[k]}</kbd></div>`).join('');
+    $('mlayers').querySelectorAll('.layer').forEach((el) => {
+      const k = el.dataset.k; el.onclick = (e) => { if (e.target.tagName !== 'INPUT') { S.layer = k; S.grab = null; this.side(); } };
+      el.querySelector('input').onchange = (e) => { L[k].vis = e.target.checked; this.side(); this.draw(); };
+    });
+    renderParams();
+    let h = '';
+    if (S.layer === 'mbase') { h += B('mx-mean', 'Mean <kbd>i</kbd>', L.mbase.kind === 'mean') + B('mx-f0', 'F0', L.mbase.kind === 'f0'); for (let c = 1; c <= chans; c++) h += B(`mx-ch${c}`, `ch ${c}${c === 1 ? ' <kbd>y</kbd>' : ''}`, L.mbase.ch === c); h += B('mx-cmap', `${L.mbase.cmap} <kbd>c</kbd>`, false) + B('mx-auto', 'auto range', false); }
+    else h += B('mx-cmap', `${L.mact.cmap} <kbd>c</kbd>`, false) + B('mx-blend', `blend: ${L.mact.blend} <kbd>b</kbd>`, false) + B('mx-auto', 'auto range', false) + B('mx-def', 'defaults', false);
+    $('mextras').innerHTML = h;
+    const on = (id, fn) => { const el = $(id); if (el) el.onclick = () => { fn(); this.side(); this.draw(); }; };
+    on('mx-mean', () => (L.mbase.kind = 'mean')); on('mx-f0', () => (L.mbase.kind = 'f0')); for (let c = 1; c <= chans; c++) on(`mx-ch${c}`, () => (L.mbase.ch = c));
+    on('mx-cmap', () => cycleCmap(1)); on('mx-blend', () => this.blend());
+    on('mx-auto', () => { if (S.layer === 'mbase') { L.mbase.lo = 0; L.mbase.hi = 1; } else this.auto(); });
+    on('mx-def', () => { Object.assign(L.mact, { cmap: 'giant view', gamma: 0.5, op: 1, blend: 'ramp' }); this.auto(); });
+    $('mv-fp').checked = this.showFp; $('mv-roi').checked = this.showRoi;
+    $('mvnote').innerHTML = `Fitted activity: per pixel, the sum over the saved sources of footprint weight × <code>dF_denoised</code> (channel ${S.run.activity_channel}), in raw counts, at SILo's ${this.hz()} Hz frames. It is drawn on the consensus canvas with the footprints of the summary; <code>giant view</code> renders the same product into each trial's own 80 Hz movie.` +
+      (this.autoHi != null ? `<br>Colour scale as <code>giant view</code>'s: its colour map, square root (gamma 0.5), 0 to the 99.9th percentile of the fitted activity over the imaged pixels (${fmt(this.autoHi)} counts here, from frames spread through trial ${this.trial + 1}, every path).` : '');
+  },
+  blend() { const o = ['ramp', 'normal', 'add'], L = S.L.mact; L.blend = o[(o.indexOf(L.blend) + 1) % 3]; },
+  key(e, k, lk) {
+    if (S.grab && (k === 'ArrowUp' || k === 'ArrowDown')) { e.preventDefault(); nudge(k === 'ArrowUp' ? 1 : -1, e.shiftKey); return; }
+    if (k === ' ') { e.preventDefault(); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); this.toggle(); return; }
+    if (k === 'ArrowLeft' || k === 'ArrowRight') { e.preventDefault(); this.step((k === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 10 : 1)); return; }
+    if (k === '[' || k === ']') { this.stepTrial(k === ']' ? 1 : -1); return; }
+    if (k === '0' || k === 'Home') { this.seek(0); return; }
+    const L = S.L;
+    if (lk === 'm' || lk === 'a') { const n = lk === 'm' ? 'mbase' : 'mact'; if (e.shiftKey) L[n].vis = !L[n].vis; else { S.layer = n; S.grab = null; $('hud').style.display = 'none'; } }
+    else if (lk === 'v') L[S.layer].vis = !L[S.layer].vis;
+    else if (lk === 'f') { this.fit(); return; }
+    else if (lk === 'i') { S.layer = 'mbase'; L.mbase.kind = L.mbase.kind === 'mean' ? 'f0' : 'mean'; }
+    else if (lk === 'y') { S.layer = 'mbase'; L.mbase.ch = L.mbase.ch % Math.max(1, ...this.Q.map((q) => q.info.channels)) + 1; }
+    else if (lk === 'c') cycleCmap(e.shiftKey ? -1 : 1);
+    else if (lk === 'b') this.blend();
+    else if (lk === 'p') this.showFp = !this.showFp; else if (lk === 'r') this.showRoi = !this.showRoi;
+    else if (grab(lk)) return; else return;
+    this.side(); this.draw();
+  },
+};
+window.addEventListener('mousemove', (e) => { const d = MV.drag; if (!d) return; d.q.view.cx = d.cx - (e.clientX - d.x) / d.q.view.z; d.q.view.cy = d.cy - (e.clientY - d.y) / d.q.view.z; MV.panel(d.q); });
+window.addEventListener('mouseup', () => { MV.drag = null; MV.tdrag = false; });
+$('mode-run').onclick = () => setMode('run'); $('mode-movie').onclick = () => setMode('movie');
+$('mv-play').onclick = () => MV.toggle(); $('mv-start').onclick = () => MV.seek(0);
+$('mv-back').onclick = (e) => MV.step(e.shiftKey ? -10 : -1); $('mv-fwd').onclick = (e) => MV.step(e.shiftKey ? 10 : 1);
+$('mv-tprev').onclick = () => MV.stepTrial(-1); $('mv-tnext').onclick = () => MV.stepTrial(1);
+$('mv-trial').onchange = (e) => { const v = +e.target.value; if (v >= 1) MV.load(v - 1, 0, true); };
+$('mv-speed').onchange = (e) => (MV.speed = +e.target.value); $('mv-avg').onchange = (e) => { MV.avg = +e.target.value; if (!MV.playing) MV.win = MV.avg; MV.draw(); };
+$('mv-cont').onchange = (e) => (MV.cont = e.target.checked);
+$('mv-fp').onchange = (e) => { MV.showFp = e.target.checked; MV.draw(); }; $('mv-roi').onchange = (e) => { MV.showRoi = e.target.checked; MV.draw(); };
+{ const c = $('mvtlc'), go = (e) => { const g = MV.tlGeom(); if (MV.dur > 0) MV.seek((e.clientX - g.left - g.px) / g.pw * MV.dur); };
+  c.addEventListener('mousedown', (e) => { MV.pause(); MV.tdrag = true; go(e); e.preventDefault(); });
+  window.addEventListener('mousemove', (e) => { if (MV.tdrag) go(e); }); }
+
 // ------------------------------------------------------------------ keys
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') { if (e.key === 'Enter') e.target.blur(); return; }
@@ -947,6 +1300,8 @@ window.addEventListener('keydown', (e) => {
   const k = e.key, lk = k.toLowerCase();
   if (k === 'Escape') { $('help').style.display = 'none'; $('open').style.display = 'none'; if (S.grab) { S.grab = null; $('hud').style.display = 'none'; renderParams(); } return; }
   if (k === '?') { $('help').style.display = $('help').style.display === 'flex' ? 'none' : 'flex'; return; }
+  if (k === 'Tab' && S.run) { e.preventDefault(); setMode(S.mode === 'movie' ? 'run' : 'movie'); return; }
+  if (S.mode === 'movie') { MV.key(e, k, lk); return; }
   if (!P) return;
   if (S.grab && (k === 'ArrowUp' || k === 'ArrowDown')) { e.preventDefault(); nudge(k === 'ArrowUp' ? 1 : -1, e.shiftKey); return; }
   if (k === ',' || k === '.') { stepSource(k === '.' ? 1 : -1); return; }
@@ -967,7 +1322,7 @@ window.addEventListener('keydown', (e) => {
   else if (grab(lk)) return; else return;
   renderSide(); drawAll();
 });
-window.addEventListener('resize', () => { drawAll(); T.draw(); });
+window.addEventListener('resize', () => { drawAll(); if (S.mode !== 'movie') T.draw(); });
 
 // ------------------------------------------------------------------ start
 (async function () {

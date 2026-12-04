@@ -521,29 +521,67 @@ class SiloRun:
             raise ValueError(f"no {what} {i} (there are {n})")
         return i
 
+    def trial_activity(
+        self, d: int, trial: int, channel=None, kind: str = "dF_denoised"
+    ) -> np.ndarray:
+        """Every saved source's trace in one trial, float32 (frames,
+        sources): what the page's movie multiplies the footprints by.
+
+        Parameters
+        ----------
+        d : int
+        trial : int
+            Zero-based trial (one without frames gives an empty array).
+        channel : int, optional
+            One-based channel (default: the activity channel).
+        kind : str
+            One of :data:`TRACE_KINDS`.
+
+        Raises
+        ------
+        ValueError
+            For a trial, trace or channel the run does not have.
+        """
+        if kind not in TRACE_KINDS:
+            raise ValueError(f"unknown trace {kind!r}")
+        p = self.path(d)
+        t = self._index(trial, p.n_frames.size, "trial")
+        first = int(p.n_frames[:t].sum())
+        frames = slice(first, first + int(p.n_frames[t]))
+        if channel is None:
+            channel = self.activity_channel
+        key = f"Path{d}/sources/temporal/{kind}"
+        return self._read(key, frames, channel, slice(None))
+
     def _column(self, key: str, i: int, channel: int) -> np.ndarray:
         """``dataset[:, channel - 1, i]`` of a (frames, channels, items)
-        dataset. A contiguous dataset is read through a memory map: one
-        column of it is a strided read that h5py does element by
-        element."""
+        dataset."""
+        return self._read(key, slice(None), channel, i)
+
+    def _read(self, key: str, frames: slice, channel: int, item):
+        """``dataset[frames, channel - 1, item]`` of a (frames, channels,
+        items) dataset as float32. A contiguous dataset is read through a
+        memory map: one column of it is a strided read that h5py does
+        element by element."""
         if int(d := key[4 : key.index("/")]) not in self.paths:
             raise ValueError(f"the run has no path {d}")
         with h5py.File(self.experiment, "r") as f:
             if key not in f:
                 raise ValueError(f"the summary has no {key}")
             ds = f[key]
-            i = self._index(i, ds.shape[2], "item")
+            if not isinstance(item, slice):
+                item = self._index(item, ds.shape[2], "item")
             c = self._index(int(channel) - 1, ds.shape[1], "channel")
             offset = ds.id.get_offset()
             plain = ds.dtype.kind == "f" and ds.dtype.isnative
             if offset is None or not plain:
-                return np.asarray(ds[:, c, i], np.float32)
+                return np.asarray(ds[frames, c, item], np.float32)
             shape, dtype = ds.shape, ds.dtype
         mm = np.memmap(
             self.experiment, dtype=dtype, mode="r", offset=offset, shape=shape
         )
         try:
-            return np.asarray(mm[:, c, i], np.float32)
+            return np.asarray(mm[frames, c, item], np.float32)
         finally:
             del mm
 

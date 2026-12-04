@@ -9,6 +9,11 @@ the image is a trace panel for the chosen source or ROI: least-squares and
 denoised dF of either channel, with F0, the fitted events and the fit's
 residual noise laid over them, and limits set by dragging.
 
+The page's movie mode shows every path side by side: the mean or F0 image
+with the fitted activity played over it (each saved source's footprint
+times its ``dF_denoised``, on the consensus canvas, at SILo's frame rate),
+one trial at a time and the paths in step.
+
 Without ``RUN`` the page starts with its "Open completed SILo run" dialog,
 which lists the folders of this machine (the server's, when it runs
 elsewhere); the same dialog switches runs without restarting. Only the
@@ -24,7 +29,10 @@ footprint pixels), ``/api/source?path=&id=`` (JSON),
 ``/api/trace?path=&id=&kind=&channel=`` and
 ``/api/roi_trace?path=&id=&kind=&channel=`` (float32 over the frames),
 ``/api/frames?path=`` (uint8 over the frames: 1 where discarded),
-``/api/trials?path=`` (JSON: the frames of each trial).
+``/api/trials?path=`` (JSON: the frames of each trial),
+``/api/activity?path=&trial=&channel=`` (float32 frames x sources:
+``dF_denoised`` of every saved source in one zero-based trial, for the
+movie; ``X-Shape`` header).
 """
 
 from __future__ import annotations
@@ -223,6 +231,16 @@ class _Handler(_BaseHandler):
                     int(q.get("channel", run.activity_channel)),
                 )
                 self._send(200, _binary(a, np.float32), octet)
+            elif u.path == "/api/activity":
+                a = hub.need().trial_activity(
+                    int(q["path"]),
+                    int(q["trial"]),
+                    int(q["channel"]) if "channel" in q else None,
+                )
+                shape = ",".join(str(n) for n in a.shape)
+                self._send(
+                    200, _binary(a, np.float32), octet, {"X-Shape": shape}
+                )
             elif u.path == "/api/trials":
                 p = hub.need().path(int(q["path"]))
                 self._json({"n_frames": [int(n) for n in p.n_frames]})

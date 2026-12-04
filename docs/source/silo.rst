@@ -894,9 +894,28 @@ the limits, the strip above the plot shows the whole recording with the
 window on it, and a double-click goes back to everything. ``?`` on the
 page lists the keys.
 
-``giant view`` (next section) compares runs and shows the movie with the
-fit; ``giant silo-view`` reads a whole run in a second or two because it
-reads one source's traces at a time.
+**Movie.** The page's second mode (``Tab``) shows every imaging path side
+by side: the mean or F0 image of either channel, and over it the fitted
+activity, played one trial at a time with the paths in step. A frame's
+fitted activity is, per pixel, the sum over the saved sources of footprint
+weight times ``dF_denoised`` (activity channel), in raw counts: the
+product ``giant view`` renders into each trial's own 80 Hz movie, drawn
+here on the consensus canvas with the summary's footprints and at SILo's
+frame rate, so that it needs no movie and can lie over the static image.
+Its colour scale starts as ``giant view``'s (that colour map, square
+root, 0 to the 99.9th percentile over the imaged pixels, taken from frames
+spread through the first trial shown) and can be changed, as can the base
+image's; the base image's low and high are in units of each panel's own
+automatic range, so that one setting serves every path. The strip under
+the panels is each path's summed fitted activity over the trial (discarded
+frames shaded): press or drag in it to go to a time. Space plays (1/20 of
+real time to twice it; frames a screen refresh would skip are averaged
+in), the arrow keys step frames, ``[`` and ``]`` change the trial.
+
+``giant view`` (next section) compares runs and shows the registered movie
+with the fit and what it leaves; ``giant silo-view`` reads a whole run in
+a second or two because it reads one source's or one trial's traces at a
+time.
 
 Viewing a run
 -------------
