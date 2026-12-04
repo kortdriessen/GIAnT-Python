@@ -9,6 +9,12 @@ the image is a trace panel for the chosen source or ROI: least-squares and
 denoised dF of either channel, with F0, the fitted events and the fit's
 residual noise laid over them, and limits set by dragging.
 
+A bar under the image goes through the trials: each trial's own mean, F0
+and activity image in the session's frame, its mean image as registered
+(before the trial-to-trial alignment) and the mean of each half of the
+trial, with the alignment's numbers per trial (correlation with the
+template, shift, discarded frames, motion) as a strip to pick trials from.
+
 The page's movie mode shows every path side by side: the mean or F0 image
 with the fitted activity played over it (each saved source's footprint
 times its ``dF_denoised``, on the consensus canvas, at SILo's frame rate),
@@ -22,14 +28,19 @@ nothing is written.
 
 API (GET unless noted; used by the page): ``/api/meta``,
 ``/api/browse?dir=``, ``/api/open`` (POST, JSON ``{"dir": ...}``),
-``/api/image?path=&kind=`` (float32 rows x cols, ``X-Shape`` header),
+``/api/image?path=&kind=`` (float32 rows x cols, ``X-Shape`` header; with
+``&trial=&stage=`` one zero-based trial's image, see
+:meth:`~giant_python.silo_viewer.run.SiloRun.trial_image`; ``X-Finite``:
+its pixels with a value),
 ``/api/sources?path=`` (JSON), ``/api/footprints?path=`` (int32 ``ptr``,
 int32 ``pix``, float32 ``w``, one after the other; ``X-Shape``: sources,
 footprint pixels), ``/api/source?path=&id=`` (JSON),
 ``/api/trace?path=&id=&kind=&channel=`` and
 ``/api/roi_trace?path=&id=&kind=&channel=`` (float32 over the frames),
 ``/api/frames?path=`` (uint8 over the frames: 1 where discarded),
-``/api/trials?path=`` (JSON: the frames of each trial),
+``/api/trials?path=`` (JSON: the frames of each trial and what the run
+knows of its alignment, see
+:meth:`~giant_python.silo_viewer.run.SiloRun.trials`),
 ``/api/activity?path=&trial=&channel=`` (float32 frames x sources:
 ``dF_denoised`` of every saved source in one zero-based trial, for the
 movie; ``X-Shape`` header).
@@ -202,11 +213,21 @@ class _Handler(_BaseHandler):
             elif u.path == "/api/browse":
                 self._json(browse(q.get("dir") or hub.start_dir()))
             elif u.path == "/api/image":
-                img = hub.need().image(int(q["path"]), q.get("kind", "act"))
-                shape = ",".join(str(n) for n in img.shape)
-                self._send(
-                    200, _binary(img, np.float32), octet, {"X-Shape": shape}
-                )
+                run, kind = hub.need(), q.get("kind", "act")
+                if "trial" in q:
+                    img = run.trial_image(
+                        int(q["path"]),
+                        int(q["trial"]),
+                        kind,
+                        q.get("stage", "aligned"),
+                    )
+                else:
+                    img = run.image(int(q["path"]), kind)
+                head = {
+                    "X-Shape": ",".join(str(n) for n in img.shape),
+                    "X-Finite": str(int(np.isfinite(img).sum())),
+                }
+                self._send(200, _binary(img, np.float32), octet, head)
             elif u.path == "/api/sources":
                 self._json(hub.need().sources(int(q["path"])))
             elif u.path == "/api/footprints":
@@ -242,8 +263,7 @@ class _Handler(_BaseHandler):
                     200, _binary(a, np.float32), octet, {"X-Shape": shape}
                 )
             elif u.path == "/api/trials":
-                p = hub.need().path(int(q["path"]))
-                self._json({"n_frames": [int(n) for n in p.n_frames]})
+                self._json(hub.need().trials(int(q["path"])))
             elif u.path == "/api/frames":
                 p = hub.need().path(int(q["path"]))
                 self._send(200, _binary(p.discard, np.uint8), octet)

@@ -2,9 +2,15 @@
 
 A run is a folder with ``experiment_summary.h5`` (directly or in
 ``source_extraction/``), as ``giant silo`` writes it. Everything the page
-shows comes from that file; two more files add to it when they are there:
-``per_trial_summary.h5`` (each source's SNR per trial) and the plan files
-(``silo/plan/path<d>.h5``: the seeds that never became a source).
+shows of the session comes from that file; more files add to it when they
+are there: ``per_trial_summary.h5`` (each source's SNR per trial and each
+trial's images in the session's frame), the plan files
+(``silo/plan/path<d>.h5``: the seeds that never became a source and the
+trial-to-trial alignment's numbers), the localization files
+(``silo/localize/path<d>_trial<NNNN>.h5``: each trial's images before
+that alignment) and, next to the run folder or one above it, the session's
+``trial_table.h5`` (the trials' names, and registration's mean image of
+the trials SILo was not given).
 
 Images are returned as rows x columns of the consensus canvas, positions as
 zero-based ``(row, col)``. Traces are read one source and channel at a time
@@ -42,7 +48,15 @@ SEED_STATUS = ("kept", "kinetics", "evidence", "unused")
 removed by the evidence test (``min_source_snr``,
 ``min_source_event_rate``); or never extracted (the plan dropped it)."""
 
+TRIAL_STAGES = ("aligned", "registered", "half1", "half2")
+"""Which image of a trial: ``aligned`` (in the session's frame, as SILo
+averaged it), ``registered`` (the registered movie's mean image, before
+the trial-to-trial alignment) or the mean of the first or second half of
+the movie (``half1``, ``half2``; also before that alignment)."""
+
 _MAD = 1.4826022185056018
+_BLOCK = 16  # trials of the per-trial summary read at once
+_BLOCKS_KEPT = 8
 
 
 def is_run(folder) -> bool:
@@ -127,6 +141,8 @@ class PathData:
     has_plan: bool = False
     _footprints: Optional[tuple] = field(default=None, repr=False)
     _trial_snr: Optional[np.ndarray] = field(default=None, repr=False)
+    _trials: Optional[dict] = field(default=None, repr=False)
+    _offset: Optional[np.ndarray] = field(default=None, repr=False)
 
     @property
     def n_sources(self) -> int:
@@ -148,6 +164,9 @@ class SiloRun:
         The folder given and the one holding the summaries.
     experiment, per_trial : Path
         The two summary files (``per_trial`` may not exist).
+    table : Path or None
+        The session's ``trial_table.h5``, when it is in the run folder,
+        next to it or one folder above.
     paths : list of int
         The imaging paths in the summary (one-based).
     params : dict
@@ -160,7 +179,11 @@ class SiloRun:
         self.summaries = find_summaries(self.run_dir)
         self.experiment = self.summaries / "experiment_summary.h5"
         self.per_trial = self.summaries / "per_trial_summary.h5"
+        self.table = _find_table(self.run_dir, self.summaries)
+        self._session = None
         self._lock = threading.RLock()
+        self._blocks: dict = {}
+        self._block_lock = threading.Lock()
         self._paths: dict = {}
         with h5py.File(self.experiment, "r") as f:
             self.paths = sorted(
@@ -207,8 +230,10 @@ class SiloRun:
             "params": self.params,
             "attrs": self.attrs,
             "has_per_trial": self.per_trial.is_file(),
+            "trial_table": None if self.table is None else str(self.table),
             "paths": [],
         }
+        stages = {d: self._stages(d) for d in self.paths}
         with h5py.File(self.experiment, "r") as f:
             for d in self.paths:
                 g = f"Path{d}"
@@ -239,6 +264,9 @@ class SiloRun:
                         ],
                         "has_plan": _plan_file(self.run_dir, self.summaries, d)
                         is not None,
+                        "trial_stages": stages[d]["stages"],
+                        "trial_f0": stages[d]["f0"],
+                        "trial_act": stages[d]["act"],
                     }
                 )
         return out
@@ -560,33 +588,365 @@ class SiloRun:
 
     def _read(self, key: str, frames: slice, channel: int, item):
         """``dataset[frames, channel - 1, item]`` of a (frames, channels,
-        items) dataset as float32. A contiguous dataset is read through a
-        memory map: one column of it is a strided read that h5py does
-        element by element."""
+        items) dataset as float32 (see :func:`_slab`)."""
         if int(d := key[4 : key.index("/")]) not in self.paths:
             raise ValueError(f"the run has no path {d}")
-        with h5py.File(self.experiment, "r") as f:
-            if key not in f:
-                raise ValueError(f"the summary has no {key}")
-            ds = f[key]
+
+        def pick(shape):
+            """The selection, checked against the dataset's shape."""
+            it = item
             if not isinstance(item, slice):
-                item = self._index(item, ds.shape[2], "item")
-            c = self._index(int(channel) - 1, ds.shape[1], "channel")
-            offset = ds.id.get_offset()
-            plain = ds.dtype.kind == "f" and ds.dtype.isnative
-            if offset is None or not plain:
-                return np.asarray(ds[frames, c, item], np.float32)
-            shape, dtype = ds.shape, ds.dtype
-        mm = np.memmap(
-            self.experiment, dtype=dtype, mode="r", offset=offset, shape=shape
-        )
-        try:
-            return np.asarray(mm[frames, c, item], np.float32)
-        finally:
-            del mm
+                it = self._index(item, shape[2], "item")
+            c = self._index(int(channel) - 1, shape[1], "channel")
+            return frames, c, it
+
+        return np.asarray(_slab(self.experiment, key, pick), np.float32)
+
+    # -------------------------------------------------------------- trials
+    def _work(self, *parts) -> Optional[Path]:
+        """A file or folder of the run's work folder (``silo/`` next to
+        the summaries, or ``work/``), if it is there."""
+        for base in (self.run_dir / "work", self.summaries / "silo"):
+            p = base.joinpath(*parts)
+            if p.exists():
+                return p
+        return None
+
+    def _localize_file(self, d: int, t: int) -> Optional[Path]:
+        """The localization file of path ``d``, zero-based trial ``t``."""
+        return self._work("localize", f"path{d}_trial{t + 1:04d}.h5")
+
+    def _stages(self, d: int) -> dict:
+        """Which per-trial images path ``d`` has: ``stages`` (of
+        :data:`TRIAL_STAGES`), ``f0`` and ``act`` (aligned F0 and activity
+        images)."""
+        g = f"Path{d}/visualizations"
+        out = {"stages": [], "f0": False, "act": False}
+        if self.per_trial.is_file():
+            with h5py.File(self.per_trial, "r") as f:
+                if f"{g}/per_trial_mean_im" in f:
+                    out["stages"].append("aligned")
+                out["f0"] = f"{g}/per_trial_F0_im" in f
+                out["act"] = f"{g}/per_trial_act_im" in f
+        folder = self._work("localize")
+        files = () if folder is None else folder.glob(f"path{d}_trial*.h5")
+        localized = next(iter(files), None) is not None
+        if localized or self.table is not None:
+            out["stages"].append("registered")
+        if localized:
+            out["stages"] += ["half1", "half2"]
+        return out
+
+    def session(self):
+        """The session's trial table as ``giant view`` reads it
+        (:class:`~giant_python.viewer.trial.Session`), or None when the
+        table was not found or cannot be read."""
+        with self._lock:
+            if self._session is None and self.table is not None:
+                from ..viewer.trial import Session
+
+                try:
+                    self._session = Session(self.table)
+                except (OSError, KeyError, ValueError):
+                    self.table = None
+            return self._session
+
+    def trials(self, d: int) -> dict:
+        """What is known of every trial of path ``d``, for the page's
+        trial strip.
+
+        Returns
+        -------
+        dict
+            Lists over the trials. Always: ``n_frames`` (SILo's frames; 0:
+            not extracted), ``discarded`` (share of those frames SILo
+            discarded) and ``motion`` (px: the range of registration's
+            shifts within the trial, the larger of the two axes). With the
+            plan file (``has_plan``): ``given`` (SILo was given the
+            trial), ``used`` (it passed the alignment check and was
+            extracted), ``corr`` (correlation of its mean image with the
+            template; ``corr_thresh`` is what a used trial exceeds),
+            ``shift`` (``[rows, cols]``, px: where the session's frame
+            lies in the trial's registered image, without the raster
+            offset), ``offset`` (``[rows, cols]``: where the trial's image
+            starts on the raster, relative to the earliest), ``covered``
+            (share of the frame its activity image covers) and
+            ``template`` (the trials the template was made from). With the
+            trial table (``has_table``): ``name`` (the trial's file stem)
+            and ``registration_failed``. Numbers that are not known are
+            None.
+        """
+        p = self.path(d)
+        with self._lock:
+            if p._trials is None:
+                p._trials = self._read_trials(d, p)
+            return p._trials
+
+    def _read_trials(self, d: int, p: PathData) -> dict:
+        """Gather :meth:`trials` from the summary, the plan and the
+        trial table."""
+        n = int(p.n_frames.size)
+        out = {
+            "path": d,
+            "n_frames": [int(v) for v in p.n_frames],
+            "has_plan": False,
+            "has_table": False,
+        }
+        bounds = np.concatenate([[0], np.cumsum(p.n_frames)])
+        with h5py.File(self.experiment, "r") as f:
+            fi = f"Path{d}/frame_info"
+            shifts = [
+                _vec(_mat(f, f"{fi}/offline{a}shifts"), int(bounds[-1]))
+                for a in "XY"
+            ]
+        discarded, motion = [], []
+        for t in range(n):
+            s = slice(int(bounds[t]), int(bounds[t + 1]))
+            frac = p.discard[s].mean() if p.n_frames[t] else np.nan
+            discarded.append(_num(frac))
+            spans = [a[s][np.isfinite(a[s])] for a in shifts]
+            spans = [float(v.max() - v.min()) for v in spans if v.size]
+            motion.append(max(spans) if spans else None)
+        out["discarded"], out["motion"] = discarded, motion
+        plan = _plan_file(self.run_dir, self.summaries, d)
+        if plan is not None:
+            out.update(_plan_trials(plan, n))
+        if p._offset is None:
+            off = out.get("offset") or [[0, 0]] * n
+            p._offset = np.asarray(off, int).reshape(n, 2)
+        sess = self.session()
+        if sess is not None and d - 1 < sess.fn_adata.shape[0]:
+            from ..pipeline.silo_session import _grid, _read
+
+            names = [
+                sess._name(v).replace("_ALIGNMENTDATA.h5", "")
+                for v in sess.fn_adata[d - 1]
+            ]
+            out["name"] = (names + [""] * n)[:n]
+            key = "motion_correction/registration_failed"
+            with h5py.File(sess.table, "r") as f:
+                rm = "row_major" in f and bool(np.ravel(f["row_major"][()])[0])
+                bad = _read(f, key, rm)
+            if bad is not None:
+                bad = _grid(bad, sess.fn_adata.shape)[d - 1]
+                bad = [bool(v) for v in np.nan_to_num(bad.astype(float))]
+                out["registration_failed"] = (bad + [False] * n)[:n]
+            out["has_table"] = True
+        return out
+
+    def trial_image(
+        self, d: int, trial: int, kind: str, stage: str = "aligned"
+    ) -> np.ndarray:
+        """One trial's image of path ``d`` as float32 rows x cols of the
+        canvas (NaN where the trial has none; all NaN for a trial without
+        that image).
+
+        Parameters
+        ----------
+        d : int
+        trial : int
+            Zero-based trial.
+        kind : str
+            ``mean<c>`` or ``f0<c>`` (channel ``c``, one-based) or ``act``
+            (the trial's activity image in robust SDs above its own
+            median, see :func:`robust_z`).
+        stage : str
+            One of :data:`TRIAL_STAGES`. ``aligned`` images are the
+            per-trial summary's (``per_trial_mean_im``,
+            ``per_trial_F0_im``, ``per_trial_act_im``). The others are the
+            localization file's (``mean_im``, ``act_im``, ``half_ims``),
+            put on the canvas where the trial's image starts on the
+            raster; for a trial SILo was not given, ``registered`` is
+            registration's own ``meanIM``, found through the trial table.
+            F0 images exist only ``aligned``, activity images only
+            ``aligned`` and ``registered``.
+
+        Raises
+        ------
+        ValueError
+            For a trial, kind, channel or stage the run does not have.
+        """
+        p = self.path(d)
+        t = self._index(trial, p.n_frames.size, "trial")
+        if stage not in TRIAL_STAGES:
+            raise ValueError(f"unknown stage {stage!r}")
+        name, c = kind, None
+        if kind != "act":
+            name = "mean" if kind.startswith("mean") else "f0"
+            if not (kind.startswith(name) and kind[len(name) :].isdigit()):
+                raise ValueError(f"unknown image kind {kind!r}")
+            n_ch = p.mean.shape[0]
+            c = self._index(int(kind[len(name) :]) - 1, n_ch, "channel")
+        if stage == "aligned":
+            img = self._aligned(d, t, name, c)
+        elif name == "f0" or (name == "act" and stage != "registered"):
+            raise ValueError(f"a trial has no {kind} image at stage {stage}")
+        else:
+            img = self._registered(d, p, t, name, c, stage)
+        if name == "act":
+            img = robust_z(img)[0]
+        return np.asarray(img, np.float32)
+
+    def _aligned(self, d: int, t: int, name: str, c) -> np.ndarray:
+        """A trial's image in the session's frame, from the per-trial
+        summary (h5py shows (cols, rows, 1[, channels], trials)).
+
+        The trials are the dataset's last axis, so one trial's image is
+        spread over the whole dataset; a block of :data:`_BLOCK` trials
+        costs the same read, and the last blocks are kept."""
+        key = {"mean": "mean_im", "f0": "F0_im", "act": "act_im"}[name]
+        if not self.per_trial.is_file():
+            raise ValueError("the run has no per_trial_summary.h5")
+        first = t - t % _BLOCK
+        slot = (d, name, c, first)
+        with self._block_lock:
+            block = self._blocks.pop(slot, None)
+            if block is None:
+                sel = (slice(None), slice(None), 0)
+                sel += () if c is None else (c,)
+                block = _slab(
+                    self.per_trial,
+                    f"Path{d}/visualizations/per_trial_{key}",
+                    sel + (slice(first, first + _BLOCK),),
+                ).astype(np.float32)
+            self._blocks[slot] = block  # the newest last
+            while len(self._blocks) > _BLOCKS_KEPT:
+                self._blocks.pop(next(iter(self._blocks)))
+        return block[:, :, t - first].T
+
+    def _registered(self, d: int, p: PathData, t: int, name: str, c, stage):
+        """A trial's image before the trial-to-trial alignment, on the
+        canvas at the trial's raster offset."""
+        img = None
+        local = self._localize_file(d, t)
+        if local is not None:
+            with h5py.File(local, "r") as f:
+                key = "mean_im" if stage == "registered" else "half_ims"
+                if name == "act":
+                    img = f["act_im"][()] if "act_im" in f else None
+                elif key in f and c < f[key].shape[-1]:
+                    img = f[key][..., c]
+                    if key == "half_ims":
+                        img = img[int(stage[-1]) - 1]
+        elif name == "mean" and stage == "registered":
+            sess = self.session()
+            if sess is not None and d - 1 < sess.fn_adata.shape[0]:
+                file = sess.alignment_file(d - 1, t)
+                if str(sess.fn_adata[d - 1, t]).strip() and file.is_file():
+                    with h5py.File(file, "r") as f:
+                        # h5py: (cols, rows, channels)
+                        if "meanIM" in f and c < f["meanIM"].shape[-1]:
+                            img = f["meanIM"][:, :, c].T
+        out = np.full(p.shape, np.nan, np.float32)
+        if img is None:
+            return out
+        self.trials(d)  # the raster offsets
+        r0, c0 = (max(0, int(v)) for v in p._offset[t])
+        h = max(0, min(img.shape[0], p.shape[0] - r0))
+        w = max(0, min(img.shape[1], p.shape[1] - c0))
+        out[r0 : r0 + h, c0 : c0 + w] = img[:h, :w]
+        return out
 
 
 # ------------------------------------------------------------------ reading
+def _slab(path, key: str, sel) -> np.ndarray:
+    """``dataset[sel]`` of the HDF5 file ``path``.
+
+    A contiguous dataset of native floats is read through a memory map:
+    one item along the last axis is a strided read that h5py does element
+    by element.
+
+    Parameters
+    ----------
+    path : str or Path
+    key : str
+    sel : tuple or callable
+        The selection (integers and slices, one per axis), or a function
+        that makes it from the dataset's shape.
+
+    Raises
+    ------
+    ValueError
+        If the file has no such dataset, or the selection does not fit it.
+    """
+    with h5py.File(path, "r") as f:
+        if key not in f:
+            raise ValueError(f"the summary has no {key}")
+        ds = f[key]
+        if callable(sel):
+            sel = sel(ds.shape)
+        if len(sel) != ds.ndim or any(
+            isinstance(i, int) and not 0 <= i < n
+            for i, n in zip(sel, ds.shape)
+        ):
+            raise ValueError(f"{key} has no item {sel} (shape {ds.shape})")
+        offset = ds.id.get_offset()
+        plain = ds.dtype.kind == "f" and ds.dtype.isnative
+        if offset is None or not plain:
+            return np.asarray(ds[sel])
+        shape, dtype = ds.shape, ds.dtype
+    mm = np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=shape)
+    try:
+        return np.array(mm[sel])
+    finally:
+        del mm
+
+
+def _find_table(run_dir: Path, summaries: Path) -> Optional[Path]:
+    """The session's ``trial_table.h5``: in the run folder, next to it or
+    one folder above (where ``giant silo`` leaves its runs)."""
+    for folder in (run_dir, summaries, run_dir.parent, summaries.parent):
+        p = folder / "trial_table.h5"
+        if p.is_file():
+            return p
+    return None
+
+
+def _plan_trials(plan_path: Path, n: int) -> dict:
+    """The trial-to-trial alignment's numbers of a plan file, as lists
+    over ``n`` trials (see :meth:`SiloRun.trials`); empty for a plan
+    without them."""
+    with h5py.File(plan_path, "r") as f:
+        if "alignment/shifts" not in f:
+            return {}
+        a = f["alignment"]
+
+        def per_trial(name, width=None, fill=np.nan):
+            """An alignment dataset padded or cut to ``n`` trials."""
+            shape = (n,) if width is None else (n, width)
+            out = np.full(shape, fill, np.float64)
+            if name in a:
+                v = np.asarray(a[name][()], np.float64)
+                v = v.reshape((-1,) + shape[1:])[:n]
+                out[: v.shape[0]] = v
+            return out
+
+        offset = per_trial("frame_offset", 2, 0)
+        shift = per_trial("shifts", 2) + offset
+        corr = per_trial("corr")
+        covered = per_trial("act_valid_pix")
+        given = per_trial("keep_trials", fill=1) > 0
+        used = np.zeros(n, bool)
+        if "valid_trials" in a:
+            v = np.asarray(a["valid_trials"][()], int).ravel()
+            used[v[(v >= 0) & (v < n)]] = True
+        template = []
+        if "template_trials" in a:
+            template = [int(v) for v in np.ravel(a["template_trials"][()])]
+        thresh = f.attrs.get("corr_thresh")
+    return {
+        "has_plan": True,
+        "given": [bool(v) for v in given],
+        "used": [bool(v) for v in used],
+        "corr": [_num(v) for v in corr],
+        "corr_thresh": None if thresh is None else _num(thresh),
+        "shift": [[_num(r), _num(c)] for r, c in shift],
+        "offset": [[int(r), int(c)] for r, c in offset],
+        "covered": [_num(v) for v in covered],
+        "template": template,
+    }
+
+
 def _num(v):
     """A float for JSON: None when not finite."""
     v = float(v)

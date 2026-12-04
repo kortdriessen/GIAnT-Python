@@ -14,13 +14,16 @@ from giant_python.silo_viewer.server import Hub, browse, make_hub, make_server
 
 from .synthetic import (
     CENTRES,
+    CORR,
     N_FRAMES,
     N_TRIALS,
     REJECTED,
     UNUSED,
     H,
     W,
+    activity,
     footprint,
+    mean_images,
     trace,
     write_run,
 )
@@ -151,9 +154,96 @@ def test_run_reads_the_summary(tmp_path):
     assert run.path(1).discard[:6].tolist() == [True] * 5 + [False]
 
 
+def test_trial_images_and_numbers(tmp_path):
+    """Each trial's images at every stage, and what is known of it."""
+    run = SiloRun(write_run(tmp_path, table=True))
+    assert run.table == tmp_path.resolve() / "trial_table.h5"
+    info = run.describe()["paths"][0]
+    assert info["trial_stages"] == ["aligned", "registered", "half1", "half2"]
+    assert info["trial_f0"] and info["trial_act"]
+    mean, act = mean_images(), activity()
+
+    # in the session's frame, from the per-trial summary
+    for t in (0, 1):
+        for c in (1, 2):
+            a = run.trial_image(1, t, f"mean{c}")
+            assert a.dtype == np.float32 and a.shape == (H, W)
+            np.testing.assert_allclose(a, mean[c - 1] + t, equal_nan=True)
+        np.testing.assert_allclose(
+            run.trial_image(1, t, "f02"), (mean[1] + t) / 2, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            run.trial_image(1, t, "act"),
+            robust_z(act + t)[0],
+            atol=1e-4,
+            equal_nan=True,
+        )
+    assert np.isnan(run.trial_image(1, 2, "mean1")).all()
+
+    # before the trial-to-trial alignment, from the localization files
+    np.testing.assert_array_equal(
+        run.trial_image(1, 0, "mean1", "registered"), np.full((H, W), 100.0)
+    )
+    np.testing.assert_array_equal(
+        run.trial_image(1, 0, "mean2", "half1"), np.full((H, W), 99.5)
+    )
+    np.testing.assert_array_equal(
+        run.trial_image(1, 0, "mean2", "half2"), np.full((H, W), 101.5)
+    )
+    # the narrower image starts two columns later on the raster
+    a = run.trial_image(1, 1, "mean1", "registered")
+    assert np.isnan(a[:, :2]).all() and np.all(a[:, 2:] == 101.0)
+    a = run.trial_image(1, 1, "act", "registered")
+    np.testing.assert_allclose(
+        a[:, 2:], robust_z(act[:, : W - 2] + 1)[0], atol=1e-4, equal_nan=True
+    )
+    # a trial SILo was not given: registration's own mean image
+    np.testing.assert_array_equal(
+        run.trial_image(1, 2, "mean2", "registered"), np.full((H, W), 9.0)
+    )
+    assert np.isnan(run.trial_image(1, 2, "mean2", "half1")).all()
+    assert np.isnan(run.trial_image(1, 2, "act", "registered")).all()
+    for bad in (
+        lambda: run.trial_image(1, N_TRIALS, "mean1"),
+        lambda: run.trial_image(1, 0, "mean3"),
+        lambda: run.trial_image(1, 0, "nope"),
+        lambda: run.trial_image(1, 0, "mean1", "nope"),
+        lambda: run.trial_image(1, 0, "f01", "registered"),
+        lambda: run.trial_image(1, 0, "act", "half1"),
+        lambda: run.trial_image(2, 0, "mean1"),
+    ):
+        with pytest.raises(ValueError):
+            bad()
+
+    t = run.trials(1)
+    assert json.loads(json.dumps(t)) == t
+    assert t["n_frames"] == [N_FRAMES] * N_TRIALS
+    assert t["has_plan"] and t["has_table"]
+    assert t["given"] == [True, True, False]
+    assert t["used"] == [True, False, False]
+    assert t["corr"] == [CORR[0], CORR[1], None] and t["corr_thresh"] == 0.9
+    # without the raster offset
+    assert t["shift"] == [[0.5, -0.25], [1.0, -0.5], [None, None]]
+    assert t["offset"] == [[0, 0], [0, 2], [0, 0]]
+    assert t["covered"] == [0.5, 0.25, None] and t["template"] == [0]
+    assert t["name"] == ["E1T1DMD1", "E1T2DMD1", "E1T3DMD1"]
+    assert t["registration_failed"] == [False, False, True]
+    assert t["discarded"] == [5 / N_FRAMES, 0.0, 0.0]
+    np.testing.assert_allclose(t["motion"], [3.0, 3.0, 3.0])
+
+
 def test_run_without_plan_or_per_trial(tmp_path):
     """Neither file is needed; what they add is left out."""
     run = SiloRun(write_run(tmp_path, plan=False, per_trial=False))
+    info = run.describe()["paths"][0]
+    assert info["trial_stages"] == [] and not info["trial_f0"]
+    assert run.table is None and run.describe()["trial_table"] is None
+    t = run.trials(1)
+    assert not t["has_plan"] and not t["has_table"] and "corr" not in t
+    assert t["n_frames"] == [N_FRAMES] * N_TRIALS and len(t["motion"]) == 3
+    with pytest.raises(ValueError):
+        run.trial_image(1, 0, "mean1")
+    assert np.isnan(run.trial_image(1, 0, "mean1", "registered")).all()
     s = run.sources(1)
     assert s["counts"]["unused"] == 0 and not s["has_plan"]
     kept = [x for x in s["seeds"] if x["status"] == "kept"]
@@ -264,6 +354,17 @@ def test_api(server):
     assert d.size == TOTAL and d.sum() == 5
     t = json.loads(_get(url + "/api/trials?path=1")[0])
     assert t["n_frames"] == [N_FRAMES] * N_TRIALS
+    assert t["used"] == [True, False, False] and not t["has_table"]
+    body, head = _get(url + "/api/image?path=1&kind=mean1&trial=1")
+    assert head["X-Shape"] == f"{H},{W}" and head["X-Finite"] == str(H * W)
+    assert np.all(np.frombuffer(body, "<f4") == 8.0)
+    q = "path=1&kind=mean2&trial=1&stage=half2"
+    body, head = _get(f"{url}/api/image?{q}")
+    assert head["X-Finite"] == str(H * (W - 2))
+    assert np.nanmax(np.frombuffer(body, "<f4")) == 102.5
+    # a trial SILo was not given, without the trial table: no image
+    q = "path=1&kind=mean2&trial=2&stage=registered"
+    assert _get(f"{url}/api/image?{q}")[1]["X-Finite"] == "0"
     body, head = _get(url + "/api/activity?path=1&trial=2")
     assert head["X-Shape"] == f"{N_FRAMES},3"
     block = np.frombuffer(body, "<f4").reshape(N_FRAMES, 3)
@@ -283,6 +384,10 @@ def test_api_errors_and_open(server, tmp_path):
         ("/api/trace?path=1&id=99&kind=dF_ls", 400),
         ("/api/source?path=1&id=99", 400),
         ("/api/activity?path=1&trial=99", 400),
+        ("/api/image?path=1&kind=mean1&trial=99", 400),
+        ("/api/image?path=1&kind=mean1&trial=0&stage=nope", 400),
+        ("/api/image?path=1&kind=f01&trial=0&stage=half1", 400),
+        ("/api/trials?path=9", 400),
         ("/api/nothing", 404),
     ):
         with pytest.raises(urllib.error.HTTPError) as e:

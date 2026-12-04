@@ -75,6 +75,10 @@ button:disabled { opacity:.45; cursor:default; }
 #mvctl .grp { display:flex; gap:4px; align-items:center; } #mvctl .lab { color:var(--dim); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
 #mv-play { min-width:74px; font-weight:600; } #mv-time { font-variant-numeric:tabular-nums; }
 #mvtl { position:relative; height:92px; } #mvtl canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:ew-resize; }
+#trialbar { flex:0 0 auto; display:none; gap:5px 12px; align-items:center; flex-wrap:wrap; padding:5px 10px; background:var(--panel2); border-top:1px solid var(--line); }
+#trialbar .grp { display:flex; gap:4px; align-items:center; } #trialbar .lab { color:var(--dim); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+#tstrip { position:relative; flex:1 1 360px; min-width:220px; height:46px; } #tstrip canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:pointer; }
+#title .tr { color:var(--warn); font-weight:600; }
 .sw { display:inline-block; width:12px; height:3px; vertical-align:middle; margin-right:4px; border-radius:2px; }
 label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; white-space:nowrap; }
 #spark { flex:0 0 auto; width:170px; height:18px; background:#141619; border-radius:3px; cursor:pointer; }
@@ -116,6 +120,16 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
     <div id="mv"></div>
     <div id="title"></div><div id="hud"></div><div id="read"></div>
     <div id="empty"><h1>SILo Viewer</h1><div>Images, seeds, footprints and traces of one completed SILo run.</div><button class="primary" id="b-open2">Open completed SILo run…</button></div>
+  </div>
+  <div id="trialbar">
+    <div class="grp"><span class="lab">Trial images</span>
+      <button id="tb-ses" class="on" title="The session's images; k switches between them and the trial's">session</button>
+      <button id="tb-prev" title="Previous trial ([)">◀</button><input type="number" id="tb-num" min="1" style="width:62px" placeholder="–" title="Show the images of this trial"><button id="tb-next" title="Next trial (])">▶</button>
+      <button id="tb-play" title="Flip through the trials (Space)">▶ Flip</button>
+      <select id="tb-rate" title="Trials per second while flipping"><option value="1">1 / s</option><option value="2">2 / s</option><option value="4" selected>4 / s</option><option value="8">8 / s</option></select></div>
+    <div class="grp"><span class="lab">Image</span><select id="tb-stage" title="Which image of the trial (j: the next one)"></select></div>
+    <div class="grp"><span class="lab">Strip</span><select id="tb-metric" title="What the strip shows for every trial"></select></div>
+    <div id="tstrip" title=""><canvas id="tscv"></canvas></div>
   </div>
   <div id="split" title="Drag to resize the trace panel"></div>
   <div id="tracewrap">
@@ -177,6 +191,12 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
     <dt><kbd>q</kbd></dt><dd>footprints coloured by source / number of footprints on a pixel / weight</dd>
     <dt><kbd>x</kbd></dt><dd>footprints: outlines only / filled</dd>
     <dt><kbd>n</kbd></dt><dd>number the saved sources</dd></dl>
+    <h4>Trial images (the bar under the image)</h4><dl>
+    <dt><kbd>k</kbd></dt><dd>the session's images / the images of one trial (press again to compare the two)</dd>
+    <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>previous / next trial (a trace panel that shows one trial goes along)</dd>
+    <dt><kbd>j</kbd> / <kbd>⇧</kbd><kbd>j</kbd></dt><dd>next / previous image of the trial: aligned to the session, as registered, first half, second half</dd>
+    <dt><kbd>Space</kbd></dt><dd>flip through the trials, or stop</dd>
+    <dt>strip</dt><dd>one bar per trial; press or drag to choose a trial</dd></dl>
     <h4>Grab a value, then scroll</h4><dl>
     <dt><kbd>o</kbd></dt><dd>opacity of the active layer</dd>
     <dt><kbd>l</kbd> <kbd>h</kbd> <kbd>g</kbd></dt><dd>low, high and gamma of its colour scale (footprints: <kbd>l</kbd> hides weights below a share of each source's peak)</dd>
@@ -204,7 +224,8 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
     <dt><kbd>m</kbd> <kbd>a</kbd></dt><dd>make the base image / the fitted activity the active layer (<kbd>⇧</kbd>: show or hide); the image keys and the grab keys work as above, for every panel at once</dd>
     <dt><kbd>p</kbd> <kbd>r</kbd></dt><dd>footprint outlines / ROIs</dd></dl>
     <h4>What you see</h4>
-    <div class="note">Activity image: the combined image the seeds were found in, in robust SDs above its median. Seeds: every seed of the run, marked by what became of it. A seed removed by the kinetics test or the evidence test was extracted and then dropped; "never extracted" seeds (only known when the run kept its plan files) were dropped before the fit. Footprints: for every saved source the pixels its trace is solved from, with their weights (each footprint sums to 1). Traces are the run's own, trials one after another; time is recorded time, without the gaps between trials. F0 and F0 core are drawn on the same axis as the traces, in the same units, so in dF a baseline far below the events is a line near zero; "F0 + dF" puts the traces on top of it. Noise is the robust SD of dF_ls − dF_denoised.</div></div>
+    <div class="note">Activity image: the combined image the seeds were found in, in robust SDs above its median. Seeds: every seed of the run, marked by what became of it. A seed removed by the kinetics test or the evidence test was extracted and then dropped; "never extracted" seeds (only known when the run kept its plan files) were dropped before the fit. Footprints: for every saved source the pixels its trace is solved from, with their weights (each footprint sums to 1). Traces are the run's own, trials one after another; time is recorded time, without the gaps between trials. F0 and F0 core are drawn on the same axis as the traces, in the same units, so in dF a baseline far below the events is a line near zero; "F0 + dF" puts the traces on top of it. Noise is the robust SD of dF_ls − dF_denoised.</div>
+    <div class="note">Trial images. "Aligned": the trial's mean, F0 and activity image in the session's frame, as SILo averaged them. "As registered": the mean image of the trial's registered movie, before the trial-to-trial alignment, placed where the trial starts on the raster; for a trial SILo was not given it is registration's own mean image. "First half", "second half": the mean of each half of the registered movie; a difference between them is movement that registration left in the trial. The seeds, footprints and ROIs stay in the session's frame, so on the images before the alignment they are off by the trial's shift. A trial's activity image is in robust SDs above its own median. The colour scale does not change from trial to trial. Strip: blue trials were extracted, orange ones were dropped by SILo's alignment check (correlation with the template at or below the dashed line, or too little of the frame covered), red ones were not given to SILo (registration failed).</div></div>
 </div></div>
 <script>
 'use strict';
@@ -247,6 +268,7 @@ const fmt = (v, n = 2) => (v == null || !Number.isFinite(v) ? '–' : Math.abs(v
 // ------------------------------------------------------------------ state
 const S = {
   mode: 'run', meta: null, run: null, d: null, view: { cx: 0, cy: 0, z: 1 }, layer: 'base', grab: null, sel: null, hover: null, numbers: false,
+  trial: null, lastTrial: null, stage: 'aligned', metric: null,     // trial: null (the session's images) or the trial whose images are shown
   L: {
     base: { vis: true, kind: 'mean', ch: 1, cmap: 'gray', lo: 0, hi: 1, gamma: 0.7, op: 1 },
     act: { vis: true, cmap: 'magma', lo: 2, hi: 15, gamma: 1, op: 0.85, blend: 'ramp' },
@@ -280,18 +302,20 @@ async function api(url, opt) {
   if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch (e) { /* not JSON */ } throw new Error(m); }
   return r;
 }
-async function getImage(kind) {
+async function getImage(key) {         // key: an image kind of the session, or kind@stage@trial for one trial's image
   const p = P; if (!p) return null;
-  if (p.img[kind] !== undefined) return p.img[kind];
-  const pr = api(`/api/image?path=${p.d}&kind=${kind}`).then(async (r) => {
+  if (p.img[key] !== undefined) return p.img[key];
+  const [kind, stage, trial] = key.split('@');
+  const pr = api(`/api/image?path=${p.d}&kind=${kind}` + (stage ? `&stage=${stage}&trial=${trial}` : '')).then(async (r) => {
     const [h, w] = r.headers.get('X-Shape').split(',').map(Number), data = new Float32Array(await r.arrayBuffer());
-    p.img[kind] = { data, h, w };
+    p.img[key] = { data, h, w, key, finite: +(r.headers.get('X-Finite') || 1) };
+    if (stage) { p.tkeys.push(key); while (p.tkeys.length > 64) delete p.img[p.tkeys.shift()]; if (P === p) drawAll(); return p.img[key]; }
     if (kind !== 'act' && kind !== 'rois') p.range[kind] = [percentile(data, 0.01), percentile(data, 0.998)];
     if (kind === 'rois') p.roiSegs = roiOutlines(p.img[kind], p.src ? p.src.rois.length : 0);
     if (P === p) { afterImage(kind); drawAll(); renderSide(); }
     return p.img[kind];
-  }).catch((e) => { p.img[kind] = null; hud(e.message); return null; });
-  p.img[kind] = pr; return pr;
+  }).catch((e) => { p.img[key] = null; hud(e.message); return null; });
+  p.img[key] = pr; return pr;
 }
 const image = (kind) => { const im = P && P.img[kind]; return im && !im.then ? im : null; };
 function afterImage(kind) {            // first sight of a base image: its own colour range
@@ -306,8 +330,8 @@ function percentile(data, q) {
 async function loadMeta() { S.meta = await (await api('/api/meta')).json(); S.run = S.meta.run; }
 async function showPath(d) {
   const info = S.run.paths.find((x) => x.path === d); if (!info) return;
-  const p = (P = { d, info, img: {}, range: {}, ranged: {}, src: null, fp: null, discard: null, roiSegs: null, bounds: null });
-  S.d = d; S.sel = null; S.hover = null; T.reset();
+  const p = (P = { d, info, img: {}, range: {}, ranged: {}, src: null, fp: null, discard: null, roiSegs: null, bounds: null, tinfo: null, tkeys: [], last: null });
+  S.d = d; S.sel = null; S.hover = null; T.reset(); TB.build(); fetchBounds();
   if (!info.has_f0) S.L.base.kind = 'mean';
   S.L.base.ch = clamp(S.L.base.ch, 1, info.channels);
   Object.keys(paintKey).forEach((k) => delete paintKey[k]);
@@ -421,15 +445,14 @@ function drawImage() {
   const { W, H, z, X0, Y0 } = geom(), [h, w] = P.info.shape, L = S.L;
   ctx.imageSmoothingEnabled = false;
   ctx.fillStyle = '#0b0c0d'; ctx.fillRect(X0, Y0, w * z, h * z);
-  const base = image(baseKind());
+  const { base, act } = shown();
   if (L.base.vis && base) {
-    const k = ['b', P.d, baseKind(), L.base.cmap, L.base.lo, L.base.hi, L.base.gamma].join('|');
+    const k = ['b', P.d, base.key, L.base.cmap, L.base.lo, L.base.hi, L.base.gamma].join('|');
     if (paintKey.base !== k) { paintScalar(off.base, base, L.base, false); paintKey.base = k; }
     ctx.globalAlpha = L.base.op; ctx.drawImage(off.base, X0, Y0, w * z, h * z);
   }
-  const act = image('act');
   if (L.act.vis && act) {
-    const k = ['a', P.d, L.act.cmap, L.act.lo, L.act.hi, L.act.gamma, L.act.blend].join('|');
+    const k = ['a', P.d, act.key, L.act.cmap, L.act.lo, L.act.hi, L.act.gamma, L.act.blend].join('|');
     if (paintKey.act !== k) { paintScalar(off.act, act, L.act, L.act.blend === 'ramp'); paintKey.act = k; }
     ctx.globalAlpha = L.act.op; ctx.globalCompositeOperation = L.act.blend === 'add' ? 'lighter' : 'source-over';
     ctx.drawImage(off.act, X0, Y0, w * z, h * z); ctx.globalCompositeOperation = 'source-over';
@@ -500,14 +523,160 @@ function drawSeeds(ctx, X0, Y0, z, W, H, selSrc) {
 }
 function renderTitle() {
   if (!S.run || !P) { $('title').innerHTML = ''; return; }
-  const b = S.L.base, c = P.src ? P.src.counts : null;
-  $('title').innerHTML = `<b>${esc(S.run.name)}</b><span>path ${P.d}</span><span>${b.kind === 'mean' ? 'mean' : 'F0'} image, channel ${b.ch}</span>` +
-    (c ? `<span>${c.kept} sources · ${c.kinetics + c.evidence} removed${P.src.has_plan ? ` · ${c.unused} never extracted` : ''}</span>` : '');
+  const b = S.L.base, c = P.src ? P.src.counts : null, tv = tview(), I = P.tinfo;
+  let h = `<b>${esc(S.run.name)}</b><span>path ${P.d}</span><span>${(tv ? tv.kind : b.kind) === 'mean' ? 'mean' : 'F0'} image, channel ${b.ch}</span>`;
+  if (tv) {
+    const im = image(tv.base), name = I && I.name && I.name[tv.t] ? ` · ${esc(I.name[tv.t])}` : '';
+    h += `<span class="tr">trial ${tv.t + 1} of ${P.info.trials}${name} · ${STAGES[tv.stage][0]}${im ? (im.finite ? '' : ' · no image') : ' · reading…'}</span><span>${esc(trialText(I, tv.t))}</span>`;
+  } else if (c) h += `<span>${c.kept} sources · ${c.kinetics + c.evidence} removed${P.src.has_plan ? ` · ${c.unused} never extracted` : ''}</span>`;
+  if ($('title').innerHTML !== h) $('title').innerHTML = h;
 }
 const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 let hudTimer = null;
 function hud(text, sticky) { const el = $('hud'); el.textContent = text; el.style.display = 'block'; clearTimeout(hudTimer); if (!sticky) hudTimer = setTimeout(() => (el.style.display = 'none'), 2600); }
 function drawAll() { if (S.mode === 'movie') MV.draw(); else drawImage(); }
+
+// ------------------------------------------------------------------ trial images: one trial's own images in place of the session's
+const STAGES = {
+  aligned: ['aligned to the session', "the trial's images in the session's frame, as SILo averaged them"],
+  registered: ['as registered', "the mean image of the trial's registered movie, before the trial-to-trial alignment"],
+  half1: ['first half', 'the mean of the first half of the registered movie'],
+  half2: ['second half', 'the mean of the second half of the registered movie'],
+};
+const METRICS = { corr: 'alignment correlation', shift: 'alignment shift (px)', discarded: 'frames discarded (%)', motion: 'motion in the trial (px)' };
+const TSTATE = { used: '#4aa3ff', dropped: '#ff9f43', out: '#ff5a5a' };
+function tkeys(t) {                      // the images of trial t at the stage chosen: {t, stage, kind, base, act}
+  const st = P.info.trial_stages.includes(S.stage) ? S.stage : P.info.trial_stages[0]; if (!st) return null;
+  const kind = S.L.base.kind === 'f0' && st === 'aligned' && P.info.trial_f0 ? 'f0' : 'mean';
+  const as = st === 'aligned' ? (P.info.trial_act ? 'aligned' : null) : P.info.trial_stages.includes('registered') ? 'registered' : null;
+  return { t, stage: st, kind, base: `${kind}${S.L.base.ch}@${st}@${t}`, act: as ? `act@${as}@${t}` : null };
+}
+function tview() { return S.trial == null || !P ? null : tkeys(clamp(S.trial, 0, P.info.trials - 1)); }
+function shown() {                       // the base and activity image on screen: the session's, or a trial's (until those are here, the ones before stay)
+  const tv = tview(); if (!tv) return { base: image(baseKind()), act: image('act') };
+  for (const k of [tv.base, S.L.act.vis ? tv.act : null]) if (k && P.img[k] === undefined) getImage(k);
+  const base = image(tv.base), act = tv.act ? image(tv.act) : null;
+  if (base) P.last = { base: tv.base, act: act ? tv.act : P.last && P.last.act };
+  return { base: base || (P.last ? image(P.last.base) : null), act: act || (tv.act && P.last && P.last.act ? image(P.last.act) : null) };
+}
+function trialState(I, t) {              // used: extracted; dropped: by SILo's alignment check; out: SILo was not given it
+  if (!I) return 'used';
+  if (I.has_plan) return !I.given[t] ? 'out' : I.used[t] ? 'used' : 'dropped';
+  return I.n_frames[t] > 0 ? 'used' : 'out';
+}
+function trialText(I, t) {
+  if (!I) return ''; const st = trialState(I, t), failed = I.registration_failed && I.registration_failed[t], parts = [];
+  parts.push(st === 'used' ? 'extracted' : st === 'dropped' ? "dropped by SILo's alignment check" : failed ? 'registration failed: not given to SILo' : I.has_plan ? 'not given to SILo' : 'not extracted');
+  if (failed && st !== 'out') parts.push('registration failed');
+  if (I.corr && I.corr[t] != null) parts.push(`corr ${I.corr[t].toFixed(3)}` + (st === 'dropped' && I.corr_thresh != null ? ` (kept above ${I.corr_thresh.toFixed(3)})` : ''));
+  if (st === 'dropped' && I.covered && I.covered[t] != null && I.corr && I.corr[t] > I.corr_thresh) parts.push(`covers ${(100 * I.covered[t]).toFixed(1)}% of the frame`);
+  if (I.shift && I.shift[t][0] != null) parts.push(`shift ${I.shift[t][0].toFixed(2)}, ${I.shift[t][1].toFixed(2)} px (rows, cols)`);
+  if (I.offset && (I.offset[t][0] || I.offset[t][1])) parts.push(`starts ${I.offset[t][0]}, ${I.offset[t][1]} px later on the raster`);
+  if (I.motion[t] != null) parts.push(`motion ${I.motion[t].toFixed(1)} px`);
+  if (I.discarded[t] != null) parts.push(`${(100 * I.discarded[t]).toFixed(1)}% of frames discarded`);
+  return parts.join(' · ');
+}
+function trialHasImage(t, stage) {       // whether trial t has an image at the stage (as far as the page knows)
+  const I = P.tinfo; if (!I || !I.has_plan || trialState(I, t) !== 'out') return true;
+  return stage === 'registered' && I.has_table && !!(I.name && I.name[t]);
+}
+function setHash() {
+  if (!S.run) return; const sel = S.sel;
+  history.replaceState(null, '', `#d=${S.d}` + (sel ? `&${sel.type === 'roi' ? 'r' : 's'}=${sel.id + 1}` : '') + (S.trial != null ? `&t=${S.trial + 1}&g=${S.stage}` : ''));   // not a new entry of the tab's history for every trial
+}
+function setTrial(t) {                   // show the images of trial t (null: the session's)
+  if (!P) return;
+  if (t != null) {
+    if (!P.info.trial_stages.length) { hud('This run folder holds no per-trial images (no per_trial_summary.h5 and no silo/localize)'); return; }
+    t = clamp(t, 0, P.info.trials - 1); S.lastTrial = t;
+    if (S.L.base.kind === 'f0' && tkeys(t).kind !== 'f0') { S.trial = null; setBase('mean'); renderSide(); hud('A trial has an F0 image only aligned to the session: showing its mean image'); }
+    if (T.curTrial() >= 0) T.trial(t);                 // a trace panel that shows one trial goes along
+    for (const u of [t + 1, t - 1, t + 2]) if (u >= 0 && u < P.info.trials) { const q = tkeys(u); getImage(q.base); if (q.act && S.L.act.vis) getImage(q.act); }
+  }
+  S.trial = t; TB.sync(); setHash(); drawAll();
+}
+function setStage(st) {
+  if (!P || !P.info.trial_stages.includes(st)) return; S.stage = st;
+  setTrial(S.trial != null ? S.trial : TB.pick());
+}
+const TB = {
+  playing: false, rate: 4, timer: null, hover: -1, drag: false,
+  pick() { const c = P && P.bounds ? T.curTrial() : -1; return c >= 0 ? c : S.lastTrial != null ? S.lastTrial : 0; },
+  build() {                             // the bar's choices for the path on screen
+    const st = P ? P.info.trial_stages : [];
+    $('tb-stage').innerHTML = st.map((k) => `<option value="${k}" title="${esc(STAGES[k][1])}">${STAGES[k][0]}</option>`).join('') || '<option>none kept</option>';
+    for (const id of ['tb-prev', 'tb-next', 'tb-num', 'tb-play', 'tb-stage', 'tb-rate']) $(id).disabled = !st.length;
+    this.sync();
+  },
+  sync() {
+    if (!P) return; const I = P.tinfo, n = P.info.trials;
+    const ms = Object.keys(METRICS).filter((k) => (k !== 'corr' && k !== 'shift') || (I && I.has_plan));
+    if (!ms.includes(S.metric)) S.metric = I ? ms[0] : null;
+    const html = ms.map((k) => `<option value="${k}">${METRICS[k]}</option>`).join(''); if ($('tb-metric').dataset.h !== html) { $('tb-metric').innerHTML = html; $('tb-metric').dataset.h = html; }
+    if (S.metric) $('tb-metric').value = S.metric;
+    $('tb-ses').classList.toggle('on', S.trial == null); $('tb-num').max = n; $('tb-num').value = S.trial == null ? '' : clamp(S.trial, 0, n - 1) + 1;
+    const tv = tview(); if (tv) $('tb-stage').value = tv.stage;
+    const pl = this.playing ? '❚❚ Stop' : '▶ Flip'; if ($('tb-play').textContent !== pl) $('tb-play').textContent = pl; $('tb-play').classList.toggle('on', this.playing);
+    this.draw();
+  },
+  value(I, t) {
+    const m = S.metric;
+    if (m === 'corr') return I.corr ? I.corr[t] : null;
+    if (m === 'shift') return I.shift && I.shift[t][0] != null ? Math.hypot(I.shift[t][0], I.shift[t][1]) : null;
+    if (m === 'discarded') return I.discarded[t] != null ? 100 * I.discarded[t] : null;
+    return I.motion[t];
+  },
+  geom() { const r = $('tscv').getBoundingClientRect(); return { W: r.width, H: r.height, px: 44, pw: Math.max(10, r.width - 44 - 4), left: r.left }; },
+  at(e) { const g = this.geom(), n = P ? P.info.trials : 0; return n ? clamp(Math.floor((e.clientX - g.left - g.px) / g.pw * n), 0, n - 1) : -1; },
+  draw() {                              // one bar per trial, coloured by what became of the trial
+    const c = $('tscv'), dpr = window.devicePixelRatio || 1, g = this.geom(); if (g.W < 2) return;
+    if (c.width !== Math.round(g.W * dpr) || c.height !== Math.round(g.H * dpr)) { c.width = Math.round(g.W * dpr); c.height = Math.round(g.H * dpr); }
+    const ctx = c.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, g.W, g.H);
+    if (!P) return; const I = P.tinfo, n = P.info.trials, top = 4, bot = g.H - 3;
+    ctx.fillStyle = '#101214'; ctx.fillRect(g.px, 0, g.pw, g.H);
+    if (!I || !n) return;
+    let lo = Infinity, hi = -Infinity; for (let t = 0; t < n; t++) { const v = this.value(I, t); if (v != null) { if (v < lo) lo = v; if (v > hi) hi = v; } }
+    const thr = S.metric === 'corr' ? I.corr_thresh : null;
+    if (S.metric === 'corr') { hi = 1; if (thr != null) lo = Math.min(lo, thr); lo = Math.max(0, Math.min(lo - 0.03, 0.9)); } else lo = 0;
+    if (!(hi > lo)) hi = lo + 1;
+    const bw = g.pw / n, gap = bw > 3 ? 1 : 0, y = (v) => bot - clamp((v - lo) / (hi - lo), 0, 1) * (bot - top);
+    for (let t = 0; t < n; t++) {
+      const st = trialState(I, t), v = this.value(I, t), x = g.px + t * bw;
+      if (v == null) { ctx.fillStyle = st === 'out' ? TSTATE.out : '#3a3e45'; ctx.globalAlpha = st === 'out' ? 0.75 : 1; ctx.fillRect(x, bot - 5, Math.max(1, bw - gap), 5); ctx.globalAlpha = 1; continue; }
+      ctx.fillStyle = TSTATE[st]; const yy = Math.min(y(v), bot - 1.5); ctx.fillRect(x, yy, Math.max(1, bw - gap), bot - yy);
+    }
+    if (thr != null) { ctx.strokeStyle = '#e6e4decc'; ctx.lineWidth = 1; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(g.px, Math.round(y(thr)) + 0.5); ctx.lineTo(g.px + g.pw, Math.round(y(thr)) + 0.5); ctx.stroke(); ctx.setLineDash([]); }
+    const mark = (t, col) => { if (t < 0 || t >= n) return; ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.strokeRect(g.px + t * bw - 0.75, 0.75, Math.max(2.5, bw) + 0.5, g.H - 1.5); };
+    if (this.hover >= 0 && this.hover !== S.trial) mark(this.hover, '#ffffff66');
+    if (S.trial != null) mark(S.trial, '#ffffff');
+    const f = (v) => (S.metric === 'corr' ? v.toFixed(2) : v >= 100 ? v.toFixed(0) : v.toFixed(1));
+    ctx.fillStyle = '#9a9890'; ctx.font = '10px system-ui'; ctx.textAlign = 'right'; ctx.fillText(f(hi), g.px - 4, top + 8); ctx.fillText(f(lo), g.px - 4, bot); ctx.textAlign = 'left';
+  },
+  step(dir) { if (!P) return; this.stop(); setTrial(S.trial == null ? this.pick() : S.trial + dir); },
+  toggle() {
+    if (this.playing) { this.stop(); return; }
+    if (!P || !P.info.trial_stages.length) { setTrial(0); return; }
+    this.playing = true; if (S.trial == null) setTrial(this.pick()); else this.sync();
+    this.timer = setTimeout(() => this.tick(), 1000 / this.rate);
+  },
+  stop() { if (!this.playing) return; this.playing = false; clearTimeout(this.timer); this.sync(); },
+  tick() {                              // the next trial that has an image, once the one on screen has been drawn
+    if (!this.playing) return; const tv = S.mode === 'run' ? tview() : null; if (!tv) { this.stop(); return; }
+    const here = !!image(tv.base);
+    if (here) { const n = P.info.trials; let t = tv.t; for (let i = 0; i < n; i++) { t = (t + 1) % n; if (trialHasImage(t, tv.stage)) break; } setTrial(t); }
+    this.timer = setTimeout(() => this.tick(), here ? 1000 / this.rate : 40);
+  },
+};
+$('tb-ses').onclick = () => { TB.stop(); setTrial(null); }; $('tb-prev').onclick = () => TB.step(-1); $('tb-next').onclick = () => TB.step(1);
+$('tb-num').onchange = (e) => { const v = +e.target.value; TB.stop(); setTrial(v >= 1 ? v - 1 : null); };
+$('tb-play').onclick = () => TB.toggle(); $('tb-rate').onchange = (e) => (TB.rate = +e.target.value);
+$('tb-stage').onchange = (e) => { setStage(e.target.value); e.target.blur(); }; $('tb-metric').onchange = (e) => { S.metric = e.target.value; TB.draw(); e.target.blur(); };
+{ const c = $('tscv'), say = (e) => { const t = TB.at(e), I = P && P.tinfo; TB.hover = t; if (t >= 0 && I) $('read').textContent = `trial ${t + 1}${I.name && I.name[t] ? ' · ' + I.name[t] : ''}\n${trialText(I, t)}`; TB.draw(); };
+  c.addEventListener('mousedown', (e) => { if (!P) return; TB.stop(); TB.drag = true; setTrial(TB.at(e)); e.preventDefault(); });
+  c.addEventListener('mousemove', (e) => { if (P && !TB.drag) say(e); });
+  c.addEventListener('mouseleave', () => { TB.hover = -1; $('read').textContent = ''; TB.draw(); });
+  window.addEventListener('mousemove', (e) => { if (TB.drag && P) { const t = TB.at(e); if (t !== S.trial) setTrial(t); } });
+  window.addEventListener('mouseup', () => (TB.drag = false)); }
 
 // pointer on the image
 function toImage(e) { const g = geom(), r = cv.getBoundingClientRect(); return [(e.clientX - r.left - g.X0) / g.z, (e.clientY - r.top - g.Y0) / g.z]; }
@@ -538,8 +707,8 @@ cv.addEventListener('wheel', (e) => {
 function readout(e) {
   if (!P) return; const [x, y] = toImage(e), c = Math.floor(x), r = Math.floor(y), [h, w] = P.info.shape;
   if (c < 0 || r < 0 || c >= w || r >= h) { $('read').textContent = ''; return; }
-  const parts = [`row ${r}, col ${c}`], b = image(baseKind()), a = image('act');
-  if (b) parts.push(`${S.L.base.kind === 'mean' ? 'mean' : 'F0'} ${fmt(b.data[r * w + c])}`);
+  const parts = [`row ${r}, col ${c}`], { base: b, act: a } = shown();
+  if (b) parts.push(`${b.key.startsWith('mean') ? 'mean' : 'F0'} ${fmt(b.data[r * w + c])}`);
   if (a) parts.push(`activity ${fmt(a.data[r * w + c])}${P.src && P.src.act_unit === 'raw' ? '' : ' SD'}`);
   const s = seedNear(x, y); let line2 = '';
   if (s) {
@@ -564,8 +733,7 @@ function pick(e) {
   const roi = image('rois'); if (roi && roi.data[r * w + c] > 0) { select({ type: 'roi', id: roi.data[r * w + c] - 1 }); return; }
 }
 function select(sel) {
-  S.sel = sel; T.setSel(sel); drawAll(); renderSide(); syncPicker();
-  if (S.run) location.hash = `d=${S.d}` + (sel ? `&${sel.type === 'roi' ? 'r' : 's'}=${sel.id + 1}` : '');
+  S.sel = sel; T.setSel(sel); drawAll(); renderSide(); syncPicker(); setHash();
 }
 function restoreSel() {
   const m = /([sr])=(\d+)/.exec(location.hash), dm = /d=(\d+)/.exec(location.hash);
@@ -583,6 +751,7 @@ function zoomSel() {
 // ------------------------------------------------------------------ side bar
 function renderSide() {
   const has = !!S.run; $('sidebody').style.display = has ? '' : 'none'; $('empty').style.display = has ? 'none' : 'flex';
+  $('trialbar').style.display = has && S.mode === 'run' ? 'flex' : 'none';
   if (!has) { $('runinfo').textContent = 'No run is open.'; $('modes').style.display = 'none'; $('moviebody').style.display = 'none'; return; }
   $('runinfo').innerHTML = `<b style="color:var(--text)">${esc(S.run.name)}</b><br>${esc(S.run.folder)}`;
   $('modes').style.display = 'flex'; $('mode-run').classList.toggle('on', S.mode === 'run'); $('mode-movie').classList.toggle('on', S.mode === 'movie');
@@ -635,7 +804,9 @@ function renderExtras() {
   if (k === 'base' && !P.info.has_f0) { const b = $('x-f0'); b.disabled = true; b.title = 'This summary has no F0 image'; }
 }
 function setBase(kind, ch) {
-  const L = S.L.base; if (kind) { if (kind === 'f0' && !P.info.has_f0) { hud('This summary has no F0 image'); return; } L.kind = kind; } if (ch) L.ch = ch;
+  const L = S.L.base;
+  const tv = tview(); if (kind === 'f0' && tv && !(tv.stage === 'aligned' && P.info.trial_f0)) { hud('A trial has an F0 image only aligned to the session'); return; }
+  if (kind) { if (kind === 'f0' && !P.info.has_f0) { hud('This summary has no F0 image'); return; } L.kind = kind; } if (ch) L.ch = ch;
   const k = baseKind(); if (P.range[k] && !P.ranged[k]) { [L.lo, L.hi] = P.range[k]; P.ranged[k] = true; } else if (P.range[k]) [L.lo, L.hi] = P.range[k];
   getImage(k);
 }
@@ -879,7 +1050,7 @@ const T = {
 };
 function fetchBounds() {                  // the first frame of every trial, from the frames per trial
   const p = P; if (p.boundsAsked) return; p.boundsAsked = true;
-  api(`/api/trials?path=${p.d}`).then((r) => r.json()).then((j) => { const b = [0]; for (const n of j.n_frames) b.push(b[b.length - 1] + n); p.bounds = b; if (P === p) T.draw(); }).catch(() => {});
+  api(`/api/trials?path=${p.d}`).then((r) => r.json()).then((j) => { const b = [0]; for (const n of j.n_frames) b.push(b[b.length - 1] + n); p.bounds = b; p.tinfo = j; if (P === p) { T.draw(); TB.sync(); if (S.mode === 'run') renderTitle(); } }).catch(() => {});
 }
 // pointer on the traces
 const tcv = $('tcv'); let tdrag = null;
@@ -985,6 +1156,8 @@ function startRun() {
   document.title = S.run ? `${S.run.name} · SILo Viewer` : 'SILo Viewer'; P = null; S.sel = null; MV.reset(); setMode('run', true);
   if (!S.run) { renderSide(); drawAll(); T.reset(); return; }
   const dm = /d=(\d+)/.exec(location.hash), want = dm ? +dm[1] : null, paths = S.run.paths.map((p) => p.path);
+  const tm = /[&#]t=(\d+)/.exec(location.hash), gm = /[&#]g=(\w+)/.exec(location.hash); TB.stop();
+  S.trial = tm ? +tm[1] - 1 : null; S.lastTrial = S.trial; if (gm && STAGES[gm[1]]) S.stage = gm[1];
   S.L.base.ch = S.run.activity_channel; S.L.base.kind = 'mean';
   showPath(paths.includes(want) ? want : paths[0]);
 }
@@ -1002,7 +1175,7 @@ const PATH_COLORS = ['#4aa3ff', '#ff9f43', '#7bd88f', '#ff6bd6'];
 function nice(x) { if (!Number.isFinite(x) || x === 0) return x; const p = Math.pow(10, Math.floor(Math.log10(Math.abs(x))) - 1); return parseFloat((Math.round(x / p) * p).toPrecision(6)); }
 function setMode(m, quiet) {
   if (m === S.mode || (m === 'movie' && !S.run)) return;
-  S.mode = m; S.grab = null; $('hud').style.display = 'none';
+  S.mode = m; S.grab = null; $('hud').style.display = 'none'; TB.stop();
   const mv = m === 'movie';
   for (const id of ['cv', 'title', 'read', 'split', 'tracewrap']) $(id).style.display = mv ? 'none' : '';
   $('mv').style.display = mv ? 'flex' : 'none'; $('mvbar').style.display = mv ? 'flex' : 'none';
@@ -1305,8 +1478,11 @@ window.addEventListener('keydown', (e) => {
   if (!P) return;
   if (S.grab && (k === 'ArrowUp' || k === 'ArrowDown')) { e.preventDefault(); nudge(k === 'ArrowUp' ? 1 : -1, e.shiftKey); return; }
   if (k === ',' || k === '.') { stepSource(k === '.' ? 1 : -1); return; }
-  if (k === '[' || k === ']') { T.stepTrial(k === ']' ? 1 : -1); return; }
+  if (k === '[' || k === ']') { if (S.trial != null) TB.step(k === ']' ? 1 : -1); else T.stepTrial(k === ']' ? 1 : -1); return; }
   if (k === '0') { T.all(); return; }
+  if (k === ' ') { e.preventDefault(); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); TB.toggle(); return; }
+  if (lk === 'k') { TB.stop(); setTrial(S.trial == null ? TB.pick() : null); return; }
+  if (lk === 'j') { const st = P.info.trial_stages, i = st.indexOf(S.stage); if (st.length) setStage(st[(i + (e.shiftKey ? -1 : 1) + st.length) % st.length]); return; }
   if (k === 'ArrowLeft' || k === 'ArrowRight') { e.preventDefault(); const w = T.x1 - T.x0, df = (k === 'ArrowRight' ? 1 : -1) * w * (e.shiftKey ? 1 : 0.2); T.setX(T.x0 + df, T.x1 + df); T.draw(); return; }
   if (k === '1') { T.ls = !T.ls; T.bar(); T.draw(); return; } if (k === '2') { T.den = !T.den; T.bar(); T.draw(); return; }
   if (lk === 't') { T.ch = T.ch % P.info.channels + 1; T.derived.clear(); T.ovw.clear(); T.sigma = null; T.bar(); T.chips(); T.draw(); return; }
@@ -1322,7 +1498,7 @@ window.addEventListener('keydown', (e) => {
   else if (grab(lk)) return; else return;
   renderSide(); drawAll();
 });
-window.addEventListener('resize', () => { drawAll(); if (S.mode !== 'movie') T.draw(); });
+window.addEventListener('resize', () => { drawAll(); if (S.mode !== 'movie') { T.draw(); TB.draw(); } });
 
 // ------------------------------------------------------------------ start
 (async function () {

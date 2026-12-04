@@ -837,9 +837,11 @@ One run at a glance
 ``giant silo-view [RUN]`` serves a page (http://127.0.0.1:8792 by default)
 for looking at one completed run. It needs nothing but the run folder
 (``experiment_summary.h5``, directly or in ``source_extraction/``):
-``per_trial_summary.h5`` adds each source's SNR per trial, and the plan
-files (``silo/plan/path<d>.h5``) add the seeds that were never extracted.
-Nothing is written. Without ``RUN`` the page starts with its **Open
+``per_trial_summary.h5`` adds each source's SNR per trial and each
+trial's images, the plan files (``silo/plan/path<d>.h5``) add the seeds
+that were never extracted and the trial-to-trial alignment's numbers, and
+the localization files (``silo/localize``) add each trial's images before
+that alignment. Nothing is written. Without ``RUN`` the page starts with its **Open
 completed SILo run** dialog, which lists the server's folders and marks
 the ones that hold a run; the same button switches runs. ``--root`` sets
 the folder the dialog starts in; ``--host``, ``--port`` and
@@ -872,6 +874,35 @@ The page shows one imaging path at a time.
 
 A click on a seed or a footprint chooses that source (again: the next
 footprint on the same pixel); a click inside an ROI chooses the ROI.
+
+**Trials.** A bar under the image puts one trial's own images in place
+of the session's (``k`` switches between the two, ``[`` and ``]`` step,
+``Space`` flips through the trials, ``j`` goes to the next kind of
+image):
+
+* *aligned to the session*: the trial's mean, F0 and activity image in
+  the session's frame, as SILo averaged them (``per_trial_mean_im``,
+  ``per_trial_F0_im``, ``per_trial_act_im`` of the per-trial summary);
+* *as registered*: the mean image of the trial's registered movie, before
+  the trial-to-trial alignment (``mean_im`` of the trial's localization
+  file), placed where the trial's image starts on the raster. For a trial
+  SILo was not given (registration failed) it is registration's own
+  ``meanIM``, when the session's ``trial_table.h5`` is in the run folder,
+  next to it or one folder above;
+* *first half*, *second half*: the mean of each half of the registered
+  movie (``half_ims``); a difference between the two is movement that
+  registration left within the trial.
+
+The seeds, footprints and ROIs stay in the session's frame, so on the
+images before the alignment they are off by the trial's shift. The colour
+scale does not change from trial to trial. The bar's strip has one bar
+per trial: the correlation of its mean image with the alignment's
+template (the dashed line is what an extracted trial exceeds), the size
+of its shift, the share of its frames SILo discarded, or the range of
+registration's shifts within it. Blue trials were extracted, orange ones
+were dropped by the alignment check, red ones were not given to SILo.
+Pressing or dragging on the strip chooses a trial; the pointer on a bar
+gives the trial's file name and numbers.
 
 **Traces.** Under the image, for the chosen source: ``dF_ls`` and
 ``dF_denoised`` of either channel, as saved, on top of the source's
