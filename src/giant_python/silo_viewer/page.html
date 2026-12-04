@@ -101,8 +101,8 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
       <div class="grp"><span class="lab">Channel</span><span id="t-ch"></span></div>
       <div class="grp"><span class="lab">Show as</span><select id="t-mode" title="dF: the traces as saved. F0 + dF: on top of the source's baseline. dF / F0: divided by it."><option value="df">dF</option><option value="f">F0 + dF</option><option value="dff">dF / F0</option></select></div>
       <div class="grp"><span class="lab">Overlay</span>
-        <label class="ck" title="The source's baseline under its footprint"><input type="checkbox" id="o-f0"><span class="sw" style="background:#5fd38d"></span>F0</label>
-        <label class="ck" id="w-core" title="Baseline of the source's core (3 x 3 pixels around the footprint's peak)"><input type="checkbox" id="o-core"><span class="sw" style="background:#39c5cf"></span>F0 core</label>
+        <label class="ck" title="The source's baseline under its footprint, on the same axis as the traces (not drawn in dF / F0)"><input type="checkbox" id="o-f0"><span class="sw" style="background:#5fd38d"></span>F0</label>
+        <label class="ck" id="w-core" title="Baseline of the source's core (3 x 3 pixels around the footprint's peak), on the same axis as the traces (not drawn in dF / F0)"><input type="checkbox" id="o-core"><span class="sw" style="background:#39c5cf"></span>F0 core</label>
         <label class="ck" title="The fitted events (heights relative to the largest in view)"><input type="checkbox" id="o-ev"><span class="sw" style="background:#ff6bd6"></span>events</label>
         <label class="ck" title="± 1 robust SD of dF_ls − dF_denoised (what the fit left), around the baseline"><input type="checkbox" id="o-noise"><span class="sw" style="background:#7d8590"></span>noise</label>
         <label class="ck" title="Shade the frames SILo discarded (motion)"><input type="checkbox" id="o-disc" checked>discarded</label>
@@ -162,7 +162,7 @@ label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; whi
     <dt><kbd>t</kbd></dt><dd>next channel</dd>
     <dt><kbd>a</kbd> (pointer on the traces)</dt><dd>Y limits on auto / fixed</dd></dl>
     <h4>What you see</h4>
-    <div class="note">Activity image: the combined image the seeds were found in, in robust SDs above its median. Seeds: every seed of the run, marked by what became of it. A seed removed by the kinetics test or the evidence test was extracted and then dropped; "never extracted" seeds (only known when the run kept its plan files) were dropped before the fit. Footprints: for every saved source the pixels its trace is solved from, with their weights (each footprint sums to 1). Traces are the run's own, trials one after another; time is recorded time, without the gaps between trials. Noise is the robust SD of dF_ls − dF_denoised.</div></div>
+    <div class="note">Activity image: the combined image the seeds were found in, in robust SDs above its median. Seeds: every seed of the run, marked by what became of it. A seed removed by the kinetics test or the evidence test was extracted and then dropped; "never extracted" seeds (only known when the run kept its plan files) were dropped before the fit. Footprints: for every saved source the pixels its trace is solved from, with their weights (each footprint sums to 1). Traces are the run's own, trials one after another; time is recorded time, without the gaps between trials. F0 and F0 core are drawn on the same axis as the traces, in the same units, so in dF a baseline far below the events is a line near zero; "F0 + dF" puts the traces on top of it. Noise is the robust SD of dF_ls − dF_denoised.</div></div>
 </div></div>
 <script>
 'use strict';
@@ -656,8 +656,7 @@ const T = {
     const out = [], roi = this.sel.type === 'roi', add = (kind, label, axis = 'l') => { if (this.has(kind)) out.push({ kind, label, axis, color: COL[kind], data: this.value(kind) }); };
     if (roi) { if (this.ls) add('F', 'F'); if (this.den) add('Fsvd', 'SVD-denoised (right axis)', this.ls ? 'r' : 'l'); return out; }
     if (this.ls) add('dF_ls', 'least squares'); if (this.den) add('dF_denoised', 'denoised');
-    const ax = this.mode === 'f' ? 'l' : 'r';
-    if (this.ov.f0) add('F0', 'F0', ax); if (this.ov.core) add('F0_core', 'F0 core', ax);
+    if (this.mode !== 'dff') { if (this.ov.f0) add('F0', 'F0'); if (this.ov.core) add('F0_core', 'F0 core'); }
     return out;
   },
   value(kind) {                         // a trace as shown: dF, F0 + dF or dF / F0
@@ -686,7 +685,7 @@ const T = {
     $('t-ch').querySelectorAll('button').forEach((b) => (b.onclick = () => { this.ch = +b.dataset.c; this.derived.clear(); this.ovw.clear(); this.sigma = null; this.bar(); this.chips(); this.draw(); }));
     $('t-mode').value = this.mode; $('t-mode').disabled = !!roi;
     $('w-core').style.display = P && P.info.traces.includes('F0_core') ? '' : 'none';
-    for (const [id, f] of [['o-f0', 'f0'], ['o-core', 'core'], ['o-ev', 'ev'], ['o-noise', 'noise'], ['o-disc', 'disc'], ['o-trials', 'trials']]) { $(id).checked = this.ov[f]; if (f !== 'disc' && f !== 'trials') $(id).disabled = !!roi; }
+    for (const [id, f] of [['o-f0', 'f0'], ['o-core', 'core'], ['o-ev', 'ev'], ['o-noise', 'noise'], ['o-disc', 'disc'], ['o-trials', 'trials']]) { $(id).checked = this.ov[f]; if (f !== 'disc' && f !== 'trials') $(id).disabled = !!roi || ((f === 'f0' || f === 'core') && this.mode === 'dff'); }
   },
   chips() {
     const el = $('chips');

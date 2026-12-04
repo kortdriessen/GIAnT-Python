@@ -878,9 +878,9 @@ footprint on the same pixel); a click inside an ROI chooses the ROI.
 baseline (``F0 + dF``) or divided by it (``dF / F0``), with ``F0``,
 ``F0_core``, the fitted ``events`` and the residual noise (one robust SD
 of ``dF_ls - dF_denoised``, also given as a number) as overlays; the
-frames SILo discarded are shaded and the trials are marked. In ``dF`` and
-``dF / F0`` the baselines have their own axis at the right. For an ROI the
-traces are ``user_rois/F`` and ``Fsvd``. The numbers above the plot are
+frames SILo discarded are shaded and the trials are marked. The baselines
+are drawn on the traces' axis, in the same units (they are not drawn in
+``dF / F0``). For an ROI the traces are ``user_rois/F`` and ``Fsvd``. The numbers above the plot are
 the source's SNR, kinetic score and number of events, footprint size and
 width, and its SNR in each trial (a click on that strip goes to the
 trial). Time is recorded time: the trials one after another, without the
