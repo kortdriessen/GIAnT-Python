@@ -1,0 +1,979 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>SILo Viewer</title>
+<style>
+:root { --bg:#111214; --panel:#1a1c1f; --panel2:#15171a; --line:#2c2f34; --text:#e6e4de; --dim:#9a9890; --mute:#6b6a64;
+  --acc:#4aa3ff; --ok:#7bd88f; --warn:#ffcc66; --bad:#ff6b6b; }
+* { box-sizing:border-box; }
+html, body { height:100%; margin:0; background:var(--bg); color:var(--text); font:13px/1.35 system-ui, sans-serif; overflow:hidden; }
+#app { display:grid; grid-template-columns:304px 1fr; height:100%; }
+#side { background:var(--panel); border-right:1px solid var(--line); overflow-y:auto; overflow-x:hidden; padding:10px 12px 30px; }
+#runinfo { overflow-wrap:anywhere; }
+#read:empty, #tread:empty { display:none; }
+#main { display:flex; flex-direction:column; min-width:0; min-height:0; }
+#imgwrap { position:relative; flex:1 1 0; min-height:80px; }
+#imgwrap canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:crosshair; }
+#title { position:absolute; left:10px; top:7px; right:10px; pointer-events:none; text-shadow:0 0 4px #000, 0 0 2px #000; display:flex; gap:12px; flex-wrap:wrap; align-items:baseline; }
+#title b { font-size:14px; } #title span { color:#cfcdc6; }
+#read { position:absolute; left:8px; bottom:6px; background:#000a; border-radius:6px; padding:3px 8px; color:#d6d4cc; font:12px ui-monospace, monospace; pointer-events:none; white-space:pre; }
+#hud { position:absolute; left:50%; top:34px; transform:translateX(-50%); background:#3a2f12ee; border:1px solid var(--warn); color:#ffe9b0; border-radius:16px; padding:5px 14px; font-size:14px; pointer-events:none; display:none; z-index:5; white-space:nowrap; }
+#empty { position:absolute; inset:0; display:flex; flex-direction:column; gap:14px; align-items:center; justify-content:center; color:var(--dim); }
+#empty h1 { margin:0; font-size:22px; font-weight:600; color:var(--text); }
+#split { height:7px; background:var(--panel); border-top:1px solid var(--line); border-bottom:1px solid var(--line); cursor:row-resize; flex:0 0 auto; }
+#split:hover { background:#2a2f36; }
+#tracewrap { flex:0 0 auto; height:360px; display:flex; flex-direction:column; background:var(--panel2); min-height:120px; }
+#tbar { display:flex; gap:6px 12px; align-items:center; flex-wrap:wrap; padding:6px 10px 4px; border-bottom:1px solid var(--line); }
+#tbar .grp { display:flex; gap:4px; align-items:center; }
+#tbar .lab { color:var(--dim); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+#chiprow { display:flex; gap:10px; align-items:center; padding:5px 10px 2px; min-height:31px; }
+#chips { display:flex; gap:6px; flex-wrap:nowrap; overflow:hidden; align-items:center; flex:1 1 0; min-width:0; }
+#chiprow .grp { display:flex; gap:4px; align-items:center; flex:0 0 auto; } #chiprow .lab { color:var(--dim); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+.chip { flex:0 0 auto; background:#22252a; border:1px solid var(--line); border-radius:11px; padding:1px 9px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.chip i { font-style:normal; color:var(--dim); margin-right:5px; }
+#tplot { position:relative; flex:1 1 0; min-height:0; }
+#tplot canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
+#tread { position:absolute; right:62px; top:34px; background:#000a; border-radius:6px; padding:2px 8px; font:12px ui-monospace, monospace; color:#d6d4cc; pointer-events:none; white-space:pre; }
+h2 { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); margin:16px 0 6px; font-weight:600; }
+kbd { font:11px ui-monospace, monospace; background:#2a2d32; border:1px solid #3a3e45; border-bottom-width:2px; border-radius:4px; padding:0 4px; color:#d8d6cf; }
+button, select, input[type=number], input[type=text] { font:inherit; color:var(--text); background:#24272b; border:1px solid var(--line); border-radius:5px; padding:3px 8px; }
+button { cursor:pointer; } button:hover { border-color:#4a4f57; } button.on { background:#30475f; border-color:var(--acc); }
+button.primary { background:#24507c; border-color:#3f7fbf; font-weight:600; padding:6px 12px; } button.primary:hover { background:#2b5f93; }
+button:disabled { opacity:.45; cursor:default; }
+.row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:4px 0; }
+.brand { display:flex; align-items:baseline; gap:8px; margin:0 0 8px; } .brand b { font-size:16px; } .brand span { color:var(--mute); font-size:11px; }
+.layer { display:grid; grid-template-columns:20px 1fr auto; gap:6px; align-items:center; padding:5px 6px; border-radius:6px; border:1px solid transparent; cursor:pointer; }
+.layer.sel { background:#23282e; border-color:#46505c; }
+.layer .nm { font-weight:600; } .layer.off .nm { color:var(--mute); text-decoration:line-through; }
+.layer small { color:var(--dim); }
+.param { display:grid; grid-template-columns:22px 92px 1fr 50px; gap:6px; align-items:center; margin:3px 0; padding:1px 4px; border-radius:5px; }
+.param.grab { background:#3a2f12; outline:1px solid var(--warn); }
+.param input[type=range] { width:100%; accent-color:var(--acc); }
+.param .val { text-align:right; font-variant-numeric:tabular-nums; color:var(--dim); }
+.note { color:var(--dim); font-size:12px; margin:4px 0; }
+.kv { display:grid; grid-template-columns:auto 1fr; gap:1px 10px; font-size:12px; } .kv span:nth-child(odd) { color:var(--dim); } .kv span:nth-child(even) { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.leg { display:grid; grid-template-columns:18px 22px 1fr auto; gap:6px; align-items:center; padding:2px 4px; border-radius:5px; cursor:pointer; }
+.leg.off { opacity:.45; } .leg b { font-variant-numeric:tabular-nums; font-weight:600; }
+.modal { position:fixed; inset:0; background:#000c; z-index:20; display:none; align-items:center; justify-content:center; }
+.modal .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px; width:min(860px, 94vw); max-height:90vh; display:flex; flex-direction:column; gap:8px; }
+.modal h3 { margin:0; font-size:16px; }
+#o-list { overflow:auto; border:1px solid var(--line); border-radius:6px; background:var(--panel2); min-height:200px; flex:1 1 auto; }
+#o-list .it { display:flex; gap:8px; align-items:center; padding:5px 10px; border-bottom:1px solid #202328; cursor:pointer; }
+#o-list .it:hover { background:#22262b; } #o-list .it .nm { flex:1; overflow-wrap:anywhere; }
+.badge { background:#1f4a2e; border:1px solid #2f7a48; color:#bff0cd; border-radius:10px; padding:0 8px; font-size:11px; white-space:nowrap; }
+#o-err { color:var(--bad); min-height:18px; }
+#help .card { width:min(960px, 94vw); overflow:auto; display:grid; grid-template-columns:1fr 1fr; gap:4px 34px; }
+#help h3 { grid-column:1/-1; } #help h4 { margin:10px 0 4px; color:var(--dim); font-size:11px; letter-spacing:.08em; text-transform:uppercase; }
+#help dl { display:grid; grid-template-columns:104px 1fr; gap:3px 8px; margin:0; } #help dd { margin:0; color:#cfcdc6; }
+.sw { display:inline-block; width:12px; height:3px; vertical-align:middle; margin-right:4px; border-radius:2px; }
+label.ck { display:inline-flex; gap:4px; align-items:center; cursor:pointer; white-space:nowrap; }
+#spark { flex:0 0 auto; width:170px; height:18px; background:#141619; border-radius:3px; cursor:pointer; }
+</style></head><body>
+<div id="app">
+<div id="side">
+  <div class="brand"><b>SILo Viewer</b><span>GIAnT-Python</span></div>
+  <div class="row"><button class="primary" id="b-open">Open completed SILo run…</button><button id="b-help">Keys <kbd>?</kbd></button></div>
+  <div id="runinfo" class="note"></div>
+  <div id="sidebody" style="display:none">
+    <h2>Imaging path</h2>
+    <div class="row" id="paths"></div>
+    <div class="row"><button id="b-fit">Fit image <kbd>f</kbd></button><button id="b-zoomsel">Go to selection <kbd>z</kbd></button></div>
+    <h2>Layers</h2>
+    <div id="layers"></div>
+    <div id="params"></div>
+    <div class="row" id="extras"></div>
+    <h2>Seeds: what became of each</h2>
+    <div id="legend"></div>
+    <div class="note" id="seednote"></div>
+    <h2>Run settings</h2>
+    <div class="kv" id="settings"></div>
+  </div>
+</div>
+<div id="main">
+  <div id="imgwrap">
+    <canvas id="cv"></canvas>
+    <div id="title"></div><div id="hud"></div><div id="read"></div>
+    <div id="empty"><h1>SILo Viewer</h1><div>Images, seeds, footprints and traces of one completed SILo run.</div><button class="primary" id="b-open2">Open completed SILo run…</button></div>
+  </div>
+  <div id="split" title="Drag to resize the trace panel"></div>
+  <div id="tracewrap">
+    <div id="tbar">
+      <div class="grp"><span class="lab">Source</span><button id="s-prev" title="Previous source (,)">◀</button><input type="number" id="s-num" min="1" style="width:64px" placeholder="–"><button id="s-next" title="Next source (.)">▶</button><select id="s-roi" style="display:none"></select></div>
+      <div class="grp"><span class="lab">Trace</span><button id="t-ls" class="on" title="Least-squares dF (1)"><span class="sw" style="background:#8fb4d9"></span>LS</button><button id="t-den" class="on" title="Denoised dF (2)"><span class="sw" style="background:#ffb454"></span>denoised</button></div>
+      <div class="grp"><span class="lab">Channel</span><span id="t-ch"></span></div>
+      <div class="grp"><span class="lab">Show as</span><select id="t-mode" title="dF: the traces as saved. F0 + dF: on top of the source's baseline. dF / F0: divided by it."><option value="df">dF</option><option value="f">F0 + dF</option><option value="dff">dF / F0</option></select></div>
+      <div class="grp"><span class="lab">Overlay</span>
+        <label class="ck" title="The source's baseline under its footprint"><input type="checkbox" id="o-f0"><span class="sw" style="background:#5fd38d"></span>F0</label>
+        <label class="ck" id="w-core" title="Baseline of the source's core (3 x 3 pixels around the footprint's peak)"><input type="checkbox" id="o-core"><span class="sw" style="background:#39c5cf"></span>F0 core</label>
+        <label class="ck" title="The fitted events (heights relative to the largest in view)"><input type="checkbox" id="o-ev"><span class="sw" style="background:#ff6bd6"></span>events</label>
+        <label class="ck" title="± 1 robust SD of dF_ls − dF_denoised (what the fit left), around the baseline"><input type="checkbox" id="o-noise"><span class="sw" style="background:#7d8590"></span>noise</label>
+        <label class="ck" title="Shade the frames SILo discarded (motion)"><input type="checkbox" id="o-disc" checked>discarded</label>
+        <label class="ck" title="Lines between trials"><input type="checkbox" id="o-trials" checked>trials</label>
+      </div>
+      <div class="grp"><span class="lab">Y</span><button id="t-auto" class="on" title="Fit the Y limits to what is in view (a)">auto</button></div>
+    </div>
+    <div id="chiprow"><div id="chips"><span class="note">Click a footprint or a seed in the image to see its traces here.</span></div>
+      <div class="grp"><span class="lab">Trial</span><button id="tr-prev" title="Previous trial ([)">◀</button><input type="number" id="tr-num" min="1" style="width:62px" placeholder="all"><button id="tr-next" title="Next trial (])">▶</button><button id="tr-all" title="The whole recording (0)">all</button></div></div>
+    <div id="tplot"><canvas id="tcv"></canvas><div id="tread"></div></div>
+  </div>
+</div>
+</div>
+
+<div class="modal" id="open"><div class="card">
+  <h3>Open completed SILo run</h3>
+  <div class="note">Choose the folder that holds the run's <code>experiment_summary.h5</code> (the <code>--out-dir</code> of <code>giant silo</code>). Folders marked <span class="badge">SILo run</span> can be opened.</div>
+  <div class="row"><button id="o-up" title="Parent folder">↑ Up</button><input type="text" id="o-dir" style="flex:1" spellcheck="false"><button id="o-go">Go</button></div>
+  <div id="o-recent" class="row"></div>
+  <div id="o-list"></div>
+  <div id="o-err"></div>
+  <div class="row" style="justify-content:flex-end"><button id="o-cancel">Cancel</button><button class="primary" id="o-open" disabled>Open this folder</button></div>
+</div></div>
+
+<div class="modal" id="help"><div class="card">
+  <h3>Keys and gestures</h3>
+  <div><h4>Image</h4><dl>
+    <dt>wheel / drag</dt><dd>zoom at the pointer / pan</dd>
+    <dt>click</dt><dd>choose the source whose seed or footprint is under the pointer (again: the next footprint on that pixel); a click inside an ROI chooses the ROI</dd>
+    <dt><kbd>f</kbd> / <kbd>z</kbd></dt><dd>fit the image / go to the chosen source</dd>
+    <dt><kbd>d</kbd></dt><dd>next imaging path</dd>
+    <dt><kbd>m</kbd> <kbd>a</kbd> <kbd>p</kbd> <kbd>s</kbd> <kbd>r</kbd></dt><dd>make the base image / activity image / footprints / seeds / ROIs the active layer (<kbd>⇧</kbd>: show or hide it)</dd>
+    <dt><kbd>v</kbd></dt><dd>show or hide the active layer</dd>
+    <dt><kbd>i</kbd> / <kbd>y</kbd></dt><dd>base image: mean or F0 / channel 1 or 2</dd>
+    <dt><kbd>c</kbd> / <kbd>⇧</kbd><kbd>c</kbd></dt><dd>next / previous colour map</dd>
+    <dt><kbd>b</kbd></dt><dd>activity blending: ramp (transparent where low) / normal / add</dd>
+    <dt><kbd>q</kbd></dt><dd>footprints coloured by source / number of footprints on a pixel / weight</dd>
+    <dt><kbd>x</kbd></dt><dd>footprints: outlines only / filled</dd>
+    <dt><kbd>n</kbd></dt><dd>number the saved sources</dd></dl>
+    <h4>Grab a value, then scroll</h4><dl>
+    <dt><kbd>o</kbd></dt><dd>opacity of the active layer</dd>
+    <dt><kbd>l</kbd> <kbd>h</kbd> <kbd>g</kbd></dt><dd>low, high and gamma of its colour scale (footprints: <kbd>l</kbd> hides weights below a share of each source's peak)</dd>
+    <dt><kbd>w</kbd> <kbd>e</kbd></dt><dd>line width / marker size</dd>
+    <dt>wheel, <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>change the grabbed value (<kbd>⇧</kbd>: fine steps); <kbd>Esc</kbd> or the same key lets go</dd></dl></div>
+  <div><h4>Traces</h4><dl>
+    <dt>drag</dt><dd>scroll in time (and up and down, when Y is not on auto)</dd>
+    <dt>wheel</dt><dd>zoom in time at the pointer; <kbd>⇧</kbd> wheel: zoom Y at the pointer; a sideways swipe scrolls in time</dd>
+    <dt>drag the Y axis</dt><dd>stretch or squeeze the Y limits about the value under the pointer (double-click: back to auto)</dd>
+    <dt>drag the time axis</dt><dd>stretch or squeeze time about the pointer</dd>
+    <dt><kbd>⇧</kbd> drag</dt><dd>draw a box: its sides become the limits</dd>
+    <dt>overview strip</dt><dd>drag the window to scroll; press outside it to bring the window there</dd>
+    <dt>double-click</dt><dd>whole recording, Y on auto</dd>
+    <dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>previous / next source</dd>
+    <dt><kbd>[</kbd> <kbd>]</kbd> <kbd>0</kbd></dt><dd>previous / next trial / whole recording</dd>
+    <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>scroll a fifth of the window (<kbd>⇧</kbd>: a whole window)</dd>
+    <dt><kbd>1</kbd> <kbd>2</kbd></dt><dd>show or hide the least-squares / denoised trace</dd>
+    <dt><kbd>t</kbd></dt><dd>next channel</dd>
+    <dt><kbd>a</kbd> (pointer on the traces)</dt><dd>Y limits on auto / fixed</dd></dl>
+    <h4>What you see</h4>
+    <div class="note">Activity image: the combined image the seeds were found in, in robust SDs above its median. Seeds: every seed of the run, marked by what became of it. A seed removed by the kinetics test or the evidence test was extracted and then dropped; "never extracted" seeds (only known when the run kept its plan files) were dropped before the fit. Footprints: for every saved source the pixels its trace is solved from, with their weights (each footprint sums to 1). Traces are the run's own, trials one after another; time is recorded time, without the gaps between trials. Noise is the robust SD of dF_ls − dF_denoised.</div></div>
+</div></div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const CMAPS = {
+  gray: ['#000000', '#ffffff'],
+  magma: ['#000004', '#1c1044', '#4f127b', '#812581', '#b5367a', '#e55064', '#fb8761', '#fec287', '#fcfdbf'],
+  inferno: ['#000004', '#1f0c48', '#550f6d', '#88226a', '#ba3655', '#e35933', '#f98e09', '#f9cb35', '#fcffa4'],
+  viridis: ['#440154', '#472d7b', '#3b528b', '#2c728e', '#21918c', '#28ae80', '#5ec962', '#addc30', '#fde725'],
+  hot: ['#000000', '#5a0000', '#b40000', '#ff1000', '#ff6a00', '#ffc400', '#ffff30', '#ffffff'],
+  green: ['#000000', '#00ff66'], cyan: ['#000000', '#00e5ff'], red: ['#000000', '#ff3b30'], magenta: ['#000000', '#ff2bd6'],
+};
+const CMAP_NAMES = Object.keys(CMAPS), LUT = {};
+function lut(name) {
+  if (LUT[name]) return LUT[name];
+  const st = CMAPS[name].map((h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)]);
+  const out = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const f = i / 255 * (st.length - 1), k = Math.min(st.length - 2, Math.floor(f)), u = f - k;
+    for (let c = 0; c < 3; c++) out[i * 3 + c] = Math.round(st[k][c] * (1 - u) + st[k + 1][c] * u);
+  }
+  return (LUT[name] = out);
+}
+const FP_COLORS = ['#4aa3ff', '#ffd24d', '#ff6bd6', '#7bd88f', '#ff8a3d', '#b79bff', '#39c5cf', '#f25f5c', '#c7e04a', '#e8e6df', '#8fb4d9'];
+const OV_COLORS = [[60, 190, 200], [255, 220, 0], [255, 130, 0], [255, 45, 60]];
+const STATUS = {
+  kept: { name: 'Saved source', color: '#39d5ff', note: 'extracted and kept' },
+  kinetics: { name: 'Removed: kinetics test', color: '#ff5a5a', note: 'extracted, then its events did not look like glutamate transients' },
+  evidence: { name: 'Removed: evidence test', color: '#ff9f43', note: 'extracted, then too few events or too low an SNR' },
+  unused: { name: 'Never extracted', color: '#a0a4aa', note: 'a seed the plan dropped before the fit' },
+};
+const hexRgb = (hx) => [parseInt(hx.slice(1, 3), 16), parseInt(hx.slice(3, 5), 16), parseInt(hx.slice(5, 7), 16)];
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const fmt = (v, n = 2) => (v == null || !Number.isFinite(v) ? '–' : Math.abs(v) >= 1000 ? v.toFixed(0) : v.toFixed(n));
+
+// ------------------------------------------------------------------ state
+const S = {
+  meta: null, run: null, d: null, view: { cx: 0, cy: 0, z: 1 }, layer: 'base', grab: null, sel: null, hover: null, numbers: false,
+  L: {
+    base: { vis: true, kind: 'mean', ch: 1, cmap: 'gray', lo: 0, hi: 1, gamma: 0.7, op: 1 },
+    act: { vis: true, cmap: 'magma', lo: 2, hi: 15, gamma: 1, op: 0.85, blend: 'ramp' },
+    fp: { vis: true, op: 0.7, cut: 0.1, gamma: 0.6, width: 1.2, by: 'source', fill: false },
+    seeds: { vis: true, size: 3, width: 1.4, op: 1, show: { kept: true, kinetics: true, evidence: true, unused: true } },
+    rois: { vis: true, width: 1.6, op: 1 },
+  },
+};
+const LAYERS = ['base', 'act', 'fp', 'seeds', 'rois'];
+const LAYER_NAMES = { base: 'Base image', act: 'Activity image', fp: 'Footprints', seeds: 'Seeds', rois: 'ROIs' };
+const LAYER_KEYS = { m: 'base', a: 'act', p: 'fp', s: 'seeds', r: 'rois' };
+const PARAMS = {
+  base: [['o', 'op', 'opacity', 0, 1, 0.04], ['l', 'lo', 'low', null, null, null], ['h', 'hi', 'high', null, null, null], ['g', 'gamma', 'gamma', 0.2, 3, 0.05]],
+  act: [['o', 'op', 'opacity', 0, 1, 0.04], ['l', 'lo', 'low (SD)', -5, 40, 0.25], ['h', 'hi', 'high (SD)', 1, 300, 0.5], ['g', 'gamma', 'gamma', 0.2, 3, 0.05]],
+  fp: [['o', 'op', 'opacity', 0, 1, 0.04], ['l', 'cut', 'hide below (× peak)', 0, 0.95, 0.05], ['g', 'gamma', 'gamma', 0.2, 3, 0.05], ['w', 'width', 'outline width', 0.4, 6, 0.2]],
+  seeds: [['o', 'op', 'opacity', 0, 1, 0.04], ['e', 'size', 'size (px)', 0.5, 15, 0.25], ['w', 'width', 'line width', 0.4, 6, 0.2]],
+  rois: [['o', 'op', 'opacity', 0, 1, 0.04], ['w', 'width', 'line width', 0.4, 6, 0.2]],
+};
+let P = null;                       // the data of the path on screen
+const off = { base: document.createElement('canvas'), act: document.createElement('canvas'), fp: document.createElement('canvas') };
+const paintKey = {};
+
+// ------------------------------------------------------------------ server
+async function api(url, opt) {
+  const r = await fetch(url, opt);
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch (e) { /* not JSON */ } throw new Error(m); }
+  return r;
+}
+async function getImage(kind) {
+  const p = P; if (!p) return null;
+  if (p.img[kind] !== undefined) return p.img[kind];
+  const pr = api(`/api/image?path=${p.d}&kind=${kind}`).then(async (r) => {
+    const [h, w] = r.headers.get('X-Shape').split(',').map(Number), data = new Float32Array(await r.arrayBuffer());
+    p.img[kind] = { data, h, w };
+    if (kind !== 'act' && kind !== 'rois') p.range[kind] = [percentile(data, 0.01), percentile(data, 0.998)];
+    if (kind === 'rois') p.roiSegs = roiOutlines(p.img[kind], p.src ? p.src.rois.length : 0);
+    if (P === p) { afterImage(kind); drawAll(); renderSide(); }
+    return p.img[kind];
+  }).catch((e) => { p.img[kind] = null; hud(e.message); return null; });
+  p.img[kind] = pr; return pr;
+}
+const image = (kind) => { const im = P && P.img[kind]; return im && !im.then ? im : null; };
+function afterImage(kind) {            // first sight of a base image: its own colour range
+  if (kind === baseKind() && P.range[kind] && !P.ranged[kind]) { [S.L.base.lo, S.L.base.hi] = P.range[kind]; P.ranged[kind] = true; }
+}
+const baseKind = () => `${S.L.base.kind}${S.L.base.ch}`;
+function percentile(data, q) {
+  const v = [], step = Math.max(1, Math.floor(data.length / 200000));
+  for (let i = 0; i < data.length; i += step) if (Number.isFinite(data[i])) v.push(data[i]);
+  v.sort((a, b) => a - b); return v.length ? v[Math.min(v.length - 1, Math.floor(q * v.length))] : 0;
+}
+async function loadMeta() { S.meta = await (await api('/api/meta')).json(); S.run = S.meta.run; }
+async function showPath(d) {
+  const info = S.run.paths.find((x) => x.path === d); if (!info) return;
+  const p = (P = { d, info, img: {}, range: {}, ranged: {}, src: null, fp: null, discard: null, roiSegs: null, bounds: null });
+  S.d = d; S.sel = null; S.hover = null; T.reset();
+  if (!info.has_f0) S.L.base.kind = 'mean';
+  S.L.base.ch = clamp(S.L.base.ch, 1, info.channels);
+  Object.keys(paintKey).forEach((k) => delete paintKey[k]);
+  renderSide(); fit(); drawAll();
+  api(`/api/sources?path=${d}`).then((r) => r.json()).then((j) => { p.src = j; if (P === p) { if (j.rois.length) getImage('rois'); renderSide(); drawAll(); restoreSel(); } }).catch((e) => hud(e.message));
+  api(`/api/frames?path=${d}`).then((r) => r.arrayBuffer()).then((b) => { p.discard = new Uint8Array(b); if (P === p) T.draw(); }).catch(() => {});
+  api(`/api/footprints?path=${d}`).then(async (r) => {
+    const [n, m] = r.headers.get('X-Shape').split(',').map(Number), buf = await r.arrayBuffer();
+    p.fp = makeFp(new Int32Array(buf, 0, n + 1), new Int32Array(buf, 4 * (n + 1), m), new Float32Array(buf, 4 * (n + 1 + m), m), info.shape[1]);
+    if (P === p) { drawAll(); renderSide(); }
+  }).catch((e) => hud(e.message));
+  getImage(baseKind()); getImage('act');
+}
+function makeFp(ptr, pix, w, W) {
+  const n = ptr.length - 1, peak = new Float32Array(n), cx = new Float32Array(n), cy = new Float32Array(n), col = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    let sum = 0, sx = 0, sy = 0, pk = 0;
+    for (let k = ptr[i]; k < ptr[i + 1]; k++) { const v = w[k]; sum += v; sx += v * (pix[k] % W); sy += v * Math.floor(pix[k] / W); if (v > pk) pk = v; }
+    peak[i] = pk || 1; cx[i] = sum ? sx / sum : 0; cy[i] = sum ? sy / sum : 0;
+  }
+  for (let i = 0; i < n; i++) {        // neighbours (centres within 16 px) get different colours where the palette allows
+    const used = new Set(); for (let j = 0; j < i; j++) if (Math.hypot(cx[i] - cx[j], cy[i] - cy[j]) < 16) used.add(col[j]);
+    let c = i % FP_COLORS.length; for (let t = 0; t < FP_COLORS.length && used.has(c); t++) c = (c + 1) % FP_COLORS.length; col[i] = c;
+  }
+  return { n, ptr, pix, w, peak, cx, cy, col, der: null };
+}
+function fpDer(F, shape, cut) {         // what follows from "hide below": owner and number of footprints per pixel, outlines
+  if (F.der && F.der.cut === cut) return F.der;
+  const [h, w] = shape, N = h * w, owner = new Int16Array(N).fill(-1), best = new Float32Array(N), cnt = new Uint8Array(N);
+  const size = new Int32Array(F.n), box = new Int32Array(F.n * 4), segs = new Array(F.n);
+  const on = (i, k) => { const u = F.w[k] / F.peak[i]; return u > 0 && u >= cut ? u : 0; };
+  for (let i = 0; i < F.n; i++) {
+    let x0 = w, y0 = h, x1 = -1, y1 = -1, m = 0;
+    for (let k = F.ptr[i]; k < F.ptr[i + 1]; k++) {
+      const u = on(i, k); if (!u) continue;
+      const p = F.pix[k], x = p % w, y = (p / w) | 0; m++; if (cnt[p] < 255) cnt[p]++;
+      if (u > best[p]) { best[p] = u; owner[p] = i; }
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    size[i] = m; box.set([x0, y0, x1, y1], i * 4);
+    const seg = [];
+    if (m) {
+      const bw = x1 - x0 + 3, bh = y1 - y0 + 3, M = new Uint8Array(bw * bh);
+      for (let k = F.ptr[i]; k < F.ptr[i + 1]; k++) if (on(i, k)) { const p = F.pix[k]; M[(((p / w) | 0) - y0 + 1) * bw + (p % w) - x0 + 1] = 1; }
+      for (let yy = 1; yy < bh - 1; yy++) for (let xx = 1; xx < bw - 1; xx++) if (M[yy * bw + xx]) {
+        const X = xx - 1 + x0, Y = yy - 1 + y0;
+        if (!M[(yy - 1) * bw + xx]) seg.push(X, Y, X + 1, Y); if (!M[(yy + 1) * bw + xx]) seg.push(X, Y + 1, X + 1, Y + 1);
+        if (!M[yy * bw + xx - 1]) seg.push(X, Y, X, Y + 1); if (!M[yy * bw + xx + 1]) seg.push(X + 1, Y, X + 1, Y + 1);
+      }
+    }
+    segs[i] = seg;
+  }
+  return (F.der = { cut, owner, best, cnt, size, box, segs });
+}
+function fpAt(F, D, w, x, y) {          // the footprints on a pixel, strongest first
+  const p = y * w + x, out = [];
+  for (let i = 0; i < F.n; i++) {
+    const b = i * 4; if (!D.size[i] || x < D.box[b] || x > D.box[b + 2] || y < D.box[b + 1] || y > D.box[b + 3]) continue;
+    let lo = F.ptr[i], hi = F.ptr[i + 1] - 1;
+    while (lo <= hi) { const m = (lo + hi) >> 1, q = F.pix[m]; if (q === p) { const u = F.w[m] / F.peak[i]; if (u > 0 && u >= D.cut) out.push([u, i]); break; } if (q < p) lo = m + 1; else hi = m - 1; }
+  }
+  return out.sort((a, b) => b[0] - a[0]);
+}
+function roiOutlines(im, n) {           // boundary segments of every ROI of the label image
+  const { data: d, w, h } = im, segs = Array.from({ length: Math.max(n, 1) + 1 }, () => []), at = (r, c) => (r >= 0 && c >= 0 && r < h && c < w ? d[r * w + c] : 0);
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+    const k = d[r * w + c]; if (!(k > 0)) continue; const s = segs[k] || (segs[k] = []);
+    if (at(r - 1, c) !== k) s.push(c, r, c + 1, r); if (at(r + 1, c) !== k) s.push(c, r + 1, c + 1, r + 1);
+    if (at(r, c - 1) !== k) s.push(c, r, c, r + 1); if (at(r, c + 1) !== k) s.push(c + 1, r, c + 1, r + 1);
+  }
+  return segs;
+}
+
+// ------------------------------------------------------------------ image
+const cv = $('cv');
+function paintScalar(c, im, L, ramp) {
+  c.width = im.w; c.height = im.h;
+  const ctx = c.getContext('2d'), id = ctx.createImageData(im.w, im.h), o = id.data, t = lut(L.cmap), d = im.data;
+  const lo = L.lo, sc = 1 / Math.max(1e-12, L.hi - L.lo), g = L.gamma;
+  for (let i = 0, j = 0; i < d.length; i++, j += 4) {
+    const x = d[i]; if (x !== x) { o[j + 3] = 0; continue; }
+    let u = (x - lo) * sc; u = u < 0 ? 0 : u > 1 ? 1 : u; if (g !== 1) u = Math.pow(u, g);
+    const k = (u * 255 + 0.5 | 0) * 3; o[j] = t[k]; o[j + 1] = t[k + 1]; o[j + 2] = t[k + 2]; o[j + 3] = ramp ? Math.min(255, u * 2.2 * 255) : 255;
+  }
+  ctx.putImageData(id, 0, 0);
+}
+function paintFp(F, D, w, h) {
+  const c = off.fp, L = S.L.fp; c.width = w; c.height = h;
+  const ctx = c.getContext('2d'), id = ctx.createImageData(w, h), o = id.data, t = lut('viridis'), rgb = FP_COLORS.map(hexRgb);
+  for (let p = 0, j = 0; p < w * h; p++, j += 4) {
+    const i = D.owner[p]; if (i < 0) continue; const u = Math.pow(D.best[p], L.gamma);
+    if (L.by === 'weight') { const q = (u * 255 + 0.5 | 0) * 3; o[j] = t[q]; o[j + 1] = t[q + 1]; o[j + 2] = t[q + 2]; o[j + 3] = 255 * Math.min(1, 0.35 + u); continue; }
+    const col = L.by === 'overlap' ? OV_COLORS[Math.min(4, D.cnt[p]) - 1] : rgb[F.col[i]];
+    o[j] = col[0]; o[j + 1] = col[1]; o[j + 2] = col[2]; o[j + 3] = L.by === 'overlap' ? 215 : 255 * (0.2 + 0.8 * u);
+  }
+  ctx.putImageData(id, 0, 0);
+}
+function geom() {
+  const r = cv.getBoundingClientRect(), z = S.view.z;
+  return { W: r.width, H: r.height, z, X0: r.width / 2 - S.view.cx * z, Y0: r.height / 2 - S.view.cy * z };
+}
+function fit() {
+  if (!P) return; const [h, w] = P.info.shape, r = cv.getBoundingClientRect();
+  S.view = { cx: w / 2, cy: h / 2, z: Math.max(0.05, Math.min((r.width - 24) / w, (r.height - 24) / h)) }; drawAll();
+}
+function drawImage() {
+  const dpr = window.devicePixelRatio || 1, r = cv.getBoundingClientRect();
+  if (cv.width !== Math.round(r.width * dpr) || cv.height !== Math.round(r.height * dpr)) { cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr); }
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, r.width, r.height);
+  if (!P) return;
+  const { W, H, z, X0, Y0 } = geom(), [h, w] = P.info.shape, L = S.L;
+  ctx.imageSmoothingEnabled = false;
+  ctx.fillStyle = '#0b0c0d'; ctx.fillRect(X0, Y0, w * z, h * z);
+  const base = image(baseKind());
+  if (L.base.vis && base) {
+    const k = ['b', P.d, baseKind(), L.base.cmap, L.base.lo, L.base.hi, L.base.gamma].join('|');
+    if (paintKey.base !== k) { paintScalar(off.base, base, L.base, false); paintKey.base = k; }
+    ctx.globalAlpha = L.base.op; ctx.drawImage(off.base, X0, Y0, w * z, h * z);
+  }
+  const act = image('act');
+  if (L.act.vis && act) {
+    const k = ['a', P.d, L.act.cmap, L.act.lo, L.act.hi, L.act.gamma, L.act.blend].join('|');
+    if (paintKey.act !== k) { paintScalar(off.act, act, L.act, L.act.blend === 'ramp'); paintKey.act = k; }
+    ctx.globalAlpha = L.act.op; ctx.globalCompositeOperation = L.act.blend === 'add' ? 'lighter' : 'source-over';
+    ctx.drawImage(off.act, X0, Y0, w * z, h * z); ctx.globalCompositeOperation = 'source-over';
+  }
+  ctx.globalAlpha = 1;
+  const selSrc = S.sel && S.sel.type === 'source' ? S.sel.id : null, F = P.fp;
+  if (F) {
+    const D = fpDer(F, P.info.shape, L.fp.cut);
+    const line = (i) => { const s = D.segs[i]; ctx.beginPath(); for (let q = 0; q < s.length; q += 4) { ctx.moveTo(X0 + s[q] * z, Y0 + s[q + 1] * z); ctx.lineTo(X0 + s[q + 2] * z, Y0 + s[q + 3] * z); } ctx.stroke(); };
+    if (L.fp.vis) {
+      if (L.fp.fill) {
+        const k = ['f', P.d, L.fp.cut, L.fp.by, L.fp.gamma].join('|');
+        if (paintKey.fp !== k) { paintFp(F, D, w, h); paintKey.fp = k; }
+        ctx.globalAlpha = L.fp.op * (selSrc == null ? 1 : 0.35); ctx.drawImage(off.fp, X0, Y0, w * z, h * z);
+      }
+      ctx.lineWidth = L.fp.width; ctx.globalAlpha = Math.min(1, L.fp.op + 0.2) * (selSrc == null ? 1 : 0.55);
+      for (let i = 0; i < F.n; i++) {
+        const b = i * 4; if (!D.size[i] || i === selSrc) continue;
+        if (X0 + (D.box[b + 2] + 1) * z < 0 || Y0 + (D.box[b + 3] + 1) * z < 0 || X0 + D.box[b] * z > W || Y0 + D.box[b + 1] * z > H) continue;
+        ctx.strokeStyle = L.fp.by === 'source' ? FP_COLORS[F.col[i]] : '#e8e6df'; line(i);
+      }
+    }
+    if (selSrc != null && selSrc < F.n) {             // the chosen source: its own pixels by weight, and a white outline
+      const t = lut('hot'); ctx.globalAlpha = 0.85;
+      for (let k = F.ptr[selSrc]; k < F.ptr[selSrc + 1]; k++) {
+        const u = F.w[k] / F.peak[selSrc]; if (!(u > 0) || u < L.fp.cut) continue;
+        const q = (Math.pow(u, L.fp.gamma) * 255 + 0.5 | 0) * 3, p = F.pix[k];
+        ctx.fillStyle = `rgb(${t[q]},${t[q + 1]},${t[q + 2]})`; ctx.fillRect(X0 + (p % w) * z, Y0 + ((p / w) | 0) * z, z + 0.4, z + 0.4);
+      }
+      ctx.globalAlpha = 1; ctx.lineWidth = L.fp.width + 1; ctx.strokeStyle = '#ffffff'; if (D.size[selSrc]) line(selSrc);
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (L.rois.vis && P.roiSegs && P.src) {
+    ctx.globalAlpha = L.rois.op;
+    P.src.rois.forEach((label, k) => {
+      const s = P.roiSegs[k + 1] || [], on = S.sel && S.sel.type === 'roi' && S.sel.id === k; if (!s.length) return;
+      ctx.strokeStyle = on ? '#ffffff' : '#ff5fa2'; ctx.lineWidth = L.rois.width + (on ? 1 : 0); ctx.beginPath();
+      let mx = Infinity, my = Infinity;
+      for (let q = 0; q < s.length; q += 4) { ctx.moveTo(X0 + s[q] * z, Y0 + s[q + 1] * z); ctx.lineTo(X0 + s[q + 2] * z, Y0 + s[q + 3] * z); if (s[q + 1] < my || (s[q + 1] === my && s[q] < mx)) { my = s[q + 1]; mx = s[q]; } }
+      ctx.stroke(); ctx.fillStyle = ctx.strokeStyle; ctx.font = '12px system-ui'; ctx.fillText(label, X0 + mx * z, Y0 + my * z - 4);
+    });
+    ctx.globalAlpha = 1;
+  }
+  if (L.seeds.vis && P.src) drawSeeds(ctx, X0, Y0, z, W, H, selSrc);
+  if (S.numbers && P.src) {
+    ctx.font = '11px system-ui'; ctx.fillStyle = '#ffffff'; ctx.shadowColor = '#000'; ctx.shadowBlur = 3;
+    P.src.sources.forEach((s, i) => { const x = X0 + (s.col + 0.5) * z, y = Y0 + (s.row + 0.5) * z; if (x > 0 && y > 0 && x < W && y < H) ctx.fillText(String(i + 1), x + 5, y - 5); });
+    ctx.shadowBlur = 0;
+  }
+  renderTitle();
+}
+function drawSeeds(ctx, X0, Y0, z, W, H, selSrc) {
+  const L = S.L.seeds, R = Math.max(2.5, L.size * z * 0.5);
+  ctx.globalAlpha = L.op;
+  for (const s of P.src.seeds) {
+    if (!L.show[s.status]) continue;
+    const x = X0 + (s.col + 0.5) * z, y = Y0 + (s.row + 0.5) * z; if (x < -R || y < -R || x > W + R || y > H + R) continue;
+    const st = STATUS[s.status], sel = s.source != null && s.source === selSrc;
+    ctx.strokeStyle = sel ? '#ffffff' : st.color; ctx.lineWidth = L.width + (sel ? 1 : 0);
+    ctx.setLineDash(s.status === 'unused' ? [3, 3] : []);
+    ctx.beginPath(); ctx.arc(x, y, R, 0, 6.2832); ctx.stroke(); ctx.setLineDash([]);
+    if (s.status === 'kinetics' || s.status === 'evidence') {
+      const q = R * 0.7071; ctx.beginPath(); ctx.moveTo(x - q, y - q); ctx.lineTo(x + q, y + q); ctx.moveTo(x - q, y + q); ctx.lineTo(x + q, y - q); ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function renderTitle() {
+  if (!S.run || !P) { $('title').innerHTML = ''; return; }
+  const b = S.L.base, c = P.src ? P.src.counts : null;
+  $('title').innerHTML = `<b>${esc(S.run.name)}</b><span>path ${P.d}</span><span>${b.kind === 'mean' ? 'mean' : 'F0'} image, channel ${b.ch}</span>` +
+    (c ? `<span>${c.kept} sources · ${c.kinetics + c.evidence} removed${P.src.has_plan ? ` · ${c.unused} never extracted` : ''}</span>` : '');
+}
+const esc = (s) => String(s).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+let hudTimer = null;
+function hud(text, sticky) { const el = $('hud'); el.textContent = text; el.style.display = 'block'; clearTimeout(hudTimer); if (!sticky) hudTimer = setTimeout(() => (el.style.display = 'none'), 2600); }
+function drawAll() { drawImage(); }
+
+// pointer on the image
+function toImage(e) { const g = geom(), r = cv.getBoundingClientRect(); return [(e.clientX - r.left - g.X0) / g.z, (e.clientY - r.top - g.Y0) / g.z]; }
+function seedNear(x, y) {
+  if (!P || !P.src || !S.L.seeds.vis) return null;
+  const lim = Math.max(1.6, 7 / S.view.z); let best = null, bd = lim;
+  for (const s of P.src.seeds) { if (!S.L.seeds.show[s.status]) continue; const dd = Math.hypot(s.col + 0.5 - x, s.row + 0.5 - y); if (dd < bd) { bd = dd; best = s; } }
+  return best;
+}
+let drag = null;
+cv.addEventListener('mousedown', (e) => { drag = { x: e.clientX, y: e.clientY, cx: S.view.cx, cy: S.view.cy, moved: false }; });
+window.addEventListener('mousemove', (e) => {
+  if (drag) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (drag.moved) { S.view.cx = drag.cx - dx / S.view.z; S.view.cy = drag.cy - dy / S.view.z; drawAll(); }
+  }
+});
+window.addEventListener('mouseup', (e) => { if (drag && !drag.moved && e.target === cv) pick(e); drag = null; });
+cv.addEventListener('mousemove', (e) => { if (!drag) readout(e); });
+cv.addEventListener('mouseleave', () => { $('read').textContent = ''; });
+cv.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (S.grab) { nudge(e.deltaY < 0 ? 1 : -1, e.shiftKey); return; }
+  if (!P) return;
+  const [ix, iy] = toImage(e), k = Math.exp(-e.deltaY * 0.0015), z = clamp(S.view.z * k, 0.05, 80), r = cv.getBoundingClientRect();
+  S.view.z = z; S.view.cx = ix - (e.clientX - r.left - r.width / 2) / z; S.view.cy = iy - (e.clientY - r.top - r.height / 2) / z; drawAll();
+}, { passive: false });
+function readout(e) {
+  if (!P) return; const [x, y] = toImage(e), c = Math.floor(x), r = Math.floor(y), [h, w] = P.info.shape;
+  if (c < 0 || r < 0 || c >= w || r >= h) { $('read').textContent = ''; return; }
+  const parts = [`row ${r}, col ${c}`], b = image(baseKind()), a = image('act');
+  if (b) parts.push(`${S.L.base.kind === 'mean' ? 'mean' : 'F0'} ${fmt(b.data[r * w + c])}`);
+  if (a) parts.push(`activity ${fmt(a.data[r * w + c])}${P.src && P.src.act_unit === 'raw' ? '' : ' SD'}`);
+  const s = seedNear(x, y); let line2 = '';
+  if (s) {
+    line2 = `\nseed: ${STATUS[s.status].name.toLowerCase()}` + (s.source != null ? `, source ${s.source + 1}` : '') + (s.height != null ? ` · height ${fmt(s.height)} SD` : '') +
+      (s.snr != null ? ` · SNR ${fmt(s.snr)}` : '') + (s.kinetic_score != null ? ` · kinetic score ${fmt(s.kinetic_score)} (${fmt(s.kinetic_n_events, 0)} events)` : '') + (s.event_rate != null ? ` · ${fmt(s.event_rate, 1)} events/min` : '');
+  } else if (P.fp) {
+    const at = fpAt(P.fp, fpDer(P.fp, P.info.shape, S.L.fp.cut), w, c, r);
+    if (at.length) line2 = '\nfootprints here: ' + at.slice(0, 4).map(([u, i]) => `source ${i + 1} (${(u * 100).toFixed(0)}% of its peak)`).join(', ');
+  }
+  $('read').textContent = parts.join(' · ') + line2;
+}
+function pick(e) {
+  if (!P) return; const [x, y] = toImage(e), c = Math.floor(x), r = Math.floor(y), [h, w] = P.info.shape;
+  const s = seedNear(x, y);
+  if (s && s.source != null) { select({ type: 'source', id: s.source }); return; }
+  if (s) { hud(`${STATUS[s.status].name}: ${STATUS[s.status].note}. It has no trace in the summary.`); return; }
+  if (c < 0 || r < 0 || c >= w || r >= h) return;
+  if (P.fp) {
+    const at = fpAt(P.fp, fpDer(P.fp, P.info.shape, S.L.fp.cut), w, c, r).map((v) => v[1]);
+    if (at.length) { const cur = S.sel && S.sel.type === 'source' ? at.indexOf(S.sel.id) : -1; select({ type: 'source', id: at[(cur + 1) % at.length] }); return; }
+  }
+  const roi = image('rois'); if (roi && roi.data[r * w + c] > 0) { select({ type: 'roi', id: roi.data[r * w + c] - 1 }); return; }
+}
+function select(sel) {
+  S.sel = sel; T.setSel(sel); drawAll(); renderSide(); syncPicker();
+  if (S.run) location.hash = `d=${S.d}` + (sel ? `&${sel.type === 'roi' ? 'r' : 's'}=${sel.id + 1}` : '');
+}
+function restoreSel() {
+  const m = /([sr])=(\d+)/.exec(location.hash), dm = /d=(\d+)/.exec(location.hash);
+  if (!m || !dm || +dm[1] !== S.d || S.sel) return;
+  const id = +m[2] - 1, n = m[1] === 's' ? P.src.sources.length : P.src.rois.length;
+  if (id >= 0 && id < n) select({ type: m[1] === 's' ? 'source' : 'roi', id });
+}
+function zoomSel() {
+  if (!P || !P.src || !S.sel) return; let x, y;
+  if (S.sel.type === 'source') { const s = P.src.sources[S.sel.id]; x = s.col + 0.5; y = s.row + 0.5; }
+  else { const s = (P.roiSegs || [])[S.sel.id + 1] || []; if (!s.length) return; let sx = 0, sy = 0; for (let q = 0; q < s.length; q += 4) { sx += s[q]; sy += s[q + 1]; } x = sx / (s.length / 4); y = sy / (s.length / 4); }
+  S.view.cx = x; S.view.cy = y; S.view.z = Math.max(S.view.z, 9); drawAll();
+}
+
+// ------------------------------------------------------------------ side bar
+function renderSide() {
+  const has = !!S.run; $('sidebody').style.display = has ? '' : 'none'; $('empty').style.display = has ? 'none' : 'flex';
+  if (!has) { $('runinfo').textContent = 'No run is open.'; return; }
+  $('runinfo').innerHTML = `<b style="color:var(--text)">${esc(S.run.name)}</b><br>${esc(S.run.folder)}`;
+  $('paths').innerHTML = S.run.paths.map((p) => `<button data-d="${p.path}" class="${p.path === S.d ? 'on' : ''}" title="${p.shape[0]} × ${p.shape[1]} px, ${p.trials} trials">Path ${p.path}</button>`).join('');
+  $('paths').querySelectorAll('button').forEach((b) => (b.onclick = () => showPath(+b.dataset.d)));
+  if (!P) return;
+  const L = S.L, sub = {
+    base: `${L.base.kind === 'mean' ? 'mean' : 'F0'}, channel ${L.base.ch} · ${L.base.cmap}`,
+    act: `${L.act.cmap} · ${L.act.blend}`,
+    fp: P.fp ? `${P.fp.n} · by ${L.fp.by}${L.fp.fill ? '' : ' · outlines'}` : 'loading…',
+    seeds: P.src ? `${P.src.seeds.length}` : 'loading…',
+    rois: P.src ? (P.src.rois.length ? P.src.rois.map(esc).join(', ') : 'none in this path') : '',
+  }, keys = { base: 'm', act: 'a', fp: 'p', seeds: 's', rois: 'r' };
+  $('layers').innerHTML = LAYERS.map((k) => `<div class="layer ${S.layer === k ? 'sel' : ''} ${L[k].vis ? '' : 'off'}" data-k="${k}"><input type="checkbox" ${L[k].vis ? 'checked' : ''}><div><span class="nm">${LAYER_NAMES[k]}</span> <small>${sub[k]}</small></div><kbd>${keys[k]}</kbd></div>`).join('');
+  $('layers').querySelectorAll('.layer').forEach((el) => {
+    const k = el.dataset.k; el.onclick = (e) => { if (e.target.tagName !== 'INPUT') { S.layer = k; S.grab = null; renderSide(); } };
+    el.querySelector('input').onchange = (e) => { L[k].vis = e.target.checked; renderSide(); drawAll(); };
+  });
+  renderParams(); renderExtras(); renderLegend(); renderSettings();
+}
+function paramRange(k, row) {
+  let [, , , lo, hi, step] = row;
+  if (lo == null) { const r = P.range[baseKind()] || [0, 1], span = Math.max(1e-9, r[1] - r[0]); lo = r[0] - 0.5 * span; hi = r[1] + 1.5 * span; step = span / 200; }
+  return [lo, hi, step];
+}
+function renderParams() {
+  const k = S.layer, L = S.L[k];
+  $('params').innerHTML = PARAMS[k].map((row) => { const [key, f, label] = row, [lo, hi, step] = paramRange(k, row);
+    return `<div class="param ${S.grab === f ? 'grab' : ''}" data-f="${f}"><kbd>${key}</kbd><span>${label}</span><input type="range" min="${lo}" max="${hi}" step="${step}" value="${L[f]}"><span class="val">${fmt(L[f])}</span></div>`; }).join('');
+  $('params').querySelectorAll('.param').forEach((el) => { const f = el.dataset.f; el.querySelector('input').oninput = (e) => { L[f] = +e.target.value; el.querySelector('.val').textContent = fmt(L[f]); drawAll(); }; });
+}
+function renderExtras() {
+  const k = S.layer, L = S.L[k], B = (id, label, on) => `<button id="${id}" class="${on ? 'on' : ''}">${label}</button>`; let h = '';
+  if (k === 'base') {
+    h += B('x-mean', 'Mean <kbd>i</kbd>', L.kind === 'mean') + B('x-f0', 'F0', L.kind === 'f0');
+    for (let c = 1; c <= P.info.channels; c++) h += B(`x-ch${c}`, `ch ${c}${c === 1 ? ' <kbd>y</kbd>' : ''}`, L.ch === c);
+    h += B('x-cmap', `${L.cmap} <kbd>c</kbd>`, false) + B('x-auto', 'auto range', false);
+  } else if (k === 'act') h += B('x-cmap', `${L.cmap} <kbd>c</kbd>`, false) + B('x-blend', `blend: ${L.blend} <kbd>b</kbd>`, false);
+  else if (k === 'fp') h += B('x-by', `colour by ${L.by} <kbd>q</kbd>`, false) + B('x-fill', `filled <kbd>x</kbd>`, L.fill);
+  else if (k === 'seeds') h += B('x-num', 'number the sources <kbd>n</kbd>', S.numbers);
+  $('extras').innerHTML = h;
+  const on = (id, fn) => { const el = $(id); if (el) el.onclick = () => { fn(); renderSide(); drawAll(); }; };
+  on('x-mean', () => setBase('mean')); on('x-f0', () => setBase('f0'));
+  for (let c = 1; c <= P.info.channels; c++) on(`x-ch${c}`, () => setBase(null, c));
+  on('x-cmap', () => cycleCmap(1)); on('x-auto', () => { const r = P.range[baseKind()]; if (r) [L.lo, L.hi] = r; });
+  on('x-blend', cycleBlend); on('x-by', cycleBy); on('x-fill', () => (L.fill = !L.fill)); on('x-num', () => (S.numbers = !S.numbers));
+  if (k === 'base' && !P.info.has_f0) { const b = $('x-f0'); b.disabled = true; b.title = 'This summary has no F0 image'; }
+}
+function setBase(kind, ch) {
+  const L = S.L.base; if (kind) { if (kind === 'f0' && !P.info.has_f0) { hud('This summary has no F0 image'); return; } L.kind = kind; } if (ch) L.ch = ch;
+  const k = baseKind(); if (P.range[k] && !P.ranged[k]) { [L.lo, L.hi] = P.range[k]; P.ranged[k] = true; } else if (P.range[k]) [L.lo, L.hi] = P.range[k];
+  getImage(k);
+}
+function cycleCmap(dir) { const L = S.L[S.layer]; if (!L.cmap) return; L.cmap = CMAP_NAMES[(CMAP_NAMES.indexOf(L.cmap) + dir + CMAP_NAMES.length) % CMAP_NAMES.length]; }
+function cycleBlend() { const L = S.L.act, o = ['ramp', 'normal', 'add']; L.blend = o[(o.indexOf(L.blend) + 1) % 3]; }
+function cycleBy() { const L = S.L.fp, o = ['source', 'overlap', 'weight']; L.by = o[(o.indexOf(L.by) + 1) % 3]; if (!L.fill && L.by !== 'source') L.fill = true; }
+function renderLegend() {
+  if (!P.src) { $('legend').innerHTML = '<div class="note">loading…</div>'; return; }
+  const c = P.src.counts, show = S.L.seeds.show, icon = (k) => {
+    const col = STATUS[k].color, cross = k === 'kinetics' || k === 'evidence';
+    return `<svg width="20" height="16"><circle cx="10" cy="8" r="6" fill="none" stroke="${col}" stroke-width="1.6" ${k === 'unused' ? 'stroke-dasharray="3 3"' : ''}/>${cross ? `<path d="M5.8 3.8 L14.2 12.2 M5.8 12.2 L14.2 3.8" stroke="${col}" stroke-width="1.6"/>` : ''}</svg>`;
+  };
+  $('legend').innerHTML = Object.keys(STATUS).filter((k) => k !== 'unused' || P.src.has_plan).map((k) =>
+    `<div class="leg ${show[k] ? '' : 'off'}" data-k="${k}" title="${esc(STATUS[k].note)}"><input type="checkbox" ${show[k] ? 'checked' : ''}>${icon(k)}<span>${STATUS[k].name}</span><b>${c[k]}</b></div>`).join('');
+  $('legend').querySelectorAll('.leg').forEach((el) => (el.onclick = (e) => { const k = el.dataset.k; show[k] = e.target.tagName === 'INPUT' ? e.target.checked : !show[k]; renderLegend(); drawAll(); }));
+  const pr = S.run.params, tests = [];
+  if (pr.minKineticScore != null) tests.push(`kinetics test: score at least ${pr.minKineticScore}`);
+  if (pr.minSourceEventRate) tests.push(`evidence test: at least ${pr.minSourceEventRate} events per minute`);
+  $('seednote').innerHTML = tests.join('<br>') + (P.src.has_plan ? '' : (tests.length ? '<br>' : '') + 'The run folder has no plan files, so seeds that were never extracted are not known.');
+}
+function renderSettings() {
+  const pr = S.run.params, rows = [], add = (label, v) => { if (v != null && v !== '') rows.push(`<span>${label}</span><span>${esc(v)}</span>`); };
+  add('seeding', pr.peakMethod === 'wmf' ? `WMF, peak ${pr.wmfPeakth}, dip ${pr.wmfDip}, deblend ${pr.wmfDeblendth}` : pr.peakMethod ? `${pr.peakMethod}, peak_th ${pr.peakth}` : null);
+  add('baseline', S.run.attrs.baseline_source || pr.baselineSource); add('activity channel', S.run.activity_channel);
+  add('trace rate', `${S.run.analyze_hz} Hz`); add('alignment', pr.interTrialAlignment);
+  add('size', `${P.info.shape[0]} × ${P.info.shape[1]} px`); add('trials', P.info.trials); add('frames', P.info.frames.toLocaleString());
+  add('finished', pr.endTime);
+  $('settings').innerHTML = rows.join('');
+}
+
+// ------------------------------------------------------------------ grab a value, then scroll
+function grab(key) {
+  const row = PARAMS[S.layer].find((r) => r[0] === key); if (!row) return false;
+  S.grab = S.grab === row[1] ? null : row[1]; renderParams();
+  if (S.grab) hud(`${LAYER_NAMES[S.layer]}: ${row[2]}: scroll to change, Esc to let go`, true); else $('hud').style.display = 'none';
+  return true;
+}
+function nudge(dir, fine) {
+  const row = PARAMS[S.layer].find((r) => r[1] === S.grab); if (!row) return;
+  const [lo, hi, step] = paramRange(S.layer, row), L = S.L[S.layer];
+  L[S.grab] = clamp(+(L[S.grab] + dir * step * (fine ? 1 : 4)).toFixed(6), lo, hi);
+  renderParams(); drawAll(); hud(`${LAYER_NAMES[S.layer]}: ${row[2]} = ${fmt(L[S.grab])}`, true);
+}
+
+// ------------------------------------------------------------------ traces
+const COL = { dF_ls: '#8fb4d9', dF_denoised: '#ffb454', F0: '#5fd38d', F0_core: '#39c5cf', events: '#ff6bd6', F: '#8fb4d9', Fsvd: '#ffb454' };
+const T = {
+  sel: null, ch: 1, ls: true, den: true, mode: 'df', ov: { f0: false, core: false, ev: false, noise: false, disc: true, trials: true },
+  x0: 0, x1: 1, y0: -1, y1: 1, autoY: true, cache: new Map(), derived: new Map(), info: null, sigma: null, hover: null, box: null, ovw: new Map(),
+  M: { l: 62, r: 54, t: 26, b: 22 },
+  reset() { this.sel = null; this.cache.clear(); this.derived.clear(); this.ovw.clear(); this.info = null; this.sigma = null; this.n = P ? P.info.frames : 1; this.x0 = 0; this.x1 = this.n; this.autoY = true; if (P) { this.ch = clamp(S.run.activity_channel, 1, P.info.channels); } this.bar(); this.chips(); this.draw(); },
+  setSel(sel) {
+    this.sel = sel; this.derived.clear(); this.ovw.clear(); this.info = null; this.sigma = null; this.chips();
+    if (sel && sel.type === 'source') { const p = P, id = sel.id; api(`/api/source?path=${p.d}&id=${id}`).then((r) => r.json()).then((j) => { if (P === p && this.sel && this.sel.type === 'source' && this.sel.id === id) { this.info = j; this.chips(); } }).catch(() => {}); }
+    this.bar(); this.draw();
+  },
+  hz() { return S.run ? S.run.analyze_hz : 200; },
+  key(kind, ch) { return `${P.d}|${this.sel.type}|${this.sel.id}|${kind}|${ch}`; },
+  get(kind, ch = this.ch) {             // a trace of the chosen item, fetched once (null while on its way)
+    if (!this.sel || !P) return null; const k = this.key(kind, ch), c = this.cache.get(k);
+    if (c !== undefined) return c && !c.then ? c : null;
+    const p = P, url = this.sel.type === 'roi' ? '/api/roi_trace' : '/api/trace';
+    const pr = api(`${url}?path=${p.d}&id=${this.sel.id}&kind=${kind}&channel=${ch}`).then((r) => r.arrayBuffer()).then((b) => {
+      this.cache.set(k, new Float32Array(b)); this.derived.clear(); this.ovw.clear(); this.sigma = null;
+      while (this.cache.size > 28) this.cache.delete(this.cache.keys().next().value);
+      if (P === p) { this.chips(); this.draw(); }
+    }).catch((e) => { this.cache.set(k, false); hud(e.message); });
+    this.cache.set(k, pr); return null;
+  },
+  has(kind) { return P && (this.sel && this.sel.type === 'roi' ? P.info.roi_traces : P.info.traces).includes(kind); },
+  series() {                            // what is drawn: [{kind, data, color, axis, label}]
+    if (!this.sel || !P) return [];
+    const out = [], roi = this.sel.type === 'roi', add = (kind, label, axis = 'l') => { if (this.has(kind)) out.push({ kind, label, axis, color: COL[kind], data: this.value(kind) }); };
+    if (roi) { if (this.ls) add('F', 'F'); if (this.den) add('Fsvd', 'SVD-denoised (right axis)', this.ls ? 'r' : 'l'); return out; }
+    if (this.ls) add('dF_ls', 'least squares'); if (this.den) add('dF_denoised', 'denoised');
+    const ax = this.mode === 'f' ? 'l' : 'r';
+    if (this.ov.f0) add('F0', 'F0', ax); if (this.ov.core) add('F0_core', 'F0 core', ax);
+    return out;
+  },
+  value(kind) {                         // a trace as shown: dF, F0 + dF or dF / F0
+    const a = this.get(kind); if (!a) return null;
+    if (this.mode === 'df' || !kind.startsWith('dF')) return a;
+    const k = `${kind}|${this.mode}|${this.ch}`, c = this.derived.get(k); if (c) return c;
+    const f0 = this.get('F0'); if (!f0) return null;
+    const o = new Float32Array(a.length);
+    if (this.mode === 'f') for (let i = 0; i < a.length; i++) o[i] = a[i] + f0[i]; else for (let i = 0; i < a.length; i++) o[i] = a[i] / f0[i];
+    this.derived.set(k, o); return o;
+  },
+  noise() {                             // robust SD of dF_ls - dF_denoised (a sample of the frames)
+    if (this.sigma != null || !this.sel || this.sel.type !== 'source') return this.sigma;
+    const a = this.get('dF_ls'), b = this.get('dF_denoised'); if (!a || !b) return null;
+    const v = [], step = Math.max(1, Math.floor(a.length / 150000));
+    for (let i = 0; i < a.length; i += step) { const x = a[i] - b[i]; if (x === x) v.push(x); }
+    if (!v.length) return (this.sigma = NaN);
+    v.sort((p, q) => p - q); const med = v[v.length >> 1], dev = v.map((x) => Math.abs(x - med)).sort((p, q) => p - q);
+    return (this.sigma = 1.4826 * dev[dev.length >> 1]);
+  },
+  bar() {
+    const roi = this.sel && this.sel.type === 'roi', n = P ? P.info.channels : 1;
+    $('t-ls').classList.toggle('on', this.ls); $('t-den').classList.toggle('on', this.den); $('t-auto').classList.toggle('on', this.autoY);
+    $('t-ls').lastChild.textContent = roi ? 'F' : 'LS'; $('t-den').lastChild.textContent = roi ? 'SVD' : 'denoised';
+    $('t-ch').innerHTML = Array.from({ length: n }, (_, i) => `<button data-c="${i + 1}" class="${this.ch === i + 1 ? 'on' : ''}">${i + 1}</button>`).join(' ');
+    $('t-ch').querySelectorAll('button').forEach((b) => (b.onclick = () => { this.ch = +b.dataset.c; this.derived.clear(); this.ovw.clear(); this.sigma = null; this.bar(); this.chips(); this.draw(); }));
+    $('t-mode').value = this.mode; $('t-mode').disabled = !!roi;
+    $('w-core').style.display = P && P.info.traces.includes('F0_core') ? '' : 'none';
+    for (const [id, f] of [['o-f0', 'f0'], ['o-core', 'core'], ['o-ev', 'ev'], ['o-noise', 'noise'], ['o-disc', 'disc'], ['o-trials', 'trials']]) { $(id).checked = this.ov[f]; if (f !== 'disc' && f !== 'trials') $(id).disabled = !!roi; }
+  },
+  chips() {
+    const el = $('chips');
+    if (!this.sel || !P || !P.src) { el.innerHTML = '<span class="note">Click a footprint or a seed in the image to see its traces here.</span>'; return; }
+    const chip = (k, v) => `<span class="chip"><i>${k}</i>${v}</span>`;
+    if (this.sel.type === 'roi') { el.innerHTML = chip('ROI', esc(P.src.rois[this.sel.id])) + chip('channel', this.ch) + '<span class="note">F: the ROI\'s summed fluorescence (user_rois/F). SVD: its denoised trace (user_rois/Fsvd), on its own axis at the right when both are shown.</span>'; return; }
+    const s = P.src.sources[this.sel.id], j = this.info, sg = this.noise(), f0 = this.cache.get(this.key('F0', this.ch));
+    let h = chip('source', `${this.sel.id + 1} of ${P.src.sources.length}`) + chip('SNR', fmt(s.snr)) + chip('kinetic score', `${fmt(s.kinetic_score)} · ${fmt(s.kinetic_n_events, 0)} events`);
+    if (j) h += chip('footprint', `${j.pixels} px · width ${fmt(j.width)} px`);
+    if (sg != null && sg === sg) h += chip(`noise, ch ${this.ch}`, fmt(sg));
+    if (f0 && !f0.then) { let m = 0, c = 0; const st = Math.max(1, Math.floor(f0.length / 50000)); for (let i = 0; i < f0.length; i += st) if (f0[i] === f0[i]) { m += f0[i]; c++; } h += chip(`mean F0, ch ${this.ch}`, fmt(c ? m / c : NaN)); }
+    if (j && j.trial_snr) h += '<span class="chip" style="display:flex;gap:6px;align-items:center"><i>SNR per trial</i><canvas id="spark" title="SNR of this source in each trial; click to go to a trial"></canvas></span>';
+    el.innerHTML = h;
+    if (j && j.trial_snr) this.spark(j.trial_snr);
+  },
+  spark(v) {
+    const c = $('spark'), dpr = window.devicePixelRatio || 1, W = 170, H = 18; c.width = W * dpr; c.height = H * dpr;
+    const ctx = c.getContext('2d'); ctx.scale(dpr, dpr); const mx = Math.max(1e-9, ...v.map((x) => x || 0)), bw = W / v.length;
+    ctx.fillStyle = '#ffb454'; v.forEach((x, i) => { if (x != null) { const hh = Math.max(1, (x / mx) * (H - 3)); ctx.fillRect(i * bw, H - hh, Math.max(0.6, bw - 0.4), hh); } });
+    c.onclick = (e) => { const r = c.getBoundingClientRect(); this.trial(clamp(Math.floor((e.clientX - r.left) / r.width * v.length), 0, v.length - 1)); };
+  },
+  trialAt(x) { const b = P.bounds; if (!b) return -1; let lo = 0, hi = b.length - 2; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (b[m] <= x) lo = m; else hi = m - 1; } return lo; },
+  trial(t) { const b = P.bounds; if (!b) return; t = clamp(t, 0, b.length - 2); this.x0 = b[t]; this.x1 = Math.max(b[t] + 1, b[t + 1]); this.draw(); },
+  curTrial() { const b = P && P.bounds; if (!b) return -1; const t = this.trialAt((this.x0 + this.x1) / 2); return Math.abs(this.x0 - b[t]) < 2 && Math.abs(this.x1 - b[t + 1]) < 2 ? t : -1; },
+  stepTrial(dir) { if (!P || !P.bounds) return; const c = this.curTrial(), t = c >= 0 ? c + dir : this.trialAt((this.x0 + this.x1) / 2); this.trial(t); },
+  all() { this.x0 = 0; this.x1 = this.n; this.autoY = true; this.bar(); this.draw(); },
+  setX(a, b) { const n = this.n, w = clamp(b - a, 8, n); a = clamp(a, 0, n - w); this.x0 = a; this.x1 = a + w; },
+  rect() { const r = $('tcv').getBoundingClientRect(), M = this.M; return { W: r.width, H: r.height, px: M.l, py: M.t + 4, pw: Math.max(10, r.width - M.l - M.r), ph: Math.max(10, r.height - M.t - M.b - 4), left: r.left, top: r.top }; },
+  xOf(f, g) { return g.px + (f - this.x0) / (this.x1 - this.x0) * g.pw; },
+  fOf(x, g) { return this.x0 + (x - g.px) / g.pw * (this.x1 - this.x0); },
+  yOf(v, g, a = this.y0, b = this.y1) { return g.py + (1 - (v - a) / (b - a)) * g.ph; },
+  vOf(y, g) { return this.y0 + (1 - (y - g.py) / g.ph) * (this.y1 - this.y0); },
+  range(data, i0, i1) { let lo = Infinity, hi = -Infinity; const st = Math.max(1, Math.floor((i1 - i0) / 400000)); for (let i = i0; i < i1; i += st) { const v = data[i]; if (v === v) { if (v < lo) lo = v; if (v > hi) hi = v; } } return [lo, hi]; },
+  line(ctx, data, g, a, b, color, width = 1.1) {        // min and max of the samples under each pixel column
+    const i0 = Math.max(0, Math.floor(this.x0)), i1 = Math.min(data.length, Math.ceil(this.x1)), n = i1 - i0; if (n <= 0) return;
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath();
+    if (n <= g.pw * 2) {
+      let pen = false; for (let i = i0; i < i1; i++) { const v = data[i]; if (v !== v) { pen = false; continue; } const x = this.xOf(i + 0.5, g), y = this.yOf(v, g, a, b); if (pen) ctx.lineTo(x, y); else { ctx.moveTo(x, y); pen = true; } }
+    } else {
+      const cols = Math.ceil(g.pw), per = n / cols; let prev = null;
+      for (let c = 0; c < cols; c++) {
+        const s = i0 + Math.floor(c * per), e = Math.min(i1, i0 + Math.floor((c + 1) * per) + 1); let lo = Infinity, hi = -Infinity;
+        for (let i = s; i < e; i++) { const v = data[i]; if (v === v) { if (v < lo) lo = v; if (v > hi) hi = v; } }
+        if (lo > hi) { prev = null; continue; }
+        const x = g.px + c + 0.5, y1 = this.yOf(hi, g, a, b), y2 = this.yOf(lo, g, a, b);
+        if (prev != null) { ctx.moveTo(x - 1, prev); ctx.lineTo(x, (y1 + y2) / 2); }
+        ctx.moveTo(x, y1); ctx.lineTo(x, y2 + 0.01); prev = (y1 + y2) / 2;
+      }
+    }
+    ctx.stroke();
+  },
+  draw() {
+    const c = $('tcv'), dpr = window.devicePixelRatio || 1, r = c.getBoundingClientRect();
+    if (c.width !== Math.round(r.width * dpr) || c.height !== Math.round(r.height * dpr)) { c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr); }
+    const ctx = c.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, r.width, r.height);
+    if (!P || !S.run) return;
+    if (!P.bounds && P.info.trials) { fetchBounds(); }
+    const g = this.rect(), ser = this.series(), i0 = Math.max(0, Math.floor(this.x0)), i1 = Math.min(this.n, Math.ceil(this.x1));
+    const left = ser.filter((s) => s.axis === 'l' && s.data), right = ser.filter((s) => s.axis === 'r' && s.data);
+    if (this.autoY && left.length) {
+      let lo = Infinity, hi = -Infinity; for (const s of left) { const [a, b] = this.range(s.data, i0, i1); if (a < lo) lo = a; if (b > hi) hi = b; }
+      if (lo <= hi) { const pad = (hi - lo || Math.abs(hi) || 1) * 0.06; this.y0 = lo - pad; this.y1 = hi + pad; }
+    }
+    let ra = 0, rb = 1; if (right.length) { let lo = Infinity, hi = -Infinity; for (const s of right) { const [a, b] = this.range(s.data, i0, i1); if (a < lo) lo = a; if (b > hi) hi = b; } if (lo <= hi) { const pad = (hi - lo || Math.abs(hi) || 1) * 0.15; ra = lo - pad; rb = hi + pad; } }
+    // frame, discarded frames, trials
+    ctx.fillStyle = '#101214'; ctx.fillRect(g.px, g.py, g.pw, g.ph);
+    ctx.save(); ctx.beginPath(); ctx.rect(g.px, g.py, g.pw, g.ph); ctx.clip();
+    if (this.ov.disc && P.discard) {
+      ctx.fillStyle = '#ff5a5a22'; const d = P.discard, cols = Math.ceil(g.pw), per = (i1 - i0) / cols; let run = -1;
+      for (let cc = 0; cc <= cols; cc++) {
+        let any = false; if (cc < cols) { const s = i0 + Math.floor(cc * per), e = Math.min(i1, Math.max(s + 1, i0 + Math.floor((cc + 1) * per))); for (let i = s; i < e; i++) if (d[i]) { any = true; break; } }
+        if (any && run < 0) run = cc; if (!any && run >= 0) { ctx.fillRect(g.px + run, g.py, cc - run, g.ph); run = -1; }
+      }
+    }
+    const b = P.bounds;
+    if (this.ov.trials && b) {
+      const t0 = this.trialAt(this.x0), t1 = this.trialAt(this.x1), dense = (t1 - t0) > g.pw / 6;
+      if (!dense) { ctx.strokeStyle = '#3a3f47'; ctx.lineWidth = 1; ctx.beginPath(); for (let t = t0; t <= t1 + 1 && t < b.length; t++) { const x = Math.round(this.xOf(b[t], g)) + 0.5; ctx.moveTo(x, g.py); ctx.lineTo(x, g.py + g.ph); } ctx.stroke(); }
+      const every = Math.max(1, Math.ceil((t1 - t0 + 1) / (g.pw / 46))); ctx.fillStyle = '#7d8590'; ctx.font = '10px system-ui';
+      for (let t = t0; t <= t1 && t < b.length - 1; t++) if (t % every === 0) ctx.fillText(`trial ${t + 1}`, Math.max(g.px + 2, this.xOf(b[t], g) + 3), g.py + 11);
+    }
+    // zero or baseline, noise band
+    const sg = this.ov.noise ? this.noise() : null, f0 = this.mode === 'f' ? this.get('F0') : null;
+    if (this.sel && this.sel.type === 'source' && this.mode !== 'f') {
+      if (sg && this.mode === 'df') { ctx.fillStyle = '#7d859033'; const ya = this.yOf(sg, g), yb = this.yOf(-sg, g); ctx.fillRect(g.px, ya, g.pw, yb - ya); }
+      ctx.strokeStyle = '#4a4f57'; ctx.lineWidth = 1; ctx.beginPath(); const y = Math.round(this.yOf(0, g)) + 0.5; ctx.moveTo(g.px, y); ctx.lineTo(g.px + g.pw, y); ctx.stroke();
+    }
+    if (sg && f0) { const up = new Float32Array(f0.length), dn = new Float32Array(f0.length); for (let i = i0; i < i1; i++) { up[i] = f0[i] + sg; dn[i] = f0[i] - sg; } this.line(ctx, up, g, this.y0, this.y1, '#7d8590aa', 1); this.line(ctx, dn, g, this.y0, this.y1, '#7d8590aa', 1); }
+    for (const s of right) this.line(ctx, s.data, g, ra, rb, s.color, 1.2);
+    for (const s of left) this.line(ctx, s.data, g, this.y0, this.y1, s.color, s.kind === 'dF_denoised' || s.kind === 'Fsvd' ? 1.5 : 1.0);
+    if (this.ov.ev && this.sel && this.sel.type === 'source' && this.has('events')) {      // stems from the bottom, relative to the largest in view
+      const ev = this.get('events'); if (ev) {
+        const [, mx] = this.range(ev, i0, i1), cols = Math.ceil(g.pw), per = (i1 - i0) / cols; ctx.strokeStyle = COL.events; ctx.lineWidth = 1; ctx.beginPath();
+        if (mx > 0) for (let cc = 0; cc < cols; cc++) {
+          const s = i0 + Math.floor(cc * per), e = Math.min(i1, Math.max(s + 1, i0 + Math.floor((cc + 1) * per))); let m = 0; for (let i = s; i < e; i++) if (ev[i] > m) m = ev[i];
+          if (m > 0) { const x = g.px + cc + 0.5; ctx.moveTo(x, g.py + g.ph); ctx.lineTo(x, g.py + g.ph - 3 - (m / mx) * g.ph * 0.22); }
+        }
+        ctx.stroke();
+      }
+    }
+    if (this.box) { ctx.strokeStyle = '#ffffff'; ctx.setLineDash([4, 3]); ctx.strokeRect(this.box.x0, this.box.y0, this.box.x1 - this.box.x0, this.box.y1 - this.box.y0); ctx.setLineDash([]); }
+    if (this.hover != null) { const x = Math.round(this.xOf(this.hover, g)) + 0.5; ctx.strokeStyle = '#ffffff55'; ctx.beginPath(); ctx.moveTo(x, g.py); ctx.lineTo(x, g.py + g.ph); ctx.stroke(); }
+    ctx.restore();
+    ctx.strokeStyle = '#2c2f34'; ctx.strokeRect(g.px + 0.5, g.py + 0.5, g.pw - 1, g.ph - 1);
+    this.axes(ctx, g, left.length > 0, right, ra, rb); this.overview(ctx, g, ser);
+    if (!this.sel) { ctx.fillStyle = '#6b6a64'; ctx.font = '13px system-ui'; ctx.textAlign = 'center'; ctx.fillText('No source chosen', g.px + g.pw / 2, g.py + g.ph / 2); ctx.textAlign = 'left'; }
+    else if (!left.length && (this.ls || this.den)) { ctx.fillStyle = '#9a9890'; ctx.font = '13px system-ui'; ctx.textAlign = 'center'; ctx.fillText('reading the trace…', g.px + g.pw / 2, g.py + g.ph / 2); ctx.textAlign = 'left'; }
+    $('tr-num').value = this.curTrial() >= 0 ? this.curTrial() + 1 : '';
+  },
+  axes(ctx, g, hasLeft, right, ra, rb) {
+    ctx.font = '11px system-ui'; ctx.fillStyle = '#9a9890'; ctx.strokeStyle = '#2c2f34'; ctx.lineWidth = 1;
+    const ticks = (a, b, n) => { const span = b - a; if (!(span > 0)) return []; const raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p, st = (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p, out = []; for (let v = Math.ceil(a / st) * st; v <= b + st * 1e-6; v += st) out.push(+v.toPrecision(12)); return out; };
+    const lab = (v, st) => (Math.abs(v) >= 1e5 ? v.toExponential(1) : st >= 1 ? v.toFixed(0) : st >= 0.1 ? v.toFixed(1) : st >= 0.01 ? v.toFixed(2) : v.toPrecision(2));
+    if (hasLeft) { const tk = ticks(this.y0, this.y1, Math.max(2, g.ph / 34)), st = tk.length > 1 ? tk[1] - tk[0] : 1; ctx.textAlign = 'right'; for (const v of tk) { const y = this.yOf(v, g); ctx.fillText(lab(v, st), g.px - 6, y + 3.5); ctx.beginPath(); ctx.moveTo(g.px - 3, y + 0.5); ctx.lineTo(g.px, y + 0.5); ctx.stroke(); }
+      ctx.save(); ctx.translate(12, g.py + g.ph / 2); ctx.rotate(-Math.PI / 2); ctx.textAlign = 'center'; ctx.fillText(this.sel && this.sel.type === 'roi' ? 'F' : { df: 'dF', f: 'F0 + dF', dff: 'dF / F0' }[this.mode], 0, 0); ctx.restore(); }
+    if (right.length) { const tk = ticks(ra, rb, Math.max(2, g.ph / 40)), st = tk.length > 1 ? tk[1] - tk[0] : 1; ctx.textAlign = 'left'; ctx.fillStyle = right[0].color; for (const v of tk) ctx.fillText(lab(v, st), g.px + g.pw + 6, this.yOf(v, g, ra, rb) + 3.5); ctx.fillStyle = '#9a9890'; }
+    const hz = this.hz(), s0 = this.x0 / hz, s1 = this.x1 / hz, tk = ticks(s0, s1, Math.max(2, g.pw / 90)), st = tk.length > 1 ? tk[1] - tk[0] : 1; ctx.textAlign = 'center';
+    const tl = (s) => (s1 > 600 ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}${st < 1 ? (s % 1).toFixed(st < 0.1 ? 2 : 1).slice(1) : ''}` : lab(s, st));
+    for (const s of tk) { const x = this.xOf(s * hz, g); ctx.fillText(tl(s), x, g.py + g.ph + 14); ctx.beginPath(); ctx.moveTo(x + 0.5, g.py + g.ph); ctx.lineTo(x + 0.5, g.py + g.ph + 3); ctx.stroke(); }
+    ctx.textAlign = 'right'; ctx.fillText(s1 > 600 ? 'min:s' : 's', g.px + g.pw + this.M.r - 6, g.py + g.ph + 14); ctx.textAlign = 'left';
+  },
+  overview(ctx, g, ser) {                 // the whole recording, with the window on it
+    const y = 4, h = this.M.t - 8; ctx.fillStyle = '#0d0e10'; ctx.fillRect(g.px, y, g.pw, h);
+    const s = ser.find((q) => q.axis === 'l' && q.data && (q.kind === 'dF_denoised' || q.kind === 'Fsvd')) || ser.find((q) => q.axis === 'l' && q.data);
+    if (s) {
+      const k = `${s.kind}|${this.mode}|${this.ch}|${Math.ceil(g.pw)}`; let o = this.ovw.get(k);
+      if (!o) { const cols = Math.ceil(g.pw), lo = new Float32Array(cols), hi = new Float32Array(cols), per = s.data.length / cols; let a = Infinity, b = -Infinity;
+        for (let c = 0; c < cols; c++) { let l = Infinity, u = -Infinity; const e = Math.min(s.data.length, Math.floor((c + 1) * per) + 1), st = Math.max(1, Math.floor(per / 300)); for (let i = Math.floor(c * per); i < e; i += st) { const v = s.data[i]; if (v === v) { if (v < l) l = v; if (v > u) u = v; } } lo[c] = l; hi[c] = u; if (l < a) a = l; if (u > b) b = u; }
+        o = { lo, hi, a, b }; this.ovw.set(k, o); }
+      if (o.a < o.b) { ctx.strokeStyle = s.color; ctx.globalAlpha = 0.8; ctx.lineWidth = 1; ctx.beginPath(); const f = (v) => y + h - 1 - (v - o.a) / (o.b - o.a) * (h - 2);
+        for (let c = 0; c < o.lo.length; c++) if (o.lo[c] <= o.hi[c]) { ctx.moveTo(g.px + c + 0.5, f(o.hi[c])); ctx.lineTo(g.px + c + 0.5, f(o.lo[c]) + 0.5); } ctx.stroke(); ctx.globalAlpha = 1; }
+    }
+    const xa = g.px + this.x0 / this.n * g.pw, xb = g.px + this.x1 / this.n * g.pw; ctx.fillStyle = '#4aa3ff2e'; ctx.fillRect(xa, y, Math.max(2, xb - xa), h);
+    ctx.strokeStyle = '#4aa3ff'; ctx.lineWidth = 1; ctx.strokeRect(Math.round(xa) + 0.5, y + 0.5, Math.max(2, Math.round(xb - xa)), h - 1);
+  },
+};
+function fetchBounds() {                  // the first frame of every trial, from the frames per trial
+  const p = P; if (p.boundsAsked) return; p.boundsAsked = true;
+  api(`/api/trials?path=${p.d}`).then((r) => r.json()).then((j) => { const b = [0]; for (const n of j.n_frames) b.push(b[b.length - 1] + n); p.bounds = b; if (P === p) T.draw(); }).catch(() => {});
+}
+// pointer on the traces
+const tcv = $('tcv'); let tdrag = null;
+function zone(e) { const g = T.rect(), x = e.clientX - g.left, y = e.clientY - g.top; return { g, x, y, where: y < T.M.t ? 'over' : x < g.px ? 'yaxis' : y > g.py + g.ph ? 'xaxis' : x > g.px + g.pw ? 'right' : 'plot' }; }
+tcv.addEventListener('mousedown', (e) => {
+  if (!P) return; const z = zone(e); e.preventDefault();
+  tdrag = { where: z.where, x: e.clientX, y: e.clientY, x0: T.x0, x1: T.x1, y0: T.y0, y1: T.y1, f: T.fOf(z.x, z.g), v: T.vOf(z.y, z.g), shift: e.shiftKey, moved: false };
+  if (z.where === 'over') { const f = (z.x - z.g.px) / z.g.pw * T.n, inside = f >= T.x0 && f <= T.x1; tdrag.mode = inside ? 'slide' : 'draw'; tdrag.f = f; if (!inside) { const w = T.x1 - T.x0; T.setX(f - w / 2, f + w / 2); tdrag.x0 = T.x0; tdrag.x1 = T.x1; tdrag.mode = 'slide'; T.draw(); } }
+});
+window.addEventListener('mousemove', (e) => {
+  if (!tdrag) return; const g = T.rect(), dx = e.clientX - tdrag.x, dy = e.clientY - tdrag.y; if (Math.abs(dx) + Math.abs(dy) > 2) tdrag.moved = true;
+  const span = tdrag.x1 - tdrag.x0, ys = tdrag.y1 - tdrag.y0;
+  if (tdrag.where === 'over') { const df = dx / g.pw * T.n; T.setX(tdrag.x0 + df, tdrag.x1 + df); }
+  else if (tdrag.where === 'plot' && tdrag.shift) { T.box = { x0: tdrag.x - g.left, y0: tdrag.y - g.top, x1: e.clientX - g.left, y1: e.clientY - g.top }; }
+  else if (tdrag.where === 'plot') { const df = -dx / g.pw * span; T.setX(tdrag.x0 + df, tdrag.x1 + df); if (!T.autoY) { const dv = dy / g.ph * ys; T.y0 = tdrag.y0 + dv; T.y1 = tdrag.y1 + dv; } }
+  else if (tdrag.where === 'yaxis' || tdrag.where === 'right') { const k = Math.exp(dy * 0.008); T.autoY = false; T.y0 = tdrag.v - (tdrag.v - tdrag.y0) * k; T.y1 = tdrag.v + (tdrag.y1 - tdrag.v) * k; T.bar(); }
+  else if (tdrag.where === 'xaxis') { const k = Math.exp(-dx * 0.008); T.setX(tdrag.f - (tdrag.f - tdrag.x0) * k, tdrag.f + (tdrag.x1 - tdrag.f) * k); }
+  T.draw();
+});
+window.addEventListener('mouseup', () => {
+  if (tdrag && T.box) {
+    const g = T.rect(), b = T.box, xa = Math.min(b.x0, b.x1), xb = Math.max(b.x0, b.x1), ya = Math.min(b.y0, b.y1), yb = Math.max(b.y0, b.y1); T.box = null;
+    if (xb - xa > 4 && yb - ya > 4) { const f0 = T.fOf(xa, g), f1 = T.fOf(xb, g), v1 = T.vOf(ya, g), v0 = T.vOf(yb, g); T.setX(f0, f1); T.y0 = v0; T.y1 = v1; T.autoY = false; T.bar(); }
+    T.draw();
+  }
+  tdrag = null;
+});
+tcv.addEventListener('dblclick', (e) => { const z = zone(e); if (z.where === 'yaxis' || z.where === 'right') { T.autoY = true; T.bar(); T.draw(); } else T.all(); });
+tcv.addEventListener('wheel', (e) => {
+  e.preventDefault(); if (!P) return; const z = zone(e), g = z.g;
+  if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) { const df = e.deltaX / g.pw * (T.x1 - T.x0); T.setX(T.x0 + df, T.x1 + df); }
+  else if (e.shiftKey || z.where === 'yaxis' || z.where === 'right') { const k = Math.exp(e.deltaY * 0.0015), v = T.vOf(clamp(z.y, g.py, g.py + g.ph), g); T.autoY = false; T.y0 = v - (v - T.y0) * k; T.y1 = v + (T.y1 - v) * k; T.bar(); }
+  else { const k = Math.exp(e.deltaY * 0.0015), f = z.where === 'over' ? (T.x0 + T.x1) / 2 : T.fOf(clamp(z.x, g.px, g.px + g.pw), g); T.setX(f - (f - T.x0) * k, f + (T.x1 - f) * k); }
+  T.draw();
+}, { passive: false });
+tcv.addEventListener('mousemove', (e) => {
+  if (!P || tdrag) return; const z = zone(e);
+  tcv.style.cursor = { plot: 'grab', yaxis: 'ns-resize', right: 'ns-resize', xaxis: 'ew-resize', over: 'ew-resize' }[z.where];
+  if (z.where !== 'plot') { T.hover = null; $('tread').textContent = ''; T.draw(); return; }
+  const f = T.fOf(z.x, z.g), i = clamp(Math.floor(f), 0, T.n - 1), hz = T.hz(), b = P.bounds, t = b ? T.trialAt(i) : -1; T.hover = f;
+  let s = `t = ${(i / hz).toFixed(3)} s` + (t >= 0 ? ` · trial ${t + 1} + ${((i - b[t]) / hz).toFixed(2)} s` : '');
+  for (const q of T.series()) if (q.data) s += `\n${q.label} ${fmt(q.data[i], Math.abs(q.data[i]) < 10 ? 3 : 1)}`;
+  if (P.discard && P.discard[i]) s += '\n(discarded frame)';
+  $('tread').textContent = s; T.draw();
+});
+tcv.addEventListener('mouseleave', () => { T.hover = null; $('tread').textContent = ''; T.draw(); });
+let overTrace = false; $('tracewrap').addEventListener('mouseenter', () => (overTrace = true)); $('tracewrap').addEventListener('mouseleave', () => (overTrace = false));
+// trace bar
+$('t-ls').onclick = () => { T.ls = !T.ls; T.bar(); T.draw(); }; $('t-den').onclick = () => { T.den = !T.den; T.bar(); T.draw(); };
+$('t-auto').onclick = () => { T.autoY = !T.autoY; T.bar(); T.draw(); };
+$('t-mode').onchange = (e) => { T.mode = e.target.value; T.autoY = true; T.ovw.clear(); T.bar(); T.draw(); };
+for (const [id, f] of [['o-f0', 'f0'], ['o-core', 'core'], ['o-ev', 'ev'], ['o-noise', 'noise'], ['o-disc', 'disc'], ['o-trials', 'trials']]) $(id).onchange = (e) => { T.ov[f] = e.target.checked; T.chips(); T.draw(); };
+$('tr-prev').onclick = () => T.stepTrial(-1); $('tr-next').onclick = () => T.stepTrial(1); $('tr-all').onclick = () => T.all();
+$('tr-num').onchange = (e) => { const v = +e.target.value; if (v >= 1) T.trial(v - 1); else T.all(); };
+function stepSource(dir) {
+  if (!P || !P.src || !P.src.sources.length) return; const n = P.src.sources.length, cur = S.sel && S.sel.type === 'source' ? S.sel.id : dir > 0 ? -1 : 0;
+  select({ type: 'source', id: (cur + dir + n) % n });
+}
+$('s-prev').onclick = () => stepSource(-1); $('s-next').onclick = () => stepSource(1);
+$('s-num').onchange = (e) => { const v = +e.target.value; if (P && P.src && v >= 1 && v <= P.src.sources.length) select({ type: 'source', id: v - 1 }); };
+$('s-roi').onchange = (e) => { if (e.target.value !== '') select({ type: 'roi', id: +e.target.value }); };
+function syncPicker() {
+  $('s-num').value = S.sel && S.sel.type === 'source' ? S.sel.id + 1 : ''; if (P && P.src) $('s-num').max = P.src.sources.length;
+  const rois = P && P.src ? P.src.rois : [], el = $('s-roi'); el.style.display = rois.length ? '' : 'none';
+  el.innerHTML = '<option value="">ROI…</option>' + rois.map((l, i) => `<option value="${i}" ${S.sel && S.sel.type === 'roi' && S.sel.id === i ? 'selected' : ''}>${esc(l)}</option>`).join('');
+}
+// the bar between the image and the traces
+let sdrag = null; $('split').addEventListener('mousedown', (e) => { sdrag = { y: e.clientY, h: $('tracewrap').getBoundingClientRect().height }; e.preventDefault(); });
+window.addEventListener('mousemove', (e) => { if (!sdrag) return; const h = clamp(sdrag.h - (e.clientY - sdrag.y), 120, window.innerHeight - 140); $('tracewrap').style.height = h + 'px'; localStorage.setItem('silo-view-trace-h', h); drawAll(); T.draw(); });
+window.addEventListener('mouseup', () => (sdrag = null));
+
+// ------------------------------------------------------------------ open dialog
+const O = { dir: null };
+async function openDialog(dir) {
+  $('open').style.display = 'flex'; $('o-err').textContent = '';
+  const rec = JSON.parse(localStorage.getItem('silo-view-recent') || '[]');
+  $('o-recent').innerHTML = rec.length ? '<span class="note">Recent:</span>' + rec.map((p, i) => `<button data-i="${i}" title="${esc(p)}">${esc(p.split('/').slice(-2).join('/'))}</button>`).join('') : '';
+  $('o-recent').querySelectorAll('button').forEach((b) => (b.onclick = () => openRun(rec[+b.dataset.i])));
+  await browse(dir || O.dir || (S.run ? S.run.folder.replace(/\/[^/]*\/?$/, '') || '/' : S.meta.start_dir));
+}
+async function browse(dir) {
+  try {
+    const j = await (await api('/api/browse?dir=' + encodeURIComponent(dir))).json(); O.dir = j.dir; O.parent = j.parent; O.isRun = j.is_run;
+    $('o-dir').value = j.dir; $('o-up').disabled = !j.parent; $('o-open').disabled = !j.is_run; $('o-err').textContent = '';
+    $('o-list').innerHTML = (j.is_run ? '<div class="it" data-open="."><span class="badge">SILo run</span><span class="nm"><b>This folder is a completed SILo run</b></span><button class="primary">Open</button></div>' : '') +
+      (j.dirs.length ? j.dirs.map((d) => `<div class="it" data-n="${esc(d.name)}"><span>📁</span><span class="nm">${esc(d.name)}</span>${d.is_run ? '<span class="badge">SILo run</span><button data-run="1">Open</button>' : ''}</div>`).join('') : '<div class="it"><span class="nm note">no folders here</span></div>');
+    $('o-list').querySelectorAll('.it').forEach((el) => (el.onclick = (e) => {
+      if (el.dataset.open) return openRun(O.dir); if (!el.dataset.n) return;
+      const path = O.dir.replace(/\/$/, '') + '/' + el.dataset.n; if (e.target.dataset.run) openRun(path); else browse(path);
+    }));
+  } catch (e) { $('o-err').textContent = e.message; }
+}
+async function openRun(dir) {
+  $('o-err').textContent = 'opening…';
+  try {
+    const r = await api('/api/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir }) });
+    S.meta = await r.json(); S.run = S.meta.run; $('open').style.display = 'none'; location.hash = '';
+    const rec = [S.run.folder].concat(JSON.parse(localStorage.getItem('silo-view-recent') || '[]').filter((p) => p !== S.run.folder)).slice(0, 6);
+    localStorage.setItem('silo-view-recent', JSON.stringify(rec)); startRun();
+  } catch (e) { $('o-err').textContent = e.message; }
+}
+function startRun() {
+  document.title = S.run ? `${S.run.name} · SILo Viewer` : 'SILo Viewer'; P = null; S.sel = null;
+  if (!S.run) { renderSide(); drawAll(); T.reset(); return; }
+  const dm = /d=(\d+)/.exec(location.hash), want = dm ? +dm[1] : null, paths = S.run.paths.map((p) => p.path);
+  S.L.base.ch = S.run.activity_channel; S.L.base.kind = 'mean';
+  showPath(paths.includes(want) ? want : paths[0]);
+}
+$('b-open').onclick = () => openDialog(); $('b-open2').onclick = () => openDialog(); $('o-cancel').onclick = () => ($('open').style.display = 'none');
+$('o-up').onclick = () => O.parent && browse(O.parent); $('o-go').onclick = () => browse($('o-dir').value); $('o-open').onclick = () => openRun(O.dir);
+$('o-dir').addEventListener('keydown', (e) => { if (e.key === 'Enter') browse($('o-dir').value); e.stopPropagation(); });
+$('b-help').onclick = () => ($('help').style.display = 'flex'); $('help').onclick = (e) => { if (e.target.id === 'help') $('help').style.display = 'none'; };
+$('open').onclick = (e) => { if (e.target.id === 'open') $('open').style.display = 'none'; };
+$('b-fit').onclick = fit; $('b-zoomsel').onclick = zoomSel;
+
+// ------------------------------------------------------------------ keys
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') { if (e.key === 'Enter') e.target.blur(); return; }
+  if (e.target.tagName === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key, lk = k.toLowerCase();
+  if (k === 'Escape') { $('help').style.display = 'none'; $('open').style.display = 'none'; if (S.grab) { S.grab = null; $('hud').style.display = 'none'; renderParams(); } return; }
+  if (k === '?') { $('help').style.display = $('help').style.display === 'flex' ? 'none' : 'flex'; return; }
+  if (!P) return;
+  if (S.grab && (k === 'ArrowUp' || k === 'ArrowDown')) { e.preventDefault(); nudge(k === 'ArrowUp' ? 1 : -1, e.shiftKey); return; }
+  if (k === ',' || k === '.') { stepSource(k === '.' ? 1 : -1); return; }
+  if (k === '[' || k === ']') { T.stepTrial(k === ']' ? 1 : -1); return; }
+  if (k === '0') { T.all(); return; }
+  if (k === 'ArrowLeft' || k === 'ArrowRight') { e.preventDefault(); const w = T.x1 - T.x0, df = (k === 'ArrowRight' ? 1 : -1) * w * (e.shiftKey ? 1 : 0.2); T.setX(T.x0 + df, T.x1 + df); T.draw(); return; }
+  if (k === '1') { T.ls = !T.ls; T.bar(); T.draw(); return; } if (k === '2') { T.den = !T.den; T.bar(); T.draw(); return; }
+  if (lk === 't') { T.ch = T.ch % P.info.channels + 1; T.derived.clear(); T.ovw.clear(); T.sigma = null; T.bar(); T.chips(); T.draw(); return; }
+  if (lk === 'a' && overTrace) { T.autoY = !T.autoY; T.bar(); T.draw(); return; }
+  if (LAYER_KEYS[lk]) { const L = LAYER_KEYS[lk]; if (e.shiftKey) S.L[L].vis = !S.L[L].vis; else { S.layer = L; S.grab = null; $('hud').style.display = 'none'; } renderSide(); drawAll(); return; }
+  if (lk === 'v') S.L[S.layer].vis = !S.L[S.layer].vis;
+  else if (lk === 'f') { fit(); return; } else if (lk === 'z') { zoomSel(); return; }
+  else if (lk === 'd') { const ps = S.run.paths.map((p) => p.path); showPath(ps[(ps.indexOf(S.d) + 1) % ps.length]); return; }
+  else if (lk === 'i') { S.layer = 'base'; setBase(S.L.base.kind === 'mean' ? 'f0' : 'mean'); }
+  else if (lk === 'y') { S.layer = 'base'; setBase(null, S.L.base.ch % P.info.channels + 1); }
+  else if (lk === 'c') cycleCmap(e.shiftKey ? -1 : 1);
+  else if (lk === 'b') cycleBlend(); else if (lk === 'q') cycleBy(); else if (lk === 'x') S.L.fp.fill = !S.L.fp.fill; else if (lk === 'n') S.numbers = !S.numbers;
+  else if (grab(lk)) return; else return;
+  renderSide(); drawAll();
+});
+window.addEventListener('resize', () => { drawAll(); T.draw(); });
+
+// ------------------------------------------------------------------ start
+(async function () {
+  const h = +localStorage.getItem('silo-view-trace-h'); if (h >= 120) $('tracewrap').style.height = Math.min(h, window.innerHeight - 140) + 'px';
+  try { await loadMeta(); } catch (e) { hud(e.message, true); return; }
+  renderSide(); startRun(); if (!S.run) openDialog();
+})();
+</script></body></html>

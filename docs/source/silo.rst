@@ -831,6 +831,73 @@ Differences from MATLAB
   than SLAP2, the ROI-drawing GUI and the import of post-acquisition
   annotations (an existing ``annotations.h5`` is read).
 
+One run at a glance
+-------------------
+
+``giant silo-view [RUN]`` serves a page (http://127.0.0.1:8792 by default)
+for looking at one completed run. It needs nothing but the run folder
+(``experiment_summary.h5``, directly or in ``source_extraction/``):
+``per_trial_summary.h5`` adds each source's SNR per trial, and the plan
+files (``silo/plan/path<d>.h5``) add the seeds that were never extracted.
+Nothing is written. Without ``RUN`` the page starts with its **Open
+completed SILo run** dialog, which lists the server's folders and marks
+the ones that hold a run; the same button switches runs. ``--root`` sets
+the folder the dialog starts in; ``--host``, ``--port`` and
+``--no-browser`` are as for ``giant view``.
+
+.. code-block:: bash
+
+   giant silo-view runs/net
+   giant silo-view --root /data/sessions      # choose on the page
+
+The page shows one imaging path at a time.
+
+**Image.** Layers, each with its own colour scale, opacity and key:
+
+* the base image: the mean image or the F0 image of either channel
+  (``visualizations/mean_im``, ``F0_im``);
+* the combined activity image the seeds were found in
+  (``visualizations/act_im``), in robust SDs above its median (the unit
+  of ``peak_th``);
+* the footprints of the saved sources (``sources/spatial/profiles``): an
+  outline per source, or filled and coloured by source, by the number of
+  footprints on a pixel or by weight;
+* the seeds, marked by what became of each: a saved source; removed by
+  the kinetics test; removed by the evidence test
+  (``sources/rejected``, where ``weak`` tells the two apart); never
+  extracted (a seed of the plan file whose pixel has neither a saved nor
+  a removed source). Each kind can be hidden, and the pointer on a seed
+  gives the values the tests judged it by;
+* the ROIs (``user_rois/mask``) with their labels.
+
+A click on a seed or a footprint chooses that source (again: the next
+footprint on the same pixel); a click inside an ROI chooses the ROI.
+
+**Traces.** Under the image, for the chosen source: ``dF_ls`` and
+``dF_denoised`` of either channel, as saved, on top of the source's
+baseline (``F0 + dF``) or divided by it (``dF / F0``), with ``F0``,
+``F0_core``, the fitted ``events`` and the residual noise (one robust SD
+of ``dF_ls - dF_denoised``, also given as a number) as overlays; the
+frames SILo discarded are shaded and the trials are marked. In ``dF`` and
+``dF / F0`` the baselines have their own axis at the right. For an ROI the
+traces are ``user_rois/F`` and ``Fsvd``. The numbers above the plot are
+the source's SNR, kinetic score and number of events, footprint size and
+width, and its SNR in each trial (a click on that strip goes to the
+trial). Time is recorded time: the trials one after another, without the
+gaps between them.
+
+Limits are set by dragging: drag the plot to scroll in time (and
+vertically, when the Y limits are not on auto), the wheel zooms in time
+at the pointer (Shift: in Y), dragging the Y axis or the time axis
+stretches it about the pointer, Shift-drag draws a box whose sides become
+the limits, the strip above the plot shows the whole recording with the
+window on it, and a double-click goes back to everything. ``?`` on the
+page lists the keys.
+
+``giant view`` (next section) compares runs and shows the movie with the
+fit; ``giant silo-view`` reads a whole run in a second or two because it
+reads one source's traces at a time.
+
 Viewing a run
 -------------
 

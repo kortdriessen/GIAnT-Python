@@ -1,0 +1,132 @@
+"""A small completed SILo run for the tests of ``giant silo-view``.
+
+Two channels, three saved sources, two removed ones (one by the kinetics
+test, one by the evidence test), a plan file with one more seed that was
+never extracted, one ROI and a per-trial summary: everything the page asks
+for, with known values.
+"""
+
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+H, W = 20, 30
+N_TRIALS, N_FRAMES = 3, 40
+CENTRES = np.array([[5.0, 6.0], [10.0, 15.0], [14.0, 24.0]])
+REJECTED = np.array([[3.0, 20.0], [16.0, 8.0]])  # kinetics, evidence
+UNUSED = np.array([17.2, 27.4])  # in the plan only
+ROI = (slice(2, 6), slice(24, 29))
+
+
+def _put(g, name: str, a) -> None:
+    """Write ``a`` as MATLAB would (h5py shows the axes reversed)."""
+    a = np.asarray(a)
+    g.create_dataset(name, data=a.T if a.ndim > 1 else a)
+
+
+def footprint(centre) -> np.ndarray:
+    """A footprint of unit sum: 3 x 3 pixels around ``centre``."""
+    img = np.zeros((H, W), np.float32)
+    r, c = (int(v) for v in centre)
+    img[r - 1 : r + 2, c - 1 : c + 2] = 1.0
+    img[r, c] = 4.0
+    return img / img.sum()
+
+
+def trace(kind: str, source: int, channel: int) -> np.ndarray:
+    """The known trace of a source (``channel`` zero-based)."""
+    base = {"dF_ls": 1, "dF_denoised": 2, "events": 3, "F0": 4, "F0_core": 5}
+    t = np.arange(N_TRIALS * N_FRAMES, dtype=np.float64)
+    return 1000 * base[kind] + 100 * channel + 10 * source + t / 1000
+
+
+def write_run(root: Path, plan: bool = True, per_trial: bool = True) -> Path:
+    """Write the run under ``root`` and return its folder."""
+    out = Path(root) / "run"
+    out.mkdir(parents=True)
+    n, total = CENTRES.shape[0], N_TRIALS * N_FRAMES
+    fp = np.stack([footprint(c) for c in CENTRES])
+    act = np.zeros((H, W))
+    act[1:-1, 1:-1] = np.random.default_rng(0).normal(size=(H - 2, W - 2))
+    for c in np.vstack([CENTRES, REJECTED]):
+        act[int(c[0]), int(c[1])] = 30.0
+    act[0], act[-1] = np.nan, np.nan
+    with h5py.File(out / "experiment_summary.h5", "w") as f:
+        f.attrs["baseline_source"] = "network"
+        p = f.create_group("params")
+        for k, v in (
+            ("numChannels", 2),
+            ("activityChannel", 2),
+            ("analyzeHz", 200.0),
+            ("minKineticScore", 0.2),
+            ("minSourceEventRate", 2.0),
+            ("wmfPeakth", 5.0),
+        ):
+            p[k] = np.array([[v]])
+        p["peakMethod"] = "wmf"
+        p["validKernel"] = np.ones((5, 5))
+        g = f.create_group("Path1")
+        vis = "visualizations"
+        _put(g, f"{vis}/act_im", act[None])
+        mean = np.stack([np.full((H, W), 7.0), 11.0 + act])  # (ch, r, c)
+        _put(g, f"{vis}/mean_im", mean[:, None])
+        _put(g, f"{vis}/F0_im", (mean / 2).astype(np.float32)[:, None])
+        zeros = np.zeros(n)
+        _put(g, f"{vis}/act_im_peaks", np.column_stack([zeros, CENTRES]))
+        fi = "frame_info"
+        _put(
+            g,
+            f"{fi}/trial_num_frames",
+            np.full((N_TRIALS, 1), N_FRAMES, np.int32),
+        )
+        discard = np.zeros((total, 1), np.int8)
+        discard[:5] = 1
+        _put(g, f"{fi}/discard_frames", discard)
+        centroid = CENTRES + 0.25
+        _put(g, "sources/spatial/coords", np.column_stack([zeros, centroid]))
+        _put(g, "sources/spatial/profiles", fp[:, None])
+        for kind in ("dF_ls", "dF_denoised", "events", "F0", "F0_core"):
+            a = np.stack(
+                [[trace(kind, s, c) for c in range(2)] for s in range(n)]
+            )  # (sources, channels, frames)
+            _put(g, f"sources/temporal/{kind}", a)
+        t = "sources/temporal"
+        _put(g, f"{t}/SNR", np.arange(1.0, n + 1)[:, None])
+        _put(g, f"{t}/kinetic_score", np.full((n, 1), 0.8))
+        _put(g, f"{t}/kinetic_n_events", np.full((n, 1), 12, np.int32))
+        r = "sources/rejected"
+        m = REJECTED.shape[0]
+        _put(g, f"{r}/seed_coords", np.column_stack([np.zeros(m), REJECTED]))
+        _put(g, f"{r}/weak", np.array([[0], [1]], np.int8))
+        _put(g, f"{r}/kinetic_score", np.array([[0.05], [0.9]]))
+        _put(g, f"{r}/kinetic_n_events", np.array([[40], [1]], np.int32))
+        _put(g, f"{r}/SNR", np.array([[3.0], [0.4]]))
+        _put(g, f"{r}/event_rate", np.array([[20.0], [0.5]]))
+        mask = np.zeros((1, 1, H, W), np.uint8)
+        mask[0, 0][ROI] = 1
+        _put(g, "user_rois/mask", mask)
+        g["user_rois/labels"] = np.array(
+            [["soma1"]], dtype=h5py.string_dtype()
+        )
+        roi_f = np.stack([[trace("dF_ls", 7, c) for c in range(2)]])
+        _put(g, "user_rois/F", roi_f)
+        _put(g, "user_rois/Fsvd", roi_f + 1)
+    if per_trial:
+        with h5py.File(out / "per_trial_summary.h5", "w") as f:
+            snr = np.arange(n * N_TRIALS, dtype=np.float64)
+            snr = snr.reshape(n, N_TRIALS)
+            snr[0, 1] = np.nan
+            # MATLAB's (trials, sources): h5py shows (sources, trials)
+            _put(f, "Path1/sources/temporal/per_trial_SNR", snr.T)
+    if plan:
+        (out / "silo" / "plan").mkdir(parents=True)
+        with h5py.File(out / "silo" / "plan" / "path1.h5", "w") as f:
+            every = np.vstack([CENTRES + 0.2, REJECTED - 0.1, UNUSED[None]])
+            seeds = np.column_stack(
+                [np.ones(len(every)), every, np.full(len(every), 1.5)]
+            )
+            f["sources/seeds"] = seeds
+            pix = np.floor(every[:-1] + 0.5).astype(np.int32)
+            f["sources/rows"], f["sources/cols"] = pix[:, 0], pix[:, 1]
+    return out

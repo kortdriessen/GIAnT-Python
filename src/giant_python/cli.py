@@ -315,6 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_spine_commands(subparsers)
     _add_view_command(subparsers)
     _add_annotate_raster_command(subparsers)
+    _add_silo_view_command(subparsers)
     _add_export_f0_command(subparsers)
     _add_export_f0_injected_command(subparsers)
     _add_export_f0_layout_command(subparsers)
@@ -417,6 +418,26 @@ def _add_annotate_raster_command(subparsers) -> None:
 def _cmd_annotate_raster(args: argparse.Namespace) -> int:
     """Handle ``giant annotate-raster``."""
     from .annotator.server import serve
+
+    return serve(args)
+
+
+def _add_silo_view_command(subparsers) -> None:
+    """``giant silo-view``: one completed SILo run in the browser."""
+    from .silo_viewer.server import add_arguments
+
+    view = subparsers.add_parser(
+        "silo-view",
+        help="Look at one completed SILo run in the browser: the mean, F0 "
+        "and activity images of a path with the seeds (and what became of "
+        "each) and the footprints, and the traces of the chosen source.",
+    )
+    add_arguments(view)
+
+
+def _cmd_silo_view(args: argparse.Namespace) -> int:
+    """Handle ``giant silo-view``."""
+    from .silo_viewer.server import serve
 
     return serve(args)
 
@@ -638,6 +659,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "extract": _cmd_extract,
         "view": _cmd_view,
         "annotate-raster": _cmd_annotate_raster,
+        "silo-view": _cmd_silo_view,
         "export-f0": _cmd_export_f0,
         "export-f0-injected": _cmd_export_f0_injected,
         "export-f0-layout": _cmd_export_f0_layout,

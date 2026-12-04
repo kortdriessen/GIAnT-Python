@@ -59,6 +59,7 @@ giant_python = [
     "viewer/page.html",
     "spine/view/page.html",
     "annotator/page.html",
+    "silo_viewer/page.html",
 ]
 
 [tool.setuptools.dynamic]
