@@ -1,31 +1,31 @@
-"""Make a ``spine_summary`` file from a SILo run (``giant spine readout``).
+"""Make a spine_summary file from a SILo run (giant spine readout).
 
 Inputs:
 
-* a run folder with ``experiment_summary.h5`` and ``per_trial_summary.h5``
+* a run folder with experiment_summary.h5 and per_trial_summary.h5
   (GIAnT-MATLAB or GIAnT-Python raster SILo);
-* the session's ``trial_table.h5`` (the registered movies' names, which
+* the session's trial_table.h5 (the registered movies' names, which
   give the baseline files, and the raw files' acquisition trial numbers);
-* optionally the folder of the F0 network's ``<stem>_BASELINE-80Hz.h5``
+* optionally the folder of the F0 network's <stem>_BASELINE-80Hz.h5
   files and the motion-correction folder they were predicted from.
 
-Images: the run's per-trial mean images (``mean_ch<c>``), the run's own
-per-trial F0 images where it has them (``f0_silo_ch<c>``: raster
-``giant silo`` runs and GIAnT-MATLAB's spine-size branch), and the
-network's per-trial F0 images (``f0_net``).
+Images: the run's per-trial mean images (mean_ch<c>), the run's own
+per-trial F0 images where it has them (f0_silo_ch<c>: raster
+giant silo runs and GIAnT-MATLAB's spine-size branch), and the
+network's per-trial F0 images (f0_net).
 The network images take minutes (every trial's baseline is read); they are
 cached per path under a key of their inputs' identities and settings, so a
 rerun with other readout settings reuses them.
 
 Every image is read out in the same windows: pixels with a value in every
 trial used, in every image that covers the field of view (the mean images
-and ``f0_net``; :func:`~giant_python.spine.readout.common_valid`), so the
+and f0_net; :func:`~giant_python.spine.readout.common_valid`), so the
 variants can be compared trial by trial. The images that have values only
-at the pixels SILo fitted (``f0_silo_ch<c>``, ``f0_gain``) are read out in
+at the pixels SILo fitted (f0_silo_ch<c>, f0_gain) are read out in
 the same windows, with NaN where they do not cover one, so that they do not
 take pixels or trials away from the other images; the report counts those
 windows and trials. User ROIs are also read out as GIAnT-MATLAB's
-``user_rois/per_trial_F0`` (``readout/user_any``), whose windows can differ
+user_rois/per_trial_F0 (readout/user_any), whose windows can differ
 between trials and images.
 
 Each image's normalized source sizes then go through the trend tests of
@@ -38,10 +38,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
+from concurrent.futures import Executor
 from pathlib import Path, PurePosixPath
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 
 from .coverage import unimaged_pixels, window_weight_kept
 from .gains import (
@@ -51,6 +54,7 @@ from .gains import (
     results_files,
 )
 from .images import F0Stack, file_identity, network_f0_stack, stack_key
+from .parallel import LazyPool
 from .product import FORMAT_VERSION, _code_version, write_product
 from .qc import (
     primary_image,
@@ -59,8 +63,8 @@ from .qc import (
     window_motion,
 )
 from .readout import common_valid, mask_mean, norm_log, project
-from .rois import masks_roiset, sources_roiset
-from .summary_io import RunSummary
+from .rois import RoiSet, masks_roiset, sources_roiset
+from .summary_io import RunSummary, TrialMap
 from .trends import (
     check_trend_settings,
     image_blocks,
@@ -74,8 +78,14 @@ _REGISTERED = "_REGISTERED"
 _F0_CACHE_FORMAT = 1
 
 
-def _stem(name) -> str | None:
-    """A registered movie's trial stem (``E1T1DMD1``), or None."""
+def _stem(name: object) -> str | None:
+    """Return a registered movie's trial stem (E1T1DMD1), or None.
+
+    Returns
+    -------
+    str or None
+        The trial stem, or None when name is not a registered movie.
+    """
     name = str(name) if name is not None else ""
     if _REGISTERED not in name:
         return None
@@ -84,10 +94,12 @@ def _stem(name) -> str | None:
     return _base_name(name).split(_REGISTERED)[0]
 
 
-def _replay_report(out: Path, report: dict, say) -> None:
-    """Fill ``report`` from the report stored in a reused summary file
-    (keeping what this call already found, such as the network images'
-    cache keys) and pass its notes to ``say`` again."""
+def _replay_report(out: Path, report: dict, say: Callable[[str], None]) -> None:
+    """Fill report from the report stored in a reused summary file.
+
+    What this call already found (such as the network images' cache keys) is
+    kept, and the stored notes are passed to say again.
+    """
     with h5py.File(out, "r") as f:
         v = f.attrs.get("report")
     if v is None:
@@ -101,13 +113,26 @@ def _replay_report(out: Path, report: dict, say) -> None:
         say(msg)
 
 
-def _trials_and_window(n: int, images: dict, nfr, say):
-    """The trials read out and the images that set the windows.
+def _trials_and_window(
+    n: int, images: dict, nfr: npt.ArrayLike, say: Callable[[str], None]
+) -> tuple[np.ndarray, list[str]]:
+    """Return the trials read out and the images that set the windows.
 
-    The images that cover the field of view (``covers`` 'field') set them:
+    The images that cover the field of view (covers 'field') set them:
     a trial is used if it has frames and each of them has values in it.
     An image without any values is left out (with a note), so that it does
     not empty every window. Without field images, all images set them.
+
+    Returns
+    -------
+    tuple of (np.ndarray, list of str)
+        The indices of the trials read out, and the names of the images that
+        set the windows.
+
+    Raises
+    ------
+    ValueError
+        If none of the per-trial images has values.
     """
     frames = np.asarray(nfr) > 0
     has = {
@@ -134,16 +159,23 @@ def _trials_and_window(n: int, images: dict, nfr, say):
         ok &= has[k]
     if frames.any() and not ok.any():
         say(
-            f"Path{n}: no trial has values in every one of {', '.join(window)}"
-            "; nothing is read out"
+            f"Path{n}: no trial has values in every one of {', '.join(window)}; nothing is read out"
         )
     return np.flatnonzero(ok), window
 
 
-def _not_covered(r: dict, images: dict, window: list, used) -> dict:
-    """Per image that does not set the windows: how many windows it leaves
+def _not_covered(r: dict, images: dict, window: list, used: np.ndarray) -> dict:
+    """Count, per image that does not set the windows, the windows it leaves uncovered.
+
+    That is how many windows it leaves
     without a value in some trial used where the window images have one
-    (only images that leave some)."""
+    (only images that leave some).
+
+    Returns
+    -------
+    dict
+        The number of such windows per image name (only images that leave some).
+    """
     if used.size == 0:
         return {}
     ref = np.ones(r[window[0]][used].shape, bool)
@@ -159,15 +191,21 @@ def _not_covered(r: dict, images: dict, window: list, used) -> dict:
     return out
 
 
-def _normalize(r: dict, images: dict, window: list, used) -> dict:
-    """The normalized sizes (:func:`~giant_python.spine.readout.norm_log`)
-    of every image's source readouts.
+def _normalize(r: dict, images: dict, window: list, used: np.ndarray) -> dict:
+    """Return the normalized sizes of every image's source readouts.
 
-    The per-trial median is taken over one set of sources (``ok``): those
+    The sizes are normalized by :func:`~giant_python.spine.readout.norm_log`.
+    The per-trial median is taken over one set of sources (ok): those
     whose readouts are positive in every trial used, in every image. An
     image that does not cover a source (or a trial) leaves it out of its
     own normalization only, so that images with values only at the pixels
     SILo fitted do not change the reference set of the others.
+
+    Returns
+    -------
+    dict
+        The normalized sizes per image name, and the set of sources used for the
+        per-trial median under "ok".
     """
     ok = np.ones(r[window[0]].shape[1], bool)
     cover = {}
@@ -190,30 +228,31 @@ def _normalize(r: dict, images: dict, window: list, used) -> dict:
 
 
 def _trends(
-    n,
+    n: int,
     norm: dict,
-    acq,
+    acq: np.ndarray,
     opts: dict,
-    workers,
-    say,
-    note,
-    activity_channel=1,
-    pool=None,
+    workers: int | None,
+    say: Callable[[str], None],
+    note: Callable[[str], None],
+    activity_channel: int = 1,
+    pool: Executor | LazyPool | None = None,
 ) -> tuple:
-    """The trend tests of every image's normalized source sizes
-    (:func:`~giant_python.spine.trends.trend_tests`), over the trials in
-    which the image has values. ``say`` gets progress lines, ``note`` the
+    """Run the trend tests of every image's normalized source sizes.
+
+    The tests are :func:`~giant_python.spine.trends.trend_tests`, over the
+    trials in which the image has values. say gets progress lines, note the
     notes stored with the summary (trials without acquisition numbers).
     Every other image also gets the structural channel's change beyond its
-    trend at the image's own beyond-trend split (``structural_d``;
+    trend at the image's own beyond-trend split (structural_d;
     :func:`~giant_python.spine.qc.structural_change`), when the run has a
-    channel other than ``activity_channel``. ``pool`` (worker processes)
-    runs the permutations instead of ``workers`` threads.
+    channel other than activity_channel. pool (worker processes)
+    runs the permutations instead of workers threads.
 
     Returns
     -------
     trends : dict
-        Per image, the arrays of the product's ``trends`` group (trial
+        Per image, the arrays of the product's trends group (trial
         positions as zero-based trial-table indices, -1 where untested or
         where a test found no split or run) and its attributes.
     summary : dict
@@ -274,9 +313,7 @@ def _trends(
         # trial positions as trial-table indices
         for test in ("step", "resid"):
             k = r[f"{test}_k"]
-            arrays[f"{test}_after"] = np.where(
-                k > 0, rows[np.maximum(k - 1, 0)], -1
-            )
+            arrays[f"{test}_after"] = np.where(k > 0, rows[np.maximum(k - 1, 0)], -1)
         bs = r["brief_start"]
         arrays["brief_first"] = np.where(bs >= 0, rows[np.maximum(bs, 0)], -1)
         v = np.full(n_trials, np.nan)
@@ -304,47 +341,54 @@ def _trends(
     return trends, summary
 
 
-def _check_coverage_settings(frac, dilate, min_window, max_share) -> None:
-    """Refuse settings of the not-imaged pixels and windows that cannot
-    work (ValueError)."""
+def _check_coverage_settings(frac: float, dilate: int, min_window: float, max_share: float) -> None:
+    """Refuse settings of the not-imaged pixels and windows that cannot work.
+
+    Raises
+    ------
+    ValueError
+        If a setting is out of range.
+    """
     if not 0 <= frac < 1:
         raise ValueError(f"unimaged_frac must be in [0, 1), not {frac}")
     if int(dilate) != dilate or dilate < 0:
-        raise ValueError(
-            f"unimaged_dilate must be a whole number >= 0, not {dilate}"
-        )
+        raise ValueError(f"unimaged_dilate must be a whole number >= 0, not {dilate}")
     if not 0 <= min_window <= 1:
         raise ValueError(f"min_window must be in [0, 1], not {min_window}")
     if not 0 < max_share <= 1:
-        raise ValueError(
-            f"unimaged_max_share must be in (0, 1], not {max_share}"
-        )
+        raise ValueError(f"unimaged_max_share must be in (0, 1], not {max_share}")
 
 
-def _leave_out_unimaged(n, images: dict, opts: tuple, report, note):
-    """Every image without the pixels its trial did not image
-    (:func:`~giant_python.spine.coverage.unimaged_pixels`, from the mean
-    images; ``opts`` = (frac, dilate, max_share)), and those pixels
-    ``(trials, rows, cols)`` (None when not looked for)."""
+def _leave_out_unimaged(
+    n: int,
+    images: dict,
+    opts: tuple[float, int, float],
+    report: dict,
+    note: Callable[[str], None],
+) -> tuple[dict, np.ndarray | None]:
+    """Leave out of every image the pixels its trial did not image.
+
+    The pixels are found by :func:`~giant_python.spine.coverage.unimaged_pixels`, from the mean
+    images; opts = (frac, dilate, max_share).
+
+    Returns
+    -------
+    tuple of (dict, np.ndarray or None)
+        The images without those pixels, and those pixels
+        (trials, rows, cols) (None when not looked for).
+    """
     frac, dilate, max_share = opts
     if frac <= 0:
         return images, None
-    means = [
-        s for s, a in images.values() if a.get("source") == "per_trial_mean_im"
-    ]
+    means = [s for s, a in images.values() if a.get("source") == "per_trial_mean_im"]
     if not means:
         note(
-            f"Path{n}: no per-trial mean images, so pixels a trial did not "
-            "image are not looked for"
+            f"Path{n}: no per-trial mean images, so pixels a trial did not image are not looked for"
         )
         return images, None
-    un, skipped = unimaged_pixels(
-        means, frac, dilate, max_share=max_share, with_skipped=True
-    )
+    un, skipped = unimaged_pixels(means, frac, dilate, max_share=max_share, with_skipped=True)
     if skipped.size:
-        report["paths"].setdefault(n, {})["unimaged_skipped"] = [
-            int(t) + 1 for t in skipped
-        ]
+        report["paths"].setdefault(n, {})["unimaged_skipped"] = [int(t) + 1 for t in skipped]
         note(
             f"Path{n}: in trial(s) "
             f"{', '.join(str(int(t) + 1) for t in skipped)} the dark band "
@@ -355,25 +399,32 @@ def _leave_out_unimaged(n, images: dict, opts: tuple, report, note):
     if not per.any():
         return images, un
     hit = np.flatnonzero(per)
-    report["paths"].setdefault(n, {})["unimaged"] = {
-        str(int(t) + 1): int(per[t]) for t in hit
-    }
+    report["paths"].setdefault(n, {})["unimaged"] = {str(int(t) + 1): int(per[t]) for t in hit}
     note(
         f"Path{n}: {int(per.sum())} pixels in {hit.size} trial(s) "
         f"({', '.join(str(int(t) + 1) for t in hit)}) were not imaged "
         "(near-zero band at the scan's edge); left out of every image"
     )
-    out = {
-        k: (np.where(un, np.nan, s).astype(np.float32), a)
-        for k, (s, a) in images.items()
-    }
+    out = {k: (np.where(un, np.nan, s).astype(np.float32), a) for k, (s, a) in images.items()}
     return out, un
 
 
-def _drop_small_windows(n, r, rs, valid, images, min_window, report, note):
-    """NaN sizes for the sources whose window keeps less than
-    ``min_window`` of their footprint weight; records each source's share
-    kept (``weight_kept``)."""
+def _drop_small_windows(
+    n: int,
+    r: dict,
+    rs: RoiSet,
+    valid: np.ndarray,
+    images: dict,
+    min_window: float,
+    report: dict,
+    note: Callable[[str], None],
+) -> None:
+    """Set NaN sizes for the sources whose window keeps little of their footprint.
+
+    These are the sources whose window keeps less than
+    min_window of their footprint weight; records each source's share
+    kept (weight_kept).
+    """
     kept = window_weight_kept(rs, valid)
     r["weight_kept"] = kept
     small = np.flatnonzero(kept < min_window)
@@ -391,19 +442,40 @@ def _drop_small_windows(n, r, rs, valid, images, min_window, report, note):
 
 
 def _sized_images(norm: dict) -> list:
-    """The images with at least one finite normalized size (an image can
-    keep its key with none, e.g. one that covers no window)."""
+    """Return the images with at least one finite normalized size.
+
+    An image can keep its key with none, e.g. one that covers no window.
+
+    Returns
+    -------
+    list
+        The names of the images with at least one finite normalized size.
+    """
     return [
-        k
-        for k, v in norm.items()
-        if k != "ok" and np.isfinite(np.asarray(v, np.float64)).any()
+        k for k, v in norm.items() if k != "ok" and np.isfinite(np.asarray(v, np.float64)).any()
     ]
 
 
-def _window_motion(run, n, affine_base, rs, valid, used, shape, note):
-    """The sources' window motion beyond each trial's shift
-    (:func:`~giant_python.spine.qc.window_motion`); NaN, with a note, when
-    the run has no trial maps."""
+def _window_motion(
+    run: RunSummary,
+    n: int,
+    affine_base: int | None,
+    rs: RoiSet,
+    valid: np.ndarray,
+    used: np.ndarray,
+    shape: tuple[int, int],
+    note: Callable[[str], None],
+) -> np.ndarray:
+    """Return the sources' window motion beyond each trial's shift.
+
+    The motion is :func:`~giant_python.spine.qc.window_motion`; NaN, with a note, when
+    the run has no trial maps.
+
+    Returns
+    -------
+    np.ndarray
+        The window motion of each source (NaN where the run has no trial maps).
+    """
     try:
         # the index base only moves an affine map's translation, which the
         # column removes
@@ -414,10 +486,21 @@ def _window_motion(run, n, affine_base, rs, valid, used, shape, note):
     return window_motion(tmap, rs, valid, used, shape)
 
 
-def _report_calls(n, image, rec, rs, opts, report, note):
-    """Report a path's calls in its default image: the sources (one-based
-    ids) whose change beyond the shared trend passes ``q <= fdr_q`` and is
-    at least ``min_change``."""
+def _report_calls(
+    n: int,
+    image: str,
+    rec: dict,
+    rs: RoiSet,
+    opts: dict,
+    report: dict,
+    note: Callable[[str], None],
+) -> None:
+    """Report a path's calls in its default image.
+
+    The calls are the sources (one-based
+    ids) whose change beyond the shared trend passes q <= fdr_q and is
+    at least min_change.
+    """
     arr = rec["arrays"]
     call = np.asarray(arr["call"], bool)
     d = np.asarray(arr["resid_d"], np.float64)
@@ -438,13 +521,19 @@ def _report_calls(n, image, rec, rs, opts, report, note):
     )
 
 
-def table_trials(table_path, path: int) -> tuple[list, np.ndarray]:
+def table_trials(table_path: str | Path, path: int) -> tuple[list, np.ndarray]:
     """Each trial's stem and acquisition trial number for one path.
 
     Returns
     -------
     stems : list of (str or None)
     acquisition : ndarray of int (-1 where the raw name has no number)
+
+    Raises
+    ------
+    ValueError
+        If the trial table has no registered path, or lists a different number of raw
+        files and registered movies for it.
     """
     from ..io.trial_table import read_trial_table
 
@@ -469,29 +558,39 @@ def table_trials(table_path, path: int) -> tuple[list, np.ndarray]:
     return stems, np.asarray(acq, np.int64)
 
 
-def _base_name(name) -> str:
-    """The last part of a path written on any system."""
+def _base_name(name: object) -> str:
+    """Return the last part of a path written on any system.
+
+    Returns
+    -------
+    str
+        The file or folder name at the end of name.
+    """
     name = str(name) if name is not None else ""
     return PurePosixPath(name.replace("\\", "/")).name
 
 
-def _write_atomic(dest, write) -> None:
-    """Write ``dest`` through a temporary file of its own in the same folder
-    (``write(tmp)``), then move it into place.
+def _write_atomic(dest: str | Path, write: Callable[[Path], None]) -> None:
+    """Write dest through a temporary file of its own in the same folder.
+
+    The file is written by write(tmp), then moved into place.
 
     Concurrent writers of the same file each have their own temporary file.
     If the move is refused because another writer's file is in place and
     open (Windows), that file is kept: the same name means the same key and
     so the same content.
+
+    Raises
+    ------
+    PermissionError
+        If the move is refused and dest is not in place.
     """
     import os
     import tempfile
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(
-        prefix=f"{dest.name}.", suffix=".tmp", dir=dest.parent
-    )
+    fd, name = tempfile.mkstemp(prefix=f"{dest.name}.", suffix=".tmp", dir=dest.parent)
     os.close(fd)
     tmp = Path(name)
     try:
@@ -507,9 +606,24 @@ def _write_atomic(dest, write) -> None:
         raise
 
 
-def _f0_cache_key(stems, baseline_dir, moco_dir, tmap, shape, settings):
-    """Cache key of a path's network F0 stack: its inputs' identities, the
-    map, the frame and the settings."""
+def _f0_cache_key(
+    stems: list[str | None],
+    baseline_dir: str | Path,
+    moco_dir: str | Path,
+    tmap: TrialMap,
+    shape: tuple[int, int],
+    settings: dict,
+) -> str:
+    """Return the cache key of a path's network F0 stack.
+
+    The key is made of its inputs' identities, the
+    map, the frame and the settings.
+
+    Returns
+    -------
+    str
+        The cache key.
+    """
     ids = []
     for stem in stems:
         if stem is None:
@@ -517,12 +631,10 @@ def _f0_cache_key(stems, baseline_dir, moco_dir, tmap, shape, settings):
             continue
         b = Path(baseline_dir) / f"{stem}_BASELINE-80Hz.h5"
         a = Path(moco_dir) / f"{stem}_ALIGNMENTDATA.h5"
-        ids.append(
-            [
-                file_identity(b) if b.is_file() else None,
-                file_identity(a) if a.is_file() else None,
-            ]
-        )
+        ids.append([
+            file_identity(b) if b.is_file() else None,
+            file_identity(a) if a.is_file() else None,
+        ])
     disp = tmap.displacement
     return stack_key(
         "f0net-v1",
@@ -535,19 +647,20 @@ def _f0_cache_key(stems, baseline_dir, moco_dir, tmap, shape, settings):
 
 
 def cached_f0_stack(
-    cache_dir,
+    cache_dir: str | Path,
     path: int,
-    stems,
-    baseline_dir,
-    moco_dir,
-    tmap,
-    shape,
+    stems: list[str | None],
+    baseline_dir: str | Path,
+    moco_dir: str | Path,
+    tmap: TrialMap,
+    shape: tuple[int, int],
     settings: dict,
-    progress=None,
-    pool=None,
+    progress: Callable[[int, int, str | None], None] | None = None,
+    pool: Executor | LazyPool | None = None,
 ) -> tuple[F0Stack, str, bool]:
-    """A path's network F0 stack, from the cache when its key matches
-    (otherwise made with ``pool``'s workers when given).
+    """Return a path's network F0 stack, from the cache when its key matches.
+
+    Otherwise it is made with pool's workers when given.
 
     Returns
     -------
@@ -589,8 +702,8 @@ def cached_f0_stack(
         pool=pool,
     )
 
-    def write(tmp):
-        """Write the stack to ``tmp``."""
+    def write(tmp: Path) -> None:
+        """Write the stack to tmp."""
         with h5py.File(tmp, "w") as f:
             f.create_dataset(
                 "images",
@@ -609,22 +722,22 @@ def cached_f0_stack(
     return st, key, False
 
 
-def make_spine_summary(  # noqa: C901
-    run_dir,
-    table_path,
-    out_dir,
-    baseline_dir=None,
-    moco_dir=None,
-    paths=None,
+def make_spine_summary(
+    run_dir: str | Path,
+    table_path: str | Path,
+    out_dir: str | Path,
+    baseline_dir: str | Path | None = None,
+    moco_dir: str | Path | None = None,
+    paths: list[int] | None = None,
     trim_s: float = 1.0,
     align_hz: float | None = None,
     motion_thresh: float | None = None,
     discard_initial_s: float | None = None,
-    cache_dir=None,
+    cache_dir: str | Path | None = None,
     overwrite: bool = False,
     images_only: bool = False,
-    affine_base=None,
-    gain_work_dir=None,
+    affine_base: int | None = None,
+    gain_work_dir: str | Path | None = None,
     unimaged_frac: float = 0.5,
     unimaged_dilate: int = 1,
     unimaged_max_share: float = 0.25,
@@ -634,22 +747,22 @@ def make_spine_summary(  # noqa: C901
     max_brief: int = 3,
     seed: int = 1,
     workers: int | None = None,
-    progress=None,
+    progress: Callable[[str], None] | None = None,
     min_change: float = 0.1,
 ) -> dict:
-    """Read out spine sizes from a run and write a ``spine_summary`` file.
+    """Read out spine sizes from a run and write a spine_summary file.
 
     Parameters
     ----------
     run_dir : str or Path
         Folder with the run's summaries.
     table_path : str or Path
-        The session's ``trial_table.h5``.
+        The session's trial_table.h5.
     out_dir : str or Path
-        Where the ``spine_summary_<key>.h5`` file goes.
+        Where the spine_summary_<key>.h5 file goes.
     baseline_dir, moco_dir : str or Path, optional
         The network's baselines and the motion-correction folder; without
-        them there is no ``f0_net`` image.
+        them there is no f0_net image.
     paths : list of int, optional
         Imaging paths (default: all in the run).
     trim_s : float
@@ -657,20 +770,20 @@ def make_spine_summary(  # noqa: C901
         F0 images (:func:`~giant_python.spine.images.kept_frames`).
     align_hz, motion_thresh, discard_initial_s : float, optional
         The registered frame rate and SILo's motion discards for those
-        images; by default the run's own (``params/alignHz``,
-        ``params/motionThresh``, ``params/discardInitial_s``; 80, 2 and 0
+        images; by default the run's own (params/alignHz,
+        params/motionThresh, params/discardInitial_s; 80, 2 and 0
         where the run does not record them), so that the images leave out
         the frames that SILo left out.
     cache_dir : str or Path, optional
-        Cache of the network's F0 stacks (default ``<out_dir>/cache``).
+        Cache of the network's F0 stacks (default <out_dir>/cache).
     overwrite : bool
         Rewrite an existing output with the same key.
     images_only : bool
         Only build the network's F0 stacks (the slow part).
     gain_work_dir : str or Path, optional
         Work folder of the run (a 'gain' baseline mode, N1): its results
-        files' per-pixel gains give the ``f0_gain`` image, the network's F0
-        image rescaled as the solver rescaled it (needs ``baseline_dir``,
+        files' per-pixel gains give the f0_gain image, the network's F0
+        image rescaled as the solver rescaled it (needs baseline_dir,
         with the baseline files the run's gains were fitted against).
     affine_base : {0, 1, None}
         Index base of the run's affine trial maps (see
@@ -679,14 +792,14 @@ def make_spine_summary(  # noqa: C901
         Pixels a trial did not image although its images have values there
         (a band of near-zero values at the edge of the scan, left when
         online motion correction steps): with each trial divided by its
-        brightness scale, below ``unimaged_frac`` of their usual level
+        brightness scale, below unimaged_frac of their usual level
         (their 75th percentile over trials) in every mean channel,
         connected to the trial's missing pixels (in any channel) or to the
-        frame's border, and ``unimaged_dilate`` pixels around them
+        frame's border, and unimaged_dilate pixels around them
         (:func:`~giant_python.spine.coverage.unimaged_pixels`). They are
         left out of every image of that trial, and so out of the windows.
-        ``unimaged_frac`` 0 turns this off. A trial whose band would cover
-        more than ``unimaged_max_share`` of its imaged pixels gets nothing
+        unimaged_frac 0 turns this off. A trial whose band would cover
+        more than unimaged_max_share of its imaged pixels gets nothing
         left out (reported): a band is a narrow strip, and something that
         large cannot be told from a change of the scene.
     min_window : float
@@ -702,11 +815,11 @@ def make_spine_summary(  # noqa: C901
         permutations (at most 61 on Windows; the results do not depend on
         it, :mod:`~giant_python.spine.parallel`). None (the default) and 1
         run everything in the calling process and start none; the
-        ``giant spine`` commands ask for up to 8, one per CPU. They are
+        giant spine commands ask for up to 8, one per CPU. They are
         spawned when there is work for them, so a script that calls this
-        with more than one worker must do so under ``if __name__ ==
-        "__main__":``. In a daemonic process (such as a
-        ``multiprocessing.Pool`` worker, which cannot start processes), and
+        with more than one worker must do so under if __name__ ==
+        "__main__":. In a daemonic process (such as a
+        multiprocessing.Pool worker, which cannot start processes), and
         with a warning where the workers cannot be started, everything
         runs in the calling process too. The value is checked only when
         the workers have work.
@@ -714,7 +827,7 @@ def make_spine_summary(  # noqa: C901
         Called with a message string.
     min_change : float
         Smallest relative change beyond the shared trend that makes a call
-        (with ``q <= fdr_q``; :func:`~giant_python.spine.trends.trend_tests`).
+        (with q <= fdr_q; :func:`~giant_python.spine.trends.trend_tests`).
         The report lists each path's calls in its default image
         (:func:`~giant_python.spine.qc.primary_image`).
 
@@ -725,10 +838,8 @@ def make_spine_summary(  # noqa: C901
         and window counts and the windows that images leave without a
         value. The file stores this report and its notes; when an existing
         file is reused, they are read back and the notes passed to
-        ``progress`` again.
+        progress again.
     """
-    from .parallel import LazyPool
-
     pool = LazyPool(1 if workers is None else workers)
     try:
         report = _spine_summary(
@@ -768,42 +879,54 @@ def make_spine_summary(  # noqa: C901
     return report
 
 
-def _spine_summary(  # noqa: C901
-    run_dir,
-    table_path,
-    out_dir,
-    baseline_dir,
-    moco_dir,
-    paths,
-    trim_s,
-    align_hz,
-    motion_thresh,
-    discard_initial_s,
-    cache_dir,
-    overwrite,
-    images_only,
-    affine_base,
-    gain_work_dir,
-    unimaged_frac,
-    unimaged_dilate,
-    unimaged_max_share,
-    min_window,
-    n_perm,
-    fdr_q,
-    max_brief,
-    seed,
-    workers,
-    progress,
-    min_change,
-    pool,
+def _spine_summary(
+    run_dir: str | Path,
+    table_path: str | Path,
+    out_dir: str | Path,
+    baseline_dir: str | Path | None,
+    moco_dir: str | Path | None,
+    paths: list[int] | None,
+    trim_s: float,
+    align_hz: float | None,
+    motion_thresh: float | None,
+    discard_initial_s: float | None,
+    cache_dir: str | Path | None,
+    overwrite: bool,
+    images_only: bool,
+    affine_base: int | None,
+    gain_work_dir: str | Path | None,
+    unimaged_frac: float,
+    unimaged_dilate: int,
+    unimaged_max_share: float,
+    min_window: float,
+    n_perm: int,
+    fdr_q: float,
+    max_brief: int,
+    seed: int,
+    workers: int | None,
+    progress: Callable[[str], None] | None,
+    min_change: float,
+    pool: LazyPool,
 ) -> dict:
-    """:func:`make_spine_summary` with its worker processes ``pool``."""
+    """Run :func:`make_spine_summary` with its worker processes pool.
+
+    Returns
+    -------
+    dict
+        The report (see :func:`make_spine_summary`).
+
+    Raises
+    ------
+    ValueError
+        If only one of baseline_dir and moco_dir is given, gain_work_dir is
+        given without baseline_dir, a path is not in the run, the table and the run
+        disagree in the number of trials, a path has no per-trial images, or the gain
+        run's frame is not the run's.
+    """
     if (baseline_dir is None) != (moco_dir is None):
         raise ValueError("give both --baseline-dir and --moco-dir, or neither")
     check_trend_settings(n_perm, fdr_q, max_brief, seed, min_change)
-    _check_coverage_settings(
-        unimaged_frac, unimaged_dilate, min_window, unimaged_max_share
-    )
+    _check_coverage_settings(unimaged_frac, unimaged_dilate, min_window, unimaged_max_share)
     if gain_work_dir is not None and baseline_dir is None:
         raise ValueError("--gain-work-dir needs --baseline-dir")
     run = RunSummary(run_dir)
@@ -848,9 +971,7 @@ def _spine_summary(  # noqa: C901
         "run": {
             "experiment_summary": file_identity(run.experiment_path),
             "per_trial_summary": (
-                file_identity(run.per_trial_path)
-                if run.per_trial_path.is_file()
-                else None
+                file_identity(run.per_trial_path) if run.per_trial_path.is_file() else None
             ),
         },
         "trial_table": file_identity(table_path),
@@ -866,15 +987,16 @@ def _spine_summary(  # noqa: C901
         stems, acq = table_trials(table_path, n)
         if len(stems) != run.n_trials(n):
             raise ValueError(
-                f"Path{n}: {len(stems)} trials in the table, "
-                f"{run.n_trials(n)} in the run"
+                f"Path{n}: {len(stems)} trials in the table, {run.n_trials(n)} in the run"
             )
         if baseline_dir is not None:
             shape = run.shape(n)
 
-            def prog(t, total, stem, n=n):
-                """Report a trial's start (when it is handed to the
-                workers, with more than one)."""
+            def prog(t: int, total: int, stem: str | None, n: int = n) -> None:
+                """Report a trial's start.
+
+                That is when it is handed to the workers, with more than one.
+                """
                 say(f"Path{n}: network F0 image {t + 1}/{total} ({stem})")
 
             st, key, reused = cached_f0_stack(
@@ -902,10 +1024,7 @@ def _spine_summary(  # noqa: C901
                 inputs["gain_results"][n] = {
                     "plan": file_identity(plan_file(gain_work_dir, n)),
                     "results": [
-                        [
-                            file_identity(f)
-                            for f in results_files(gain_work_dir, n, t)
-                        ]
+                        [file_identity(f) for f in results_files(gain_work_dir, n, t)]
                         for t in range(len(stems))
                     ],
                 }
@@ -925,8 +1044,8 @@ def _spine_summary(  # noqa: C901
     content: dict = {}
     notes: list = []
 
-    def note(msg):
-        """A note about the readout: shown, and stored with it."""
+    def note(msg: str) -> None:
+        """Show a note about the readout, and store it with the readout."""
         notes.append(msg)
         say(msg)
 
@@ -979,12 +1098,8 @@ def _spine_summary(  # noqa: C901
             many = np.isfinite(rel) & (spread > 0)
             report["paths"].setdefault(n, {})["gain"] = {
                 "median": float(np.nanmedian(gain)),
-                "shared_pixel_share": float(
-                    many.mean() / max(np.isfinite(gain).mean(), 1e-12)
-                ),
-                "median_rel_spread_shared": (
-                    float(np.median(rel[many])) if many.any() else 0.0
-                ),
+                "shared_pixel_share": float(many.mean() / max(np.isfinite(gain).mean(), 1e-12)),
+                "median_rel_spread_shared": (float(np.median(rel[many])) if many.any() else 0.0),
             }
         if n in stacks:
             st = stacks[n]
@@ -1001,9 +1116,7 @@ def _spine_summary(  # noqa: C901
             )
             short = np.flatnonzero(st.untrimmed)
             if short.size:
-                report["paths"].setdefault(n, {})["f0_untrimmed"] = [
-                    int(t) + 1 for t in short
-                ]
+                report["paths"].setdefault(n, {})["f0_untrimmed"] = [int(t) + 1 for t in short]
                 note(
                     f"Path{n}: f0_net of trial(s) "
                     f"{', '.join(str(t + 1) for t in short)} averages the "
@@ -1035,10 +1148,7 @@ def _spine_summary(  # noqa: C901
                 # the same windows as the sources: valid pixels only
                 vflat = valid.ravel()
                 r["n_pixels"] = np.array(
-                    [
-                        np.count_nonzero(vflat[rs.pixels(k)[0]])
-                        for k in range(len(rs))
-                    ],
+                    [np.count_nonzero(vflat[rs.pixels(k)[0]]) for k in range(len(rs))],
                     np.int64,
                 )
                 for name, (stack, _) in images.items():
@@ -1053,12 +1163,8 @@ def _spine_summary(  # noqa: C901
             else:
                 for name, (stack, _) in images.items():
                     r[name], r["n_pixels"] = project(stack, rs, valid)
-                _drop_small_windows(
-                    n, r, rs, valid, images, min_window, report, note
-                )
-                r["align_px"] = _window_motion(
-                    run, n, affine_base, rs, valid, used, shape, note
-                )
+                _drop_small_windows(n, r, rs, valid, images, min_window, report, note)
+                r["align_px"] = _window_motion(run, n, affine_base, rs, valid, used, shape, note)
             readout[set_name] = r
             gaps = _not_covered(r, images, window, used)
             if gaps:
@@ -1086,9 +1192,7 @@ def _spine_summary(  # noqa: C901
             report["paths"].setdefault(n, {})["trends"] = summ
             # the default image is one with sizes (an image with fewer than
             # three trials has no trend tests, and so no calls)
-            prim = primary_image(
-                _sized_images(normalized[set_name]), run.activity_channel()
-            )
+            prim = primary_image(_sized_images(normalized[set_name]), run.activity_channel())
             if prim is not None and prim in trends[set_name]:
                 _report_calls(
                     n,
@@ -1129,22 +1233,18 @@ def _spine_summary(  # noqa: C901
             "trends": trends,
             "activity": activity,
         }
-        report["paths"].setdefault(n, {}).update(
-            {
-                "images": list(images),
-                "window_images": list(window),
-                "trials_used": int(used.size),
-                "valid_pixels": int(valid.sum()),
-                "rois": {k: len(v) for k, v in rois.items()},
-            }
-        )
+        report["paths"].setdefault(n, {}).update({
+            "images": list(images),
+            "window_images": list(window),
+            "trials_used": int(used.size),
+            "valid_pixels": int(valid.sum()),
+            "rois": {k: len(v) for k, v in rois.items()},
+        })
     say(f"writing {out}")
     stored = {"paths": report["paths"], "notes": notes}
     _write_atomic(
         out,
-        lambda tmp: write_product(
-            tmp, content, settings, inputs, run_dir, report=stored
-        ),
+        lambda tmp: write_product(tmp, content, settings, inputs, run_dir, report=stored),
     )
     report["reused"] = False
     return report

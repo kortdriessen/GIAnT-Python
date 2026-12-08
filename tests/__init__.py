@@ -1,1 +1,1 @@
-"""GIAnT-Python tests."""
+"""Tests for giant_python."""

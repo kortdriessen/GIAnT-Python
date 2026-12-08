@@ -1,10 +1,10 @@
 """SILo's prepare and solve stages in several processes of one machine.
 
-``prepare_workers`` (trials prepared at once), ``trial_workers`` (trials
-solved at once, each whole in its own process) and ``giant silo`` with
+prepare_workers (trials prepared at once), trial_workers (trials
+solved at once, each whole in its own process) and giant silo with
 either (:func:`~giant_python.pipeline.silo.stream_local`) must give the
 files the one-process stages and the streamed run give. The synthetic
-session of ``test_raster_silo_stages`` stands in for a recording; its
+session of test_raster_silo_stages stands in for a recording; its
 loader runs in this process only, so the prepare pool is replaced by
 threads here, while the solver pools are real spawned processes.
 """
@@ -16,6 +16,8 @@ import subprocess
 import sys
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
+from pathlib import Path
+from typing import NoReturn
 from unittest.mock import Mock, mock_open
 
 import h5py
@@ -39,20 +41,34 @@ N_UNITS = stages.N_PATHS * stages.N_TRIALS
 
 
 @pytest.fixture
-def fake(monkeypatch):
+def fake(monkeypatch: pytest.MonkeyPatch) -> None:
     """Synthetic localization and loading, in this process."""
     monkeypatch.setattr(trial_mod, "localize_trial", stages.fake_localize)
     monkeypatch.setattr(trial_data_mod, "load_trial", stages.fake_load)
 
 
 @pytest.fixture
-def prepare_in_threads(monkeypatch):
-    """The prepare pool as threads of this process (where the synthetic
-    loader is); gives the sizes of the pools asked for."""
+def prepare_in_threads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Replace the prepare pool by threads of this process.
+
+    The threads run where the synthetic loader is.
+
+    Returns
+    -------
+    list[tuple[int, int]]
+        The (workers, threads) sizes of the pools asked for, filled as the
+        stages ask for pools.
+    """
     asked = []
 
-    def pool(workers, threads):
-        """A thread pool in place of :func:`make_pool`."""
+    def pool(workers: int, threads: int) -> cf.ThreadPoolExecutor:
+        """Return a thread pool in place of :func:`make_pool`.
+
+        Returns
+        -------
+        cf.ThreadPoolExecutor
+            A thread pool of workers threads.
+        """
         asked.append((workers, threads))
         return cf.ThreadPoolExecutor(workers)
 
@@ -60,29 +76,39 @@ def prepare_in_threads(monkeypatch):
     return asked
 
 
-def _planned(root):
-    """A session localized and planned (the stages' seeds)."""
+def _planned(root: Path) -> SiloSession:
+    """Return a session localized and planned (the stages' seeds).
+
+    Returns
+    -------
+    SiloSession
+        The localized and planned session.
+    """
     session = SiloSession.open(stages.make_session(root))
     silo.localize(session, PARAMS, EX)
     silo.plan(session, PARAMS, EX, seeds=stages._seeds(session, root.parent))
     return session
 
 
-def _datasets(path):
-    """Every dataset of an HDF5 file, by name."""
+def _datasets(path: Path) -> dict:
+    """Every dataset of an HDF5 file, by name.
+
+    Returns
+    -------
+    dict
+        The value of each dataset, keyed by its name.
+    """
     out = {}
     with h5py.File(path, "r") as f:
         f.visititems(
             lambda name, obj: (
-                out.__setitem__(name, obj[()])
-                if isinstance(obj, h5py.Dataset)
-                else None
+                out.__setitem__(name, obj[()]) if isinstance(obj, h5py.Dataset) else None
             )
         )
     return out
 
 
-def _same_files(a, b):
+def _same_files(a: Path, b: Path) -> None:
     """Two HDF5 files hold the same datasets (NaN equal)."""
     da, db = _datasets(a), _datasets(b)
     assert da.keys() == db.keys() and da
@@ -90,7 +116,7 @@ def _same_files(a, b):
         np.testing.assert_array_equal(da[name], db[name], err_msg=name)
 
 
-def _same_results(a: SiloSession, b: SiloSession):
+def _same_results(a: SiloSession, b: SiloSession) -> None:
     """Two sessions' results files hold the same solved arrays."""
     ra, rb = stages._all_results(a), stages._all_results(b)
     assert ra.keys() == rb.keys() and ra
@@ -99,9 +125,12 @@ def _same_results(a: SiloSession, b: SiloSession):
             np.testing.assert_array_equal(value, rb[key][name])
 
 
-def test_options():
-    """The two options: validated, off by default, each standing in for
-    the other in ``giant silo``; the commands that take them."""
+def test_options() -> None:
+    """The two options: validated, off by default.
+
+    Each one stands in for the other in giant silo; the commands that take
+    them.
+    """
     ex = SiloExecution()
     assert (ex.prepare_workers, ex.trial_workers) == (0, 0)
     assert not ex.local_stages
@@ -116,19 +145,13 @@ def test_options():
             SiloExecution(trial_workers=bad)
     parse = build_parser().parse_args
     run = execution_from_args(
-        parse(
-            ["silo", "t.h5", "--prepare-workers", "3", "--trial-workers", "4"]
-        )
+        parse(["silo", "t.h5", "--prepare-workers", "3", "--trial-workers", "4"])
     )
     assert (run.prepare_workers, run.trial_workers) == (3, 4)
     assert not execution_from_args(parse(["silo", "t.h5"])).local_stages
-    prep = execution_from_args(
-        parse(["silo-prepare", "t.h5", "--prepare-workers", "2"])
-    )
+    prep = execution_from_args(parse(["silo-prepare", "t.h5", "--prepare-workers", "2"]))
     assert prep.prepare_workers == 2
-    solve = execution_from_args(
-        parse(["silo-solve", "job.json", "--trial-workers", "2"])
-    )
+    solve = execution_from_args(parse(["silo-solve", "job.json", "--trial-workers", "2"]))
     assert solve.trial_workers == 2
     for cmd, opt in (
         ("silo-prepare", "--trial-workers"),
@@ -142,10 +165,12 @@ def test_options():
 
 
 def test_prepare_workers_give_the_same_containers(
-    tmp_path, fake, prepare_in_threads
-):
-    """Trials prepared several at once are the containers prepared one
-    after another; a rerun starts no pool."""
+    tmp_path: Path, fake: None, prepare_in_threads: list[tuple[int, int]]
+) -> None:
+    """Trials prepared several at once are the containers prepared one after another.
+
+    A rerun starts no pool.
+    """
     one = _planned(tmp_path / "one")
     made_one = silo.prepare(one, PARAMS, EX)
     assert prepare_in_threads == []
@@ -174,14 +199,14 @@ def test_prepare_workers_give_the_same_containers(
 
 @pytest.mark.parametrize("check", ["localizations", "valid_kernel"])
 def test_parallel_prepare_checks_plans_with_current_containers(
-    tmp_path, fake, prepare_in_threads, check
-):
-    """A selected path still needs a current, compatible plan when all
-    its containers match the plan on disk."""
+    tmp_path: Path, fake: None, prepare_in_threads: list[tuple[int, int]], check: str
+) -> None:
+    """A selected path still needs a current, compatible plan.
+
+    This holds when all its containers match the plan on disk.
+    """
     session = _planned(tmp_path / "s")
-    silo.prepare(
-        session, PARAMS, EX, units=[(0, t) for t in range(session.n_trials)]
-    )
+    silo.prepare(session, PARAMS, EX, units=[(0, t) for t in range(session.n_trials)])
     params = PARAMS
     if check == "localizations":
         changed = replace(PARAMS, peak_th=PARAMS.peak_th + 1)
@@ -197,8 +222,8 @@ def test_parallel_prepare_checks_plans_with_current_containers(
 
 
 def test_prepare_accepts_a_single_unit_iterator(
-    tmp_path, fake, prepare_in_threads
-):
+    tmp_path: Path, fake: None, prepare_in_threads: list[tuple[int, int]]
+) -> None:
     """A one-shot selection reaches the serial fallback as prepared."""
     session = _planned(tmp_path / "s")
     ex = replace(EX, prepare_workers=2)
@@ -209,13 +234,29 @@ def test_prepare_accepts_a_single_unit_iterator(
 
 
 def test_prepare_worker_marks_a_trial_without_data(
-    tmp_path, fake, prepare_in_threads, monkeypatch
-):
-    """A trial without data is marked as skipped by its prepare process,
-    and counted as done on the next run."""
+    tmp_path: Path,
+    fake: None,
+    prepare_in_threads: list[tuple[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A trial without data is marked as skipped by its prepare process.
 
-    def load(dat_path, *args, **kwargs):
-        """No data in path 2's second trial."""
+    It is counted as done on the next run.
+    """
+
+    def load(dat_path: str | Path, *args: object, **kwargs: object) -> trial_data_mod.TrialData:
+        """No data in path 2's second trial.
+
+        Returns
+        -------
+        trial_data_mod.TrialData
+            The synthetic trial of :func:`stages.fake_load`.
+
+        Raises
+        ------
+        ValueError
+            If the data path is the second trial of path 2.
+        """
         if "DMD2-TRIAL000002" in str(dat_path):
             raise ValueError(silo.NO_DATA + " in this trial")
         return stages.fake_load(dat_path, *args, **kwargs)
@@ -230,10 +271,12 @@ def test_prepare_worker_marks_a_trial_without_data(
     assert silo.prepare(session, PARAMS, ex) == []
 
 
-def test_prepare_process_failure_is_raised(tmp_path, fake):
-    """A prepare process that fails stops the stage with its error (real
-    processes: their loader is the real one, and the raw files are
-    empty)."""
+def test_prepare_process_failure_is_raised(tmp_path: Path, fake: None) -> None:
+    """A prepare process that fails stops the stage with its error.
+
+    The processes are real: their loader is the real one, and the raw files are
+    empty.
+    """
     session = _planned(tmp_path / "s")
     with pytest.raises(Exception) as err:
         silo.prepare(session, PARAMS, replace(EX, prepare_workers=2))
@@ -241,25 +284,27 @@ def test_prepare_process_failure_is_raised(tmp_path, fake):
     assert not list(session.container_file(0, 0).parent.glob("*.h5"))
 
 
-def _kill_prepare_worker(job):
+def _kill_prepare_worker(job: dict) -> NoReturn:
     """Exit a prepare worker before it can return a result."""
     os._exit(1)
 
 
-def test_a_killed_worker_is_reported(monkeypatch):
-    """A worker that dies without a result (as when it is killed for
-    memory) is reported with what it was doing."""
+def test_a_killed_worker_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker that dies without a result is reported with what it was doing.
+
+    This is the case when it is killed for memory.
+    """
     monkeypatch.setattr(silo, "_prepare_job", _kill_prepare_worker)
     with pytest.raises(RuntimeError, match="preparing trial-paths:.*trial 7"):
-        silo._prepare_parallel(
-            None, PARAMS, replace(EX, prepare_workers=2), [(0, 6)], None
-        )
+        silo._prepare_parallel(None, PARAMS, replace(EX, prepare_workers=2), [(0, 6)], None)
 
 
 @pytest.mark.parametrize("when", ["submit", "result"])
-def test_broken_prepare_pool_reports_the_batch(monkeypatch, when):
-    """A broken pool reports the affected batch on submit or result
-    failure, where the dead worker's assignment is unknown."""
+def test_broken_prepare_pool_reports_the_batch(monkeypatch: pytest.MonkeyPatch, when: str) -> None:
+    """A broken pool reports the affected batch on submit or result failure.
+
+    The dead worker's assignment is unknown.
+    """
     failure = BrokenProcessPool("worker exited")
     pool = Mock()
     if when == "submit":
@@ -283,10 +328,12 @@ def test_broken_prepare_pool_reports_the_batch(monkeypatch, when):
     pool.shutdown.assert_called_once_with(cancel_futures=True)
 
 
-def test_trial_workers_give_the_same_results(tmp_path, fake):
-    """Trials solved several at once, each whole in a process, give the
-    results files of the shared pool: by job (also with a container split
-    over jobs) and for a session's containers."""
+def test_trial_workers_give_the_same_results(tmp_path: Path, fake: None) -> None:
+    """Trials solved several at once, each whole in a process, give the shared pool's results.
+
+    They give the results files of the shared pool: by job (also with a container split
+    over jobs) and for a session's containers.
+    """
     ref = _planned(tmp_path / "ref")
     silo.prepare(ref, PARAMS, EX)
     assert silo.plan_subproblems(ref.plan_file(0)) > 1
@@ -321,9 +368,8 @@ def test_trial_workers_give_the_same_results(tmp_path, fake):
         silo_solve.solve_job(job, execution=ex)
 
 
-def test_shared_pool_solves_multiple_subproblems_for_one_trial(tmp_path, fake):
-    """The reference solver uses two processes for a trial with several
-    subproblems."""
+def test_shared_pool_solves_multiple_subproblems_for_one_trial(tmp_path: Path, fake: None) -> None:
+    """The reference solver uses two processes for a trial with several subproblems."""
     session = _planned(tmp_path / "s")
     silo.prepare(session, PARAMS, EX, units=[(0, 0)])
     options = SHARED_EX.solver_options()
@@ -342,12 +388,14 @@ def test_shared_pool_solves_multiple_subproblems_for_one_trial(tmp_path, fake):
 
 
 def test_local_stages_agree_with_the_streamed_run(
-    tmp_path, fake, prepare_in_threads
-):
-    """``giant silo`` with prepare and trial workers gives the streamed
-    run's results and summaries; its containers are removed once solved,
-    or kept where ``save_subproblems`` says; a rerun keeps what is
-    done."""
+    tmp_path: Path, fake: None, prepare_in_threads: list[tuple[int, int]]
+) -> None:
+    """``giant silo`` with prepare and trial workers gives the streamed run's results.
+
+    It gives the streamed run's results and summaries; its containers are removed once solved,
+    or kept where save_subproblems says; a rerun keeps what is
+    done.
+    """
     seeds = stages.seeds_file(tmp_path)
     t1 = stages.make_session(tmp_path / "streamed")
     silo.run_silo(t1, PARAMS, EX, seeds_file=seeds)
@@ -401,11 +449,13 @@ def test_local_stages_agree_with_the_streamed_run(
 
 
 def test_local_stages_finish_an_interrupted_run(
-    tmp_path, fake, prepare_in_threads
-):
-    """Containers left by a run that stopped are solved without being
-    prepared again; a trial without data is skipped; an error in a solver
-    process stops the run."""
+    tmp_path: Path, fake: None, prepare_in_threads: list[tuple[int, int]]
+) -> None:
+    """Containers left by a run that stopped are solved without being prepared again.
+
+    A trial without data is skipped; an error in a solver
+    process stops the run.
+    """
     seeds = stages.seeds_file(tmp_path)
     ref = stages.make_session(tmp_path / "ref")
     silo.run_silo(ref, PARAMS, EX, seeds_file=seeds)
@@ -418,14 +468,20 @@ def test_local_stages_finish_an_interrupted_run(
     seen = {}
     real = silo._prepare_job
 
-    def watch(job):
-        """Record whether the unit's container was there already."""
+    def watch(job: dict) -> dict | None:
+        """Record whether the unit's container was there already.
+
+        Returns
+        -------
+        dict or None
+            The result of the real prepare job.
+        """
         d, t = job["unit"]
         f = job["session"].container_file(d, t)
         seen[(d, t)] = f.stat().st_mtime_ns if f.exists() else None
         return real(job)
 
-    import unittest.mock as mock
+    from unittest import mock
 
     ex = replace(EX, prepare_workers=2, trial_workers=2)
     with mock.patch.object(silo, "_prepare_job", watch):
@@ -449,10 +505,12 @@ def test_local_stages_finish_an_interrupted_run(
 
 
 def test_local_stages_reject_the_results_directory_as_an_archive(
-    tmp_path, fake, prepare_in_threads
-):
-    """An archive alias of the results directory is rejected before
-    either trial pool can write files."""
+    tmp_path: Path, fake: None, prepare_in_threads: list[tuple[int, int]]
+) -> None:
+    """An archive alias of the results directory is rejected.
+
+    It is rejected before either trial pool can write files.
+    """
     session = _planned(tmp_path / "s")
     alias = session.results_dir / ".." / "results"
     ex = replace(EX, trial_workers=2)
@@ -471,8 +529,11 @@ def test_local_stages_reject_the_results_directory_as_an_archive(
 
 
 def test_local_stages_reject_stage_directories_as_archives(
-    tmp_path, fake, prepare_in_threads, monkeypatch
-):
+    tmp_path: Path,
+    fake: None,
+    prepare_in_threads: list[tuple[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Aliases of stage directories are rejected before either pool starts."""
     session = _planned(tmp_path / "s")
     trial_pool = Mock(side_effect=AssertionError("solver pool started"))
@@ -492,8 +553,8 @@ def test_local_stages_reject_stage_directories_as_archives(
 
 
 def test_local_resume_preserves_standalone_containers(
-    tmp_path, fake, prepare_in_threads
-):
+    tmp_path: Path, fake: None, prepare_in_threads: list[tuple[int, int]]
+) -> None:
     """A local rerun keeps prepared containers referenced by a solved job."""
     session = _planned(tmp_path / "s")
     prepared = silo.prepare(session, PARAMS, EX)
@@ -515,22 +576,25 @@ def test_local_resume_preserves_standalone_containers(
 
 
 def test_local_stages_archive_to_a_directory_named_remove(
-    tmp_path, fake, prepare_in_threads, monkeypatch
-):
+    tmp_path: Path,
+    fake: None,
+    prepare_in_threads: list[tuple[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A relative --save-subproblems directory named remove keeps files."""
     session = _planned(tmp_path / "s")
     monkeypatch.chdir(tmp_path)
     ex = replace(EX, trial_workers=1)
-    silo.stream_local(
-        session, PARAMS, ex, paths=[0], save_subproblems="remove"
-    )
+    silo.stream_local(session, PARAMS, ex, paths=[0], save_subproblems="remove")
     for t in range(session.n_trials):
         container = session.container_file(0, t)
         assert (tmp_path / "remove" / container.name).is_file()
         assert not container.exists()
 
 
-def test_openblas_fallback_accepts_spaces_in_mapped_paths(monkeypatch):
+def test_openblas_fallback_accepts_spaces_in_mapped_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Without threadpoolctl, both BLAS fallbacks use the whole pathname."""
     path = "/opt/Science Tools/lib/libscipy_openblas.so"
     maps = mock_open(read_data=f"7f000-7ffff r-xp 0 08:01 42 {path}\n")
@@ -550,10 +614,12 @@ def test_openblas_fallback_accepts_spaces_in_mapped_paths(monkeypatch):
     assert [call.args for call in load.call_args_list] == [(path,), (path,)]
 
 
-def test_thread_limit_holds_after_the_libraries_are_loaded():
-    """``thread_env`` limits a process whose numerical libraries are
-    already loaded with one thread per core: the solver process that
-    solves in itself (``--solver-workers 1``) keeps to its threads."""
+def test_thread_limit_holds_after_the_libraries_are_loaded() -> None:
+    """``thread_env`` limits a process whose numerical libraries are already loaded.
+
+    The libraries are loaded with one thread per core: the solver process that
+    solves in itself (--solver-workers 1) keeps to its threads.
+    """
     if not sys.platform.startswith("linux"):
         pytest.skip("reads the loaded libraries from /proc")
     code = """
@@ -583,11 +649,7 @@ print(json.dumps({"before": before, "after": counts(),
                   "torch": torch.get_num_threads(),
                   "env": os.environ["OPENBLAS_NUM_THREADS"]}))
 """
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in silo_session._THREAD_VARS
-    }
+    env = {k: v for k, v in os.environ.items() if k not in silo_session._THREAD_VARS}
     out = subprocess.run(
         [sys.executable, "-c", code],
         env=env,
@@ -604,13 +666,13 @@ print(json.dumps({"before": before, "after": counts(),
     assert got["after"] == [2] * len(got["before"])
 
 
-def test_solver_processes_start_with_their_threads():
-    """The processes that solve whole trials start with the thread
-    variables in their environment, so their libraries load with the
-    solver's threads."""
-    pool = silo_solve.trial_pool(
-        SiloExecution(trial_workers=2, solver_threads=3), tasks=1
-    )
+def test_solver_processes_start_with_their_threads() -> None:
+    """The processes that solve whole trials start with the thread variables set.
+
+    The variables are in their environment, so their libraries load with the
+    solver's threads.
+    """
+    pool = silo_solve.trial_pool(SiloExecution(trial_workers=2, solver_threads=3), tasks=1)
     try:
         assert pool._max_workers == 1  # no more processes than trials
         for name in silo_session._THREAD_VARS:
@@ -619,10 +681,12 @@ def test_solver_processes_start_with_their_threads():
         pool.shutdown()
 
 
-def test_plan_without_trial_images(tmp_path, fake):
-    """A plan read without its per-trial image stacks gives each trial's
-    aligned mean image from the file, equal to the whole stack's, and
-    everything else the prepare stage uses."""
+def test_plan_without_trial_images(tmp_path: Path, fake: None) -> None:
+    """A plan read without its per-trial image stacks gives each trial's mean image.
+
+    That is each trial's aligned mean image from the file, equal to the whole
+    stack's, and everything else the prepare stage uses.
+    """
     from giant_python.extraction.raster.plan import TrialStack, read_plan
 
     session = _planned(tmp_path / "s")

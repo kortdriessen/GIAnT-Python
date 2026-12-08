@@ -1,18 +1,20 @@
-"""SILo with the F0 network's baseline (``baseline_source='network'``).
+"""SILo with the F0 network's baseline (baseline_source='network').
 
 The synthetic session of :mod:`test_raster_silo_stages`, with baseline
-files as ``slap2-f0 predict-registered`` writes them: the network's
+files as slap2-f0 predict-registered writes them: the network's
 baseline is mapped into the containers and the streamed run's subproblems
 alike, so that streamed, staged and sharded runs agree; each stage refuses
 files made with another baseline; the prediction step calls slap2-f0 for
 the missing files only.
 """
 
+import argparse
 import json
 import os
 import subprocess
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import NoReturn
 
 import h5py
 import numpy as np
@@ -62,7 +64,7 @@ from .test_raster_silo_stages import (
 
 
 @pytest.fixture
-def fake(monkeypatch):
+def fake(monkeypatch: pytest.MonkeyPatch) -> None:
     """Synthetic localization and loading (as in the stages' tests)."""
     monkeypatch.setattr(trial_mod, "localize_trial", stages.fake_localize)
     monkeypatch.setattr(trial_data_mod, "load_trial", fake_load)
@@ -73,9 +75,16 @@ NET = SiloParams(baseline_source="network", min_kinetic_score=0.0)
 MEDIAN = SiloParams(min_kinetic_score=0.0)
 
 
-def _baseline_stack(d, t, n_frames, level=50.0):
-    """A smooth baseline in movie counts, (frames, rows, cols), with a
-    corner without values (NaN, as outside the valid pixels)."""
+def _baseline_stack(d: int, t: int, n_frames: int, level: float = 50.0) -> np.ndarray:
+    """Build a smooth baseline in movie counts, (frames, rows, cols).
+
+    The baseline has a corner without values (NaN, as outside the valid pixels).
+
+    Returns
+    -------
+    np.ndarray
+        The float32 baseline stack (frames, rows, cols) of trial-path d and trial t.
+    """
     r, c = np.mgrid[:H, :W]
     img = level * (1 + 0.2 * np.sin(r / 5.0 + d) * np.cos(c / 7.0 + t))
     ramp = 1 + 0.05 * np.linspace(-1, 1, n_frames)
@@ -84,9 +93,16 @@ def _baseline_stack(d, t, n_frames, level=50.0):
     return stack.astype(np.float32)
 
 
-def write_baselines(root: Path, folder: Path, level=50.0) -> Path:
-    """Baseline files of every trial-path, laid out as slap2-f0 writes
-    them: ``/baseline`` (frame, col, row) float16, with its attributes."""
+def write_baselines(root: Path, folder: Path, level: float = 50.0) -> Path:
+    """Baseline files of every trial-path, laid out as slap2-f0 writes them.
+
+    The datasets are /baseline (frame, col, row) float16, with its attributes.
+
+    Returns
+    -------
+    Path
+        The folder holding the baseline files.
+    """
     folder.mkdir(parents=True, exist_ok=True)
     moco = root / "motion_correction"
     for d in range(N_PATHS):
@@ -105,9 +121,11 @@ def write_baselines(root: Path, folder: Path, level=50.0) -> Path:
     return folder
 
 
-def test_params_baseline_source():
-    """'network' sets the localization settings and N1; each can still be
-    set; MATLAB's algorithm keeps its settings, hashes and params struct."""
+def test_params_baseline_source() -> None:
+    """'network' sets the localization settings and N1; each can still be set.
+
+    MATLAB's algorithm keeps its settings, hashes and params struct.
+    """
     m = SiloParams()
     assert (m.peak_th, m.localization_baseline, m.baseline_mode) == (
         3.0,
@@ -127,9 +145,7 @@ def test_params_baseline_source():
     o = SiloParams(baseline_source="network", peak_th=8, baseline_mode="fixed")
     assert o.peak_th == 8 and o.baseline_mode == "fixed"
     # the network's defaults before 2026-11-28 (GIAnT-Python#51)
-    old = SiloParams(
-        baseline_source="network", peak_th=8, min_source_event_rate=0
-    )
+    old = SiloParams(baseline_source="network", peak_th=8, min_source_event_rate=0)
     assert old.min_source_event_rate == 0
     assert "min_source_event_rate" not in old.stage_settings("collect")
     assert n.stage_settings("collect")["min_source_event_rate"] == 2.0
@@ -153,9 +169,11 @@ def test_params_baseline_source():
         SiloParams(baseline_mode="guess")
 
 
-def test_trial_baseline_is_map_baseline(tmp_path):
-    """The pipeline's two steps (space and units at the registration's
-    frames, then time and the fallback) give map_baseline's values."""
+def test_trial_baseline_is_map_baseline(tmp_path: Path) -> None:
+    """The pipeline's two steps give map_baseline's values.
+
+    The steps are space and units at the registration's frames, then time and the fallback.
+    """
     rng = np.random.default_rng(3)
     n_t, n_r, n_c = 9, 20, 16
     stack = (40 + 10 * rng.random((n_t, n_r, n_c))).astype(np.float32)
@@ -166,16 +184,12 @@ def test_trial_baseline_is_map_baseline(tmp_path):
         f["baseline"] = stack.transpose(0, 2, 1).astype(np.float16)
         f.attrs["checkpoint"] = "x.pt"
     full, _ = read_network_baseline(path)
-    rc = np.column_stack(
-        [rng.uniform(-0.8, n_r - 0.2, 60), rng.uniform(2, 9, 60)]
-    )
+    rc = np.column_stack([rng.uniform(-0.8, n_r - 0.2, 60), rng.uniform(2, 9, 60)])
     rc[:5, 0] = rng.uniform(0, 2, 5)  # no network value: fallback
     ds_lines = np.linspace(1, 400, n_t)
     frame_lines = np.arange(1, 401, 3)
     data = 1.5 + rng.random((rc.shape[0], frame_lines.size))
-    ref = map_baseline(
-        full, rc, ds_lines, frame_lines, 25.0, fallback_data=data
-    )
+    ref = map_baseline(full, rc, ds_lines, frame_lines, 25.0, fallback_data=data)
     tb = read_trial_baseline(path, rc, ds_lines, 25.0)
     assert tb.values.dtype == np.float32
     assert tb.identity["missing_pixels"] == int(ref.missing.sum()) > 0
@@ -186,16 +200,16 @@ def test_trial_baseline_is_map_baseline(tmp_path):
     # any subset of pixels: the same rows (the fallback is per pixel)
     rows = np.array([1, 4, 7, 30, 59])
     np.testing.assert_array_equal(
-        subproblem_baseline(
-            tb.values[rows], tb.lines, frame_lines, data[rows]
-        ),
+        subproblem_baseline(tb.values[rows], tb.lines, frame_lines, data[rows]),
         got[rows],
     )
 
 
-def test_container_holds_the_baseline(tmp_path):
-    """A container stores the baseline at the registration's frames; its
-    subproblems get it for a mode that uses it, from memory or the file."""
+def test_container_holds_the_baseline(tmp_path: Path) -> None:
+    """A container stores the baseline at the registration's frames.
+
+    Its subproblems get it for a mode that uses it, from memory or the file.
+    """
     trial = fake_load(
         "x_DMD1-TRIAL000001.dat",
         1,
@@ -412,10 +426,169 @@ def test_noise_law_reaches_the_solver_in_both_runs(tmp_path, fake):
     )
 
 
-def test_network_streamed_and_staged_runs_agree(tmp_path, fake):
-    """With the network's baseline (N1), the streamed run, one job and
-    three jobs give the same results and summaries; the summaries record
-    the baseline; the baseline changes the results."""
+def test_container_holds_the_noise_slope(tmp_path):
+    """A container stores the trial's slope of the noise law with its
+    baseline; its subproblems get it back, from memory or the file, for a
+    mode that uses the baseline; a baseline without a slope gives none."""
+    trial = fake_load(
+        "x_DMD1-TRIAL000001.dat",
+        1,
+        2000,
+        None,
+        np.ones((H, W), bool),
+        None,
+        None,
+        None,
+    )
+    path = tmp_path / "E1T1DMD1_BASELINE-80Hz.h5"
+    with h5py.File(path, "w") as f:
+        f["baseline"] = _baseline_stack(0, 0, 6).transpose(0, 2, 1)
+    ds_lines = np.linspace(1, FRAMES[0] * 8, 6)
+    tb = read_trial_baseline(path, trial.trial_rc, ds_lines, 25.0)
+    assert tb.noise_slope is None
+    tb.noise_slope = 0.8125
+    n_px = trial.y.shape[1]
+    groups = [np.arange(0, 50), np.arange(40, n_px)]
+    sources = np.array([[5, 1], [10, 10]])
+
+    def container(name):
+        """The trial's container with ``tb``."""
+        return write_container(
+            tmp_path / name,
+            trial,
+            sources,
+            groups,
+            [[0], [1]],
+            (H, W),
+            baseline=tb,
+        )
+
+    out = container("c.h5")
+    sp = SolverParams(baseline_mode="gain")
+    for data in (True, False):
+        assert read_container(out, data=data).noise_slope == 0.8125
+    c = read_container(out)
+    for k in range(len(groups)):
+        assert c.subproblem(k, sp).noise_slope == 0.8125
+        assert read_subproblem(out, k, sp).noise_slope == 0.8125
+        # MATLAB's fit reads no baseline, and no slope
+        assert c.subproblem(k).noise_slope is None
+        assert read_subproblem(out, k, SolverParams()).noise_slope is None
+    tb.noise_slope = None
+    none = container("none.h5")
+    assert read_container(none).noise_slope is None
+    assert read_subproblem(none, 0, sp).noise_slope is None
+    assert read_container(none).subproblem(1, sp).noise_slope is None
+
+
+def _add_sd(folder: Path, a: float = 0.9) -> None:
+    """Give the baseline files ``/sd``: the network's variance in movie
+    counts ``a * 25 * baseline`` (proportional to the baseline, as the
+    network's noise law)."""
+    for f in sorted(folder.glob("*_BASELINE-80Hz.h5")):
+        with h5py.File(f, "a") as h:
+            base = h["baseline"][()].astype(np.float32)
+            h["sd"] = np.sqrt(a * 25.0 * base).astype(np.float16)
+
+
+def _add_varfac(root: Path) -> Path:
+    """Give a session's alignment files ``/slap2/varFacDS`` (frame, col,
+    row), the variance multiplier the noise law is measured against; the
+    same values in every session."""
+    for d in range(N_PATHS):
+        for t in range(N_TRIALS):
+            f = root / "motion_correction" / f"E1T{t + 1}DMD{d + 1}"
+            with h5py.File(f"{f}_ALIGNMENTDATA.h5", "a") as h:
+                n = np.asarray(h["DSframes"]).size
+                rng = np.random.default_rng(10 * d + t)
+                vf = 1.0 + 0.5 * rng.random((n, W, H))
+                h["slap2"].create_dataset("varFacDS", data=vf.astype("f4"))
+    return root / "trial_table.h5"
+
+
+def test_noise_law_reaches_the_solver_in_both_runs(tmp_path, fake):
+    """With baseline files that have /sd, alignment files with varFacDS
+    and the network's defaults, prepare stores each trial's slope of the
+    noise law in its container, the solve stage hands it to the
+    subproblems, and the streamed run, which computes it from the loaded
+    trial, gives the same slopes and results; the results files say that
+    the law was used, and with which slope; the law changes the solve.
+    The job file stores the resolved settings (the legacy defaults of
+    job_params never apply to it)."""
+    table = _add_varfac(make_session(tmp_path / "streamed").parent)
+    bdir = write_baselines(tmp_path / "streamed", tmp_path / "baselines")
+    _add_sd(bdir)
+    s = SiloSession.open(_add_varfac(make_session(tmp_path / "staged").parent))
+    silo.localize(s, NET, EX, baseline_dir=bdir)
+    silo.plan(s, NET, EX, seeds=_seeds(s, tmp_path))
+    silo.prepare(s, NET, EX, baseline_dir=bdir)
+    for path in silo_solve.dispatch(s, NET, 1, EX):
+        job = silo_solve.read_job(path)
+        stored = {
+            k: job["params"][k]
+            for k in ("lam_z", "lam_level", "activity_variance")
+        }
+        assert stored == {
+            "lam_z": 1.5,
+            "lam_level": "law",
+            "activity_variance": "fixed",
+        }
+        assert silo_solve.job_params(job) == NET
+        silo_solve.solve_job(path, execution=EX)
+    staged = _all_results(s)
+    slopes = {}
+    for d in range(N_PATHS):
+        for t in range(N_TRIALS):
+            c = read_container(s.container_file(d, t), data=False)
+            assert c.noise_slope > 0
+            assert c.params["baseline"]["noise_law"]["slope"] == c.noise_slope
+            slopes[(d + 1, t + 1)] = c.noise_slope
+            with h5py.File(s.results_file(d, t), "r") as h:
+                assert h.attrs["noise_slope"] == c.noise_slope
+                level = "law" if h.attrs["extracted"] else "none"
+                assert h.attrs["lam_level"] == level
+    assert len(set(slopes.values())) > 1  # one per trial-path
+    c = read_container(s.container_file(0, 0))
+    sub = c.subproblem(0, NET.solver_params())
+    assert sub.noise_slope == slopes[(1, 1)]
+
+    silo.run_silo(
+        table, NET, EX, seeds_file=seeds_file(tmp_path), baseline_dir=bdir
+    )
+    s2 = SiloSession.open(table)
+    streamed = _all_results(s2)
+    assert streamed.keys() == staged.keys()
+    for key in staged:
+        for name, value in staged[key].items():
+            np.testing.assert_array_equal(value, streamed[key][name])
+    for (d, t), slope in slopes.items():
+        with h5py.File(s2.results_file(d - 1, t - 1), "r") as h:
+            assert h.attrs["noise_slope"] == slope
+
+    # the measured SD solves the same container otherwise
+    out = tmp_path / "measured.h5"
+    silo_solve.solve_container(
+        s.container_file(0, 0),
+        out,
+        replace(NET, lam_level="measured"),
+        EX.solver_options(),
+    )
+    with h5py.File(out, "r") as h:
+        assert h.attrs["lam_level"] == "measured"
+    measured = stages._data(out)
+    law = stages._data(s.results_file(0, 0))
+    assert any(
+        not np.array_equal(measured[k]["events"], law[k]["events"])
+        for k in law
+    )
+
+
+def test_network_streamed_and_staged_runs_agree(tmp_path: Path, fake: None) -> None:
+    """With the network's baseline (N1), the streamed run, one job and three jobs agree.
+
+    They give the same results and summaries; the summaries record the baseline; the baseline
+    changes the results.
+    """
     root = tmp_path / "streamed"
     table = make_session(root)
     bdir = write_baselines(root, tmp_path / "baselines")
@@ -468,14 +641,14 @@ def test_network_streamed_and_staged_runs_agree(tmp_path, fake):
         assert "baseline_source" not in f.attrs  # as MATLAB writes it
 
 
-def test_baseline_file_change_redoes_its_containers(tmp_path, fake):
-    """The settings hash of a container covers its baseline file; MATLAB's
-    algorithm keeps the hash it had before the network was wired in."""
+def test_baseline_file_change_redoes_its_containers(tmp_path: Path, fake: None) -> None:
+    """The settings hash of a container covers its baseline file.
+
+    MATLAB's algorithm keeps the hash it had before the network was wired in.
+    """
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
-    bdir = write_baselines(
-        root, root / "source_extraction" / "silo" / "baselines"
-    )
+    bdir = write_baselines(root, root / "source_extraction" / "silo" / "baselines")
     # localized with the moving median, extracted with the network: a new
     # baseline file redoes its container only (with network localization it
     # redoes the localization, hence the plan, first)
@@ -496,25 +669,23 @@ def test_baseline_file_change_redoes_its_containers(tmp_path, fake):
     assert [r["unit"] for r in redone] == [(0, 1)]
     # MATLAB's algorithm: the hash of the stage files before this change
     ph = "abc"
-    old = stage_hash(
-        {
-            "stage": "prepare",
-            "settings": MEDIAN.stage_settings("prepare"),
-            "plan": ph,
-            "unit": [0, 0],
-            "raw": recording_ids(s.raw(0, 0)),
-            "lines": [
-                float(s.first_line[0, 0]),
-                float(s.last_line[0, 0]),
-            ],
-            "alignment": file_id(s.alignment(0, 0)),
-        }
-    )
+    old = stage_hash({
+        "stage": "prepare",
+        "settings": MEDIAN.stage_settings("prepare"),
+        "plan": ph,
+        "unit": [0, 0],
+        "raw": recording_ids(s.raw(0, 0)),
+        "lines": [
+            float(s.first_line[0, 0]),
+            float(s.last_line[0, 0]),
+        ],
+        "alignment": file_id(s.alignment(0, 0)),
+    })
     assert silo._prepare_hash(s, MEDIAN, ph, 0, 0) == old
     assert silo._prepare_hash(s, NET, ph, 0, 0, f) != old
 
 
-def test_stages_refuse_another_baseline(tmp_path, fake):
+def test_stages_refuse_another_baseline(tmp_path: Path, fake: None) -> None:
     """Each stage checks that the stage before it used the same baseline."""
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
@@ -528,9 +699,7 @@ def test_stages_refuse_another_baseline(tmp_path, fake):
     # network localization and plan, MATLAB's baseline fit: no baseline
     fit = replace(NET, baseline_mode="fit")
     silo.prepare(s, fit, EX, baseline_dir=bdir)
-    assert not read_container(
-        s.container_file(0, 0), data=False
-    ).baseline_filled
+    assert not read_container(s.container_file(0, 0), data=False).baseline_filled
     with pytest.raises(ValueError, match="has no network baseline"):
         silo_solve.dispatch(s, NET, 2, EX)
     with pytest.raises(ValueError, match="baseline_source='network'"):
@@ -543,14 +712,22 @@ def test_stages_refuse_another_baseline(tmp_path, fake):
         silo.prepare(s, NET, EX, baseline_dir=bdir)
 
 
-def _args(*argv):
-    """Parsed arguments of a ``giant`` command line."""
+def _args(*argv: str) -> argparse.Namespace:
+    """Parse the arguments of a giant command line.
+
+    Returns
+    -------
+    argparse.Namespace
+        The parsed arguments.
+    """
     return build_parser().parse_args(list(argv))
 
 
-def test_cli_baseline_default():
-    """--baseline-dir or --f0-ckpt make the network the default; --baseline
-    chooses; otherwise MATLAB's moving median."""
+def test_cli_baseline_default() -> None:
+    """--baseline-dir or --f0-ckpt make the network the default; --baseline chooses.
+
+    Otherwise MATLAB's moving median.
+    """
     p = params_from_args(_args("silo", "t.h5"))
     assert p.baseline_source == "median" and p.peak_th == 3.0
     p = params_from_args(_args("silo", "t.h5", "--baseline-dir", "b"))
@@ -571,15 +748,11 @@ def test_cli_baseline_default():
     assert (p.peak_th, p.min_source_event_rate) == (8.0, 0.0)
     p = params_from_args(_args("silo", "t.h5", "--f0-ckpt", "x.pt"))
     assert p.baseline_source == "network"
-    p = params_from_args(
-        _args("silo", "t.h5", "--baseline-dir", "b", "--baseline", "median")
-    )
+    p = params_from_args(_args("silo", "t.h5", "--baseline-dir", "b", "--baseline", "median"))
     assert p.baseline_source == "median"
     p = params_from_args(_args("silo-plan", "t.h5", "--baseline", "network"))
     assert p.baseline_source == "network" and p.baseline_mode == "gain"
-    p = params_from_args(
-        _args("silo-prepare", "t.h5", "--baseline-dir", "b", "--peak-th", "6")
-    )
+    p = params_from_args(_args("silo-prepare", "t.h5", "--baseline-dir", "b", "--peak-th", "6"))
     assert p.baseline_source == "network" and p.peak_th == 6.0
     p = params_from_args(
         _args(
@@ -596,16 +769,28 @@ def test_cli_baseline_default():
     assert a.f0_device == "cpu" and a.f0_command is None
 
 
-def test_run_silo_default_source(tmp_path, fake, monkeypatch):
-    """run_silo: a dict or no params take the network with its baselines;
-    a SiloParams is used as it is (with a warning that they are unused)."""
+def test_run_silo_default_source(
+    tmp_path: Path, fake: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_silo: a dict or no params take the network with its baselines.
+
+    A SiloParams is used as it is (with a warning that they are unused).
+    """
     root = tmp_path / "s"
     table = make_session(root)
     bdir = write_baselines(root, tmp_path / "b")
     seen = []
 
-    def stop(session, params, *args, **kw):
-        """Record the params and stop the run."""
+    def stop(
+        session: SiloSession, params: SiloParams | dict | None, *args: object, **kw: object
+    ) -> NoReturn:
+        """Record the params and stop the run.
+
+        Raises
+        ------
+        RuntimeError
+            Always, to stop the run.
+        """
         seen.append(params)
         raise RuntimeError("stop")
 
@@ -621,9 +806,12 @@ def test_run_silo_default_source(tmp_path, fake, monkeypatch):
     assert silo.default_baseline_source(None, False) is None
 
 
-def test_predict_baselines(tmp_path, monkeypatch):
-    """--f0-ckpt runs slap2-f0 predict-registered once, for the trial-paths
-    without a baseline file, with the run's trial preparation settings."""
+def test_predict_baselines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--f0-ckpt runs slap2-f0 predict-registered once.
+
+    It runs for the trial-paths without a baseline file, with the run's trial preparation
+    settings.
+    """
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
     bdir = tmp_path / "b"
@@ -633,12 +821,16 @@ def test_predict_baselines(tmp_path, monkeypatch):
     ckpt = tmp_path / "s6_test.pt"
     ckpt.write_bytes(b"weights")
     calls = []
-    monkeypatch.setattr(
-        silo_baseline.shutil, "which", lambda c: f"/bin/{Path(c).name}"
-    )
+    monkeypatch.setattr(silo_baseline.shutil, "which", lambda c: f"/bin/{Path(c).name}")
 
-    def fake_run(args, **kw):
-        """slap2-f0 stood in for: write the files asked for."""
+    def fake_run(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        """Stand in for slap2-f0 and write the files asked for.
+
+        Returns
+        -------
+        subprocess.CompletedProcess[str]
+            A completed process with exit code 0.
+        """
         calls.append(args)
         keys = args[args.index("--files") + 1].split(",")
         for k in keys:
@@ -660,9 +852,7 @@ def test_predict_baselines(tmp_path, monkeypatch):
     assert args[:2] == ["/bin/slap2-f0", "predict-registered"]
     assert args[args.index("--ckpt") + 1] == str(ckpt)
     assert args[args.index("--out") + 1] == str(bdir)
-    assert args[args.index("--files") + 1] == (
-        "E1T2DMD2_REGISTERED,E1T3DMD2_REGISTERED"
-    )
+    assert args[args.index("--files") + 1] == ("E1T2DMD2_REGISTERED,E1T3DMD2_REGISTERED")
     assert args[args.index("--motion_thresh") + 1] == "1.5"
     assert args[args.index("--channel") + 1] == "1"
     assert args[args.index("--device") + 1] == "cpu"
@@ -670,10 +860,7 @@ def test_predict_baselines(tmp_path, monkeypatch):
     assert "--fast" in args
     # nothing missing: nothing run
     calls.clear()
-    assert (
-        silo_baseline.predict_baselines(s, params, bdir, ckpt)["predicted"]
-        == []
-    )
+    assert silo_baseline.predict_baselines(s, params, bdir, ckpt)["predicted"] == []
     assert not calls
 
     # the predicted files have records: the prediction's settings, the
@@ -738,8 +925,14 @@ def test_predict_baselines(tmp_path, monkeypatch):
 
     # a run that writes a file and then fails: the file has its record, so
     # a retry with other settings does not reuse it unchecked
-    def fail_after_one(args, **kw):
-        """Write the files, then fail."""
+    def fail_after_one(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        """Write the files, then fail.
+
+        Returns
+        -------
+        subprocess.CompletedProcess[str]
+            A completed process with exit code 1.
+        """
         fake_run(args, **kw)
         return subprocess.CompletedProcess(args, 1)
 
@@ -773,10 +966,12 @@ def test_predict_baselines(tmp_path, monkeypatch):
         silo_baseline.predict_baselines(s, params, bdir, tmp_path / "x.pt")
 
 
-def test_source_alone_redoes_plan_and_containers(tmp_path, fake):
-    """baseline_source enters the plan and prepare hashes (when it is not
-    MATLAB's): changing it alone redoes those stages rather than reusing
-    files that the next stage would refuse."""
+def test_source_alone_redoes_plan_and_containers(tmp_path: Path, fake: None) -> None:
+    """baseline_source enters the plan and prepare hashes (when it is not MATLAB's).
+
+    Changing it alone redoes those stages rather than reusing files that the next stage would
+    refuse.
+    """
     # the network's defaults set one by one (the calibrated penalty with
     # the noise law since 2026-12-05)
     alt = SiloParams(
@@ -822,12 +1017,14 @@ def test_source_alone_redoes_plan_and_containers(tmp_path, fake):
         silo.prepare(s, NET, EX, baseline_dir=bdir)
 
 
-def test_earlier_network_defaults_are_localized_again(tmp_path, fake):
-    """Files made with the network's defaults before 2026-11-28 (peak_th 8,
-    no evidence test) are localized again with the current ones (peak_th
-    is also the per-trial peaks' threshold, and every later stage checks
-    the hash of the one before), so a run never mixes the two; the earlier
-    defaults given as options keep the files."""
+def test_earlier_network_defaults_are_localized_again(tmp_path: Path, fake: None) -> None:
+    """Files made with the network's defaults before 2026-11-28 are localized again.
+
+    Those defaults are peak_th 8 and no evidence test. The files are localized again with the
+    current ones (peak_th is also the per-trial peaks' threshold, and every later stage checks
+    the hash of the one before), so a run never mixes the two; the earlier defaults given as
+    options keep the files.
+    """
     old = replace(NET, peak_th=8.0, min_source_event_rate=0.0)
     s = SiloSession.open(make_session(tmp_path / "s"))
     bdir = write_baselines(tmp_path / "s", tmp_path / "b")
@@ -839,11 +1036,12 @@ def test_earlier_network_defaults_are_localized_again(tmp_path, fake):
     assert old.stage_settings("solve") == NET.stage_settings("solve")
 
 
-def test_collect_refuses_another_seed_threshold(tmp_path, fake):
-    """A standalone collect of a folder seeded with the network's earlier
-    default (peak_th 8) is refused under today's (3), which would record
-    peakth 3 and judge the sources' evidence against it; the earlier
-    settings collect it."""
+def test_collect_refuses_another_seed_threshold(tmp_path: Path, fake: None) -> None:
+    """A standalone collect of a folder seeded with the network's earlier default is refused.
+
+    The earlier default is peak_th 8; the collect is refused under today's (3), which would
+    record peakth 3 and judge the sources' evidence against it; the earlier settings collect it.
+    """
     old = replace(NET, peak_th=8.0, min_source_event_rate=0.0)
     s = SiloSession.open(make_session(tmp_path / "s"))
     bdir = write_baselines(tmp_path / "s", tmp_path / "b")
@@ -860,11 +1058,12 @@ def test_collect_refuses_another_seed_threshold(tmp_path, fake):
         assert float(np.ravel(f["params/peakth"][()])[0]) == 8.0
 
 
-def test_collect_refuses_another_seed_acceptance(tmp_path, fake):
-    """A standalone collect of a plan seeded with the null threshold is
-    refused under the image threshold (whose evidence test would exempt
-    strong seeds that the null mode judges); its own settings collect
-    it."""
+def test_collect_refuses_another_seed_acceptance(tmp_path: Path, fake: None) -> None:
+    """A standalone collect of a plan seeded with the null threshold is refused.
+
+    It is refused under the image threshold (whose evidence test would exempt strong seeds that
+    the null mode judges); its own settings collect it.
+    """
     null = replace(NET, seed_acceptance="null_sd", localization_keep_null=True)
     assert null.evidence_judge_below is None
     s = SiloSession.open(make_session(tmp_path / "s"))
@@ -879,10 +1078,12 @@ def test_collect_refuses_another_seed_acceptance(tmp_path, fake):
     assert silo_collect.collect(s, null, EX, baseline_dir=bdir) is not None
 
 
-def test_unrecorded_network_localization_is_redone(tmp_path, fake):
-    """A localization file without the record of its baseline (made before
-    it was recorded) counts as the moving median's: with the network's
-    settings it is localized again, with MATLAB's it is kept."""
+def test_unrecorded_network_localization_is_redone(tmp_path: Path, fake: None) -> None:
+    """A localization file without the record of its baseline counts as the moving median's.
+
+    It was made before the baseline was recorded; with the network's settings it is localized
+    again, with MATLAB's it is kept.
+    """
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
     bdir = write_baselines(root, tmp_path / "b")
@@ -899,9 +1100,11 @@ def test_unrecorded_network_localization_is_redone(tmp_path, fake):
     assert silo.localize_jobs(m, MEDIAN) == []
 
 
-def test_summary_records_the_baseline_of_the_results_used(tmp_path, fake):
-    """The summary's network_baseline comes from the results files that
-    are assembled, not from earlier runs' files left in the folder."""
+def test_summary_records_the_baseline_of_the_results_used(tmp_path: Path, fake: None) -> None:
+    """The summary's network_baseline comes from the results files that are assembled.
+
+    It does not come from earlier runs' files left in the folder.
+    """
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
     bdir = write_baselines(root, tmp_path / "b")
@@ -910,7 +1113,7 @@ def test_summary_records_the_baseline_of_the_results_used(tmp_path, fake):
     silo.prepare(s, NET, EX, baseline_dir=bdir)
     for job in silo_solve.dispatch(s, NET, 3, EX):
         silo_solve.solve_job(job, execution=EX)
-    shard = sorted(s.results_dir.glob("*_s*.h5"))[0]
+    shard = min(s.results_dir.glob("*_s*.h5"))
     stem = shard.name.split("_s")[0]
     stale = s.results_dir / f"{stem}.h5"  # sorts before the shards
     assert not stale.exists()
@@ -926,9 +1129,8 @@ def test_summary_records_the_baseline_of_the_results_used(tmp_path, fake):
         assert json.loads(f.attrs["network_baseline"])[stem] == used
 
 
-def test_baseline_from_another_movie_is_refused(tmp_path, fake):
-    """A baseline file predicted from another movie than SILo reads (its
-    'source') is refused."""
+def test_baseline_from_another_movie_is_refused(tmp_path: Path, fake: None) -> None:
+    """A baseline file predicted from another movie than SILo reads (its 'source') is refused."""
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
     bdir = write_baselines(root, tmp_path / "b")
@@ -938,16 +1140,16 @@ def test_baseline_from_another_movie_is_refused(tmp_path, fake):
         silo.localize(s, NET, EX, baseline_dir=bdir)
 
 
-def test_collect_checks_baselines_without_movies(tmp_path, fake):
-    """A collect machine without the registered movies still checks the
-    results against the baseline files (named after the trial table's
-    movies): a replaced baseline leaves the results stale."""
+def test_collect_checks_baselines_without_movies(tmp_path: Path, fake: None) -> None:
+    """A collect machine without the registered movies still checks the results.
+
+    They are checked against the baseline files (named after the trial table's movies): a
+    replaced baseline leaves the results stale.
+    """
     root = tmp_path / "s"
     table = make_session(root)
     bdir = write_baselines(root, tmp_path / "b")
-    silo.run_silo(
-        table, NET, EX, seeds_file=seeds_file(tmp_path), baseline_dir=bdir
-    )
+    silo.run_silo(table, NET, EX, seeds_file=seeds_file(tmp_path), baseline_dir=bdir)
     for movie in (root / "motion_correction").glob("*_REGISTERED_*"):
         movie.unlink()
     s = SiloSession.open(table, inputs="collect")
@@ -960,9 +1162,13 @@ def test_collect_checks_baselines_without_movies(tmp_path, fake):
             silo_collect.collect(s, NET, EX, baseline_dir=bdir)
 
 
-def test_localize_predicts_for_extraction_too(tmp_path, fake, monkeypatch):
-    """silo-localize --f0-ckpt predicts whenever a stage uses the network's
-    baselines, also when localization alone uses the moving median."""
+def test_localize_predicts_for_extraction_too(
+    tmp_path: Path, fake: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """silo-localize --f0-ckpt predicts whenever a stage uses the network's baselines.
+
+    It predicts also when localization alone uses the moving median.
+    """
     table = make_session(tmp_path / "s")
     calls = []
     monkeypatch.setattr(
@@ -978,9 +1184,11 @@ def test_localize_predicts_for_extraction_too(tmp_path, fake, monkeypatch):
     assert len(calls) == 1
 
 
-def test_extraction_uses_the_localization_baseline(tmp_path, fake):
-    """Extraction refuses another baseline file than the trial was
-    localized with (stages given different folders)."""
+def test_extraction_uses_the_localization_baseline(tmp_path: Path, fake: None) -> None:
+    """Extraction refuses another baseline file than the trial was localized with.
+
+    Here the stages are given different folders.
+    """
     import shutil
 
     root = tmp_path / "s"
@@ -996,7 +1204,7 @@ def test_extraction_uses_the_localization_baseline(tmp_path, fake):
     assert len(silo.prepare(s, NET, EX, baseline_dir=a)) == 6
 
 
-def test_predict_units_may_be_a_generator(tmp_path, monkeypatch):
+def test_predict_units_may_be_a_generator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The trial-paths to predict may be given as a generator."""
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
@@ -1004,14 +1212,18 @@ def test_predict_units_may_be_a_generator(tmp_path, monkeypatch):
     (bdir / "E1T2DMD2_BASELINE-80Hz.h5").unlink()
     ckpt = tmp_path / "s6_test.pt"
     ckpt.write_bytes(b"weights")
-    monkeypatch.setattr(
-        silo_baseline.shutil, "which", lambda c: f"/bin/{Path(c).name}"
-    )
+    monkeypatch.setattr(silo_baseline.shutil, "which", lambda c: f"/bin/{Path(c).name}")
 
     rec_args = []
 
-    def fake_run(args, **kw):
-        """Write the one file asked for."""
+    def fake_run(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        """Write the one file asked for.
+
+        Returns
+        -------
+        subprocess.CompletedProcess[str]
+            A completed process with exit code 0.
+        """
         rec_args.append(args)
         src = bdir / "E1T1DMD1_BASELINE-80Hz.h5"
         dest = bdir / "E1T2DMD2_BASELINE-80Hz.h5"
@@ -1022,9 +1234,7 @@ def test_predict_units_may_be_a_generator(tmp_path, monkeypatch):
 
     monkeypatch.setattr(silo_baseline.subprocess, "run", fake_run)
     units = (u for u in [(0, 0), (1, 1)])
-    rec = silo_baseline.predict_baselines(
-        s, NET, bdir, ckpt, units, out_frames=512
-    )
+    rec = silo_baseline.predict_baselines(s, NET, bdir, ckpt, units, out_frames=512)
     assert rec["predicted"] == [[2, 2]]
     args = rec_args[-1]
     assert args[args.index("--out_frames") + 1] == "512"
@@ -1032,16 +1242,16 @@ def test_predict_units_may_be_a_generator(tmp_path, monkeypatch):
     assert _args("silo", "t.h5", "--f0-out-frames", "256").f0_out_frames == 256
 
 
-def test_summary_records_the_localization_baseline(tmp_path, fake):
-    """Localized with the network's baseline and extracted with MATLAB's
-    fit: the summary records the baseline that decided the seeds."""
+def test_summary_records_the_localization_baseline(tmp_path: Path, fake: None) -> None:
+    """Localized with the network's baseline and extracted with MATLAB's fit.
+
+    The summary records the baseline that decided the seeds.
+    """
     root = tmp_path / "s"
     table = make_session(root)
     bdir = write_baselines(root, tmp_path / "b")
     loc_only = replace(NET, baseline_mode="fit")
-    silo.run_silo(
-        table, loc_only, EX, seeds_file=seeds_file(tmp_path), baseline_dir=bdir
-    )
+    silo.run_silo(table, loc_only, EX, seeds_file=seeds_file(tmp_path), baseline_dir=bdir)
     s = SiloSession.open(table)
     with h5py.File(s.out_dir / "experiment_summary.h5", "r") as f:
         assert f.attrs["baseline_mode"] == "fit"
@@ -1053,10 +1263,12 @@ def test_summary_records_the_localization_baseline(tmp_path, fake):
     assert first["network"] == {"checkpoint": "ckpt/s6_test.pt", "step": 1700}
 
 
-def test_localized_again_after_the_plan(tmp_path, fake):
-    """Trials localized again (here with other baseline files) after their
-    plan was made: prepare and collect refuse the stale plan and results
-    instead of reading the new localization's peaks and baselines."""
+def test_localized_again_after_the_plan(tmp_path: Path, fake: None) -> None:
+    """Trials localized again after their plan was made (here with other baseline files).
+
+    Prepare and collect refuse the stale plan and results instead of reading the new
+    localization's peaks and baselines.
+    """
     import shutil
 
     root = tmp_path / "s"
@@ -1079,11 +1291,12 @@ def test_localized_again_after_the_plan(tmp_path, fake):
     assert len(silo.prepare(s, NET, EX, baseline_dir=b)) == 6
 
 
-def test_one_baseline_mode_per_run(tmp_path, fake):
-    """Containers prepared with the network's baseline are not solved with
-    MATLAB's fit (their hash covers a baseline the fit does not use, so
-    collect would take the results for stale); results name the baseline
-    only when the solver used it."""
+def test_one_baseline_mode_per_run(tmp_path: Path, fake: None) -> None:
+    """Containers prepared with the network's baseline are not solved with MATLAB's fit.
+
+    Their hash covers a baseline the fit does not use, so collect would take the results for
+    stale; results name the baseline only when the solver used it.
+    """
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
     bdir = write_baselines(root, tmp_path / "b")
@@ -1105,21 +1318,20 @@ def test_one_baseline_mode_per_run(tmp_path, fake):
     with h5py.File(s.results_file(0, 0), "r") as h:
         assert "network_baseline" in h.attrs
     c = read_container(s.container_file(0, 0), data=False)
-    attrs = silo_solve.results_attrs(
-        c, "c.h5", "h", (0, 1), 1, True, "r", fit, EX.solver_options()
-    )
+    attrs = silo_solve.results_attrs(c, "c.h5", "h", (0, 1), 1, True, "r", fit, EX.solver_options())
     assert "network_baseline" not in attrs
 
 
-def test_collect_checks_the_localization_baseline(tmp_path, fake):
-    """collect refuses settings whose localization baseline is not the one
-    the trials were localized with (the summary would mislabel them)."""
+def test_collect_checks_the_localization_baseline(tmp_path: Path, fake: None) -> None:
+    """``collect`` refuses settings with another localization baseline.
+
+    The baseline is not the one the trials were localized with (the summary would mislabel
+    them).
+    """
     root = tmp_path / "s"
     table = make_session(root)
     bdir = write_baselines(root, tmp_path / "b")
-    silo.run_silo(
-        table, NET, EX, seeds_file=seeds_file(tmp_path), baseline_dir=bdir
-    )
+    silo.run_silo(table, NET, EX, seeds_file=seeds_file(tmp_path), baseline_dir=bdir)
     s = SiloSession.open(table)
     median_loc = replace(
         NET,
@@ -1132,21 +1344,27 @@ def test_collect_checks_the_localization_baseline(tmp_path, fake):
         silo_collect.collect(s, median_loc, EX, baseline_dir=bdir)
 
 
-def test_one_checkpoint_per_run(tmp_path, monkeypatch):
-    """Baselines kept from an earlier prediction must have been made with
-    the given checkpoint (its SHA-256, not only its name)."""
+def test_one_checkpoint_per_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Baselines kept from an earlier prediction must have been made with the given checkpoint.
+
+    The checkpoint is identified by its SHA-256, not only its name.
+    """
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
     bdir = write_baselines(root, tmp_path / "b")
     (bdir / "E1T2DMD2_BASELINE-80Hz.h5").unlink()
     ckpt = tmp_path / "s6_test.pt"
     ckpt.write_bytes(b"weights")
-    monkeypatch.setattr(
-        silo_baseline.shutil, "which", lambda c: f"/bin/{Path(c).name}"
-    )
+    monkeypatch.setattr(silo_baseline.shutil, "which", lambda c: f"/bin/{Path(c).name}")
 
-    def fake_run(args, **kw):
-        """Write the one file asked for."""
+    def fake_run(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        """Write the one file asked for.
+
+        Returns
+        -------
+        subprocess.CompletedProcess[str]
+            A completed process with exit code 0.
+        """
         src = bdir / "E1T1DMD1_BASELINE-80Hz.h5"
         dest = bdir / "E1T2DMD2_BASELINE-80Hz.h5"
         dest.write_bytes(src.read_bytes())
@@ -1156,17 +1374,22 @@ def test_one_checkpoint_per_run(tmp_path, monkeypatch):
 
     monkeypatch.setattr(silo_baseline.subprocess, "run", fake_run)
     silo_baseline.predict_baselines(s, NET, bdir, ckpt)
-    assert (
-        silo_baseline.predict_baselines(s, NET, bdir, ckpt)["predicted"] == []
-    )
+    assert silo_baseline.predict_baselines(s, NET, bdir, ckpt)["predicted"] == []
     ckpt.write_bytes(b"retrained weights")  # same name, other model
     with pytest.raises(ValueError, match="another checkpoint"):
         silo_baseline.predict_baselines(s, NET, bdir, ckpt)
 
 
 def _copy_tree(src: Path, dest: Path) -> Path:
-    """A copy whose files have new modification times (as a data asset's
-    files carry their upload times)."""
+    """Copy a tree so that its files have new modification times.
+
+    A data asset's files carry their upload times.
+
+    Returns
+    -------
+    Path
+        The copy, dest.
+    """
     import shutil
 
     shutil.copytree(src, dest, copy_function=shutil.copyfile)
@@ -1177,11 +1400,14 @@ def _copy_tree(src: Path, dest: Path) -> Path:
     return dest
 
 
-def test_records_with_digests_identify_copied_files(tmp_path, monkeypatch):
-    """Records written with digests=True still identify the baseline,
-    movie and alignment files after they are copied elsewhere (another
-    modification time), and refuse a copy whose content changed; records
-    without digests refuse any copy, as before."""
+def test_records_with_digests_identify_copied_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Records written with digests=True still identify the baseline, movie and alignment files.
+
+    They do so after the files are copied elsewhere (another modification time), and refuse a
+    copy whose content changed; records without digests refuse any copy, as before.
+    """
     root = tmp_path / "s"
     s = SiloSession.open(make_session(root))
     for d in range(N_PATHS):  # movies with content, so that digests differ
@@ -1193,12 +1419,16 @@ def test_records_with_digests_identify_copied_files(tmp_path, monkeypatch):
     (bdir / f"{stem}_BASELINE-80Hz.h5").unlink()
     ckpt = tmp_path / "s6_test.pt"
     ckpt.write_bytes(b"weights")
-    monkeypatch.setattr(
-        silo_baseline.shutil, "which", lambda c: f"/bin/{Path(c).name}"
-    )
+    monkeypatch.setattr(silo_baseline.shutil, "which", lambda c: f"/bin/{Path(c).name}")
 
-    def fake_run(args, **kw):
-        """Write the file asked for."""
+    def fake_run(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        """Write the file asked for.
+
+        Returns
+        -------
+        subprocess.CompletedProcess[str]
+            A completed process with exit code 0.
+        """
         dest = bdir / f"{stem}_BASELINE-80Hz.h5"
         dest.write_bytes((bdir / "E1T1DMD1_BASELINE-80Hz.h5").read_bytes())
         with h5py.File(dest, "a") as f:
@@ -1249,15 +1479,15 @@ def test_records_with_digests_identify_copied_files(tmp_path, monkeypatch):
         old[k].pop("sha256")
     rec3.write_text(json.dumps(old))
     with pytest.raises(ValueError, match="does not describe"):
-        silo_baseline.check_baseline_record(
-            bdir3 / base.name, None, s.alignment(1, 1), NET
-        )
+        silo_baseline.check_baseline_record(bdir3 / base.name, None, s.alignment(1, 1), NET)
     assert not silo_baseline.same_file(None, base)
 
 
-def test_localize_trial_reads_network_sd_when_present(tmp_path):
-    """localize_trial uses /sd from *_BASELINE-80Hz.h5 when present and
-    localization_sd=True, falls back when absent, and honours False."""
+def test_localize_trial_reads_network_sd_when_present(tmp_path: Path) -> None:
+    """localize_trial uses /sd from *_BASELINE-80Hz.h5 when present and localization_sd=True.
+
+    It falls back when absent, and honours False.
+    """
     moco = tmp_path / "moco"
     moco.mkdir()
     bdir = tmp_path / "b"
@@ -1281,9 +1511,7 @@ def test_localize_trial_reads_network_sd_when_present(tmp_path):
 
     assert read_network_sd(bfile) is None
     lp_on = SiloParams(baseline_source="network").localization_params(80.0)
-    lp_off = SiloParams(
-        baseline_source="network", localization_sd=False
-    ).localization_params(80.0)
+    lp_off = SiloParams(baseline_source="network", localization_sd=False).localization_params(80.0)
     loc_no_sd, _ = trial_mod.localize_trial(
         moco, fn, 1, replace(lp_on, null="none"), baseline_dir=bdir
     )
@@ -1311,11 +1539,12 @@ def test_localize_trial_reads_network_sd_when_present(tmp_path):
     assert p_off.to_matlab(2, 80.0)["localizationSd"] == np.bool_(False)
 
 
-def test_solver_sd_is_off_by_default():
-    """The solver keeps its own variance model unless solver_sd is set:
-    the default leaves the prepare stage's settings and the saved params
-    as they were before the option existed, and switching it on is
-    recorded in both."""
+def test_solver_sd_is_off_by_default() -> None:
+    """The solver keeps its own variance model unless solver_sd is set.
+
+    The default leaves the prepare stage's settings and the saved params as they were before the
+    option existed, and switching it on is recorded in both.
+    """
     p = SiloParams(baseline_source="network")
     assert p.solver_sd is False
     assert "solver_sd" not in p.stage_settings("prepare")
@@ -1331,6 +1560,4 @@ def test_solver_sd_is_off_by_default():
     assert settings["discard_initial_s"] == on.discard_initial_s
     assert on.to_matlab(2, 80.0)["solverSd"] == np.bool_(True)
     # with MATLAB's baseline fit the option changes nothing
-    assert "solver_sd" not in SiloParams(solver_sd=True).stage_settings(
-        "prepare"
-    )
+    assert "solver_sd" not in SiloParams(solver_sd=True).stage_settings("prepare")

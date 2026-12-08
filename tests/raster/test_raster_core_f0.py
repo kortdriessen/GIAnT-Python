@@ -1,14 +1,19 @@
-"""Tests of each source's core baseline (``f0_core``, GIAnT-Python#50): the
-core and its baseline, their independence of the footprint's support, the
-solver's output, results files, assembly and the summaries."""
+"""Test each source's core baseline (f0_core, GIAnT-Python#50).
 
+The tests cover the core and its baseline, their independence of the footprint's support, the
+solver's output, results files, assembly and the summaries.
+"""
+
+from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
 
 from giant_python.extraction.raster.results import (
+    TrialOutcome,
     TrialRecord,
     _same,
     read_results,
@@ -18,6 +23,7 @@ from giant_python.extraction.raster.results import (
 )
 from giant_python.extraction.raster.solver import (
     SolverOptions,
+    SubproblemResult,
     assemble_results,
     solve_subproblem,
 )
@@ -31,26 +37,49 @@ from giant_python.extraction.raster.summary import PathResult, write_summaries
 from giant_python.io.experiment_summary import read_summary, write_summary
 from giant_python.models.params import SiloParams
 
-from .test_raster_solver import PARAMS, _placed, _result
-from .test_raster_solver import fixture  # noqa: F401 (a pytest fixture)
-from .test_raster_summary import C, FRAMES, N_TRIALS, alignment, make_plan
+from .test_raster_solver import (
+    PARAMS,
+    SubproblemFixture,
+    _placed,
+    _result,
+    fixture,  # noqa: F401 (a pytest fixture)
+)
+from .test_raster_summary import FRAMES, N_TRIALS, C, alignment, make_plan
 from .test_raster_summary import outcome as summary_outcome
 
 
-def _grid(n=9):
-    """Rows and columns of an n x n crop, in column-major order."""
+def _grid(n: int = 9) -> tuple[np.ndarray, np.ndarray]:
+    """Return the rows and columns of an n x n crop, in column-major order.
+
+    Returns
+    -------
+    rows : np.ndarray
+        Row index of each pixel.
+    cols : np.ndarray
+        Column index of each pixel.
+    """
     return sel_coords(np.ones((n, n), bool))
 
 
-def _gaussian(rows, cols, centre, sigma):
-    """A Gaussian profile (peak 1) at the pixels."""
+def _gaussian(
+    rows: np.ndarray, cols: np.ndarray, centre: tuple[float, float], sigma: float
+) -> np.ndarray:
+    """Return a Gaussian profile (peak 1) at the pixels.
+
+    Returns
+    -------
+    np.ndarray
+        The profile's value at each pixel.
+    """
     d2 = (rows - centre[0]) ** 2 + (cols - centre[1]) ** 2
     return np.exp(-d2 / (2 * sigma**2))
 
 
-def test_core_is_the_3x3_around_the_peak():
-    """The core is the 3 x 3 around each footprint's peak pixel, cut by the
-    crop's edge; half 0 is the peak alone; a footprint of zeros has none."""
+def test_core_is_the_3x3_around_the_peak() -> None:
+    """The core is the 3 x 3 around each footprint's peak pixel.
+
+    It is cut by the crop's edge; half 0 is the peak alone; a footprint of zeros has none.
+    """
     rows, cols = _grid(5)
     h = np.zeros((25, 3))
     h[:, 0] = _gaussian(rows, cols, (2, 2), 1.0)
@@ -68,10 +97,12 @@ def test_core_is_the_3x3_around_the_peak():
         core_mask(h, rows, cols, half=-1)
 
 
-def test_core_baseline_values():
-    """The baseline summed over the core over the footprint's share in it,
-    per frame; at half 0 the peak pixel's baseline over its weight; NaN for
-    a source without a footprint."""
+def test_core_baseline_values() -> None:
+    """The baseline summed over the core over the footprint's share in it.
+
+    It is per frame; at half 0 the peak pixel's baseline over its weight; NaN for
+    a source without a footprint.
+    """
     rows, cols = _grid(5)
     rng = np.random.default_rng(0)
     h = np.zeros((25, 2))
@@ -83,16 +114,16 @@ def test_core_baseline_values():
     np.testing.assert_allclose(got[0], b[m].sum(0) / h[m, 0].sum())
     assert np.isnan(got[1]).all()
     pk = (rows == 2) & (cols == 1)
-    np.testing.assert_allclose(
-        source_core_f0(h, b, rows, cols, half=0)[0], b[pk][0] / h[pk, 0]
-    )
+    np.testing.assert_allclose(source_core_f0(h, b, rows, cols, half=0)[0], b[pk][0] / h[pk, 0])
 
 
-def test_core_dff_does_not_depend_on_the_support():
-    """A source whose activity has a known profile, fitted with footprints
-    of that profile cut to supports of different size: the least-squares dF
+def test_core_dff_does_not_depend_on_the_support() -> None:
+    """A source whose activity has a known profile is fitted with footprints of that profile.
+
+    The footprints are cut to supports of different size: the least-squares dF
     over the core baseline is the same for every support (the core's dF/F),
-    while dF over the footprint-weighted F0 falls as the footprint widens."""
+    while dF over the footprint-weighted F0 falls as the footprint widens.
+    """
     n = 15
     rows, cols = _grid(n)
     p = _gaussian(rows, cols, (7, 7), 1.6)  # the activity's profile
@@ -114,9 +145,8 @@ def test_core_dff_does_not_depend_on_the_support():
     assert np.all(np.diff(weighted[:, 2]) < 0)  # wider: lower
 
 
-def test_solver_returns_the_core_baseline(fixture):  # noqa: F811
-    """The solver's core baseline is that of its final footprints and
-    baseline, per channel."""
+def test_solver_returns_the_core_baseline(fixture: SubproblemFixture) -> None:  # noqa: F811
+    """The solver's core baseline is that of its final footprints and baseline, per channel."""
     sub, _ = fixture
     r = solve_subproblem(sub, PARAMS, SolverOptions(keep_baseline=True))
     n_ch, n_src, n_t = r.f0.shape
@@ -132,13 +162,25 @@ def test_solver_returns_the_core_baseline(fixture):  # noqa: F811
     assert (np.nanmedian(r.f0_core[0], 1) < np.nanmedian(r.f0[0], 1)).all()
 
 
-def _with_core(result, value):
-    """``result`` with a core baseline filled with ``value``."""
+def _with_core(result: SubproblemResult, value: float) -> SubproblemResult:
+    """Return result with a core baseline filled with value.
+
+    Returns
+    -------
+    SubproblemResult
+        A copy of the result with the core baseline set.
+    """
     return replace(result, f0_core=np.full(result.f0.shape, float(value)))
 
 
-def _record(n_t=6):
-    """A trial record of ``n_t`` frames."""
+def _record(n_t: int = 6) -> TrialRecord:
+    """Return a trial record of n_t frames.
+
+    Returns
+    -------
+    TrialRecord
+        The record.
+    """
     return TrialRecord(
         frame_lines=np.arange(n_t) + 1,
         discard=np.zeros(n_t, bool),
@@ -148,9 +190,11 @@ def _record(n_t=6):
     )
 
 
-def test_assembly_places_the_core_baseline():
-    """Core baselines go to their sources in movie units; without one in
-    every subproblem the trial has none; a wrong shape is refused."""
+def test_assembly_places_the_core_baseline() -> None:
+    """Core baselines go to their sources in movie units.
+
+    Without one in every subproblem the trial has none; a wrong shape is refused.
+    """
     subs = [_placed([0, 1, 4], [2], 6), _placed([2, 3], [0, 3], 6)]
     a = _with_core(_result(3, 1, 6, 1.0), 7.0)
     b = _with_core(_result(2, 2, 6, 2.0), 9.0)
@@ -159,35 +203,39 @@ def test_assembly_places_the_core_baseline():
     np.testing.assert_allclose(t.f0_core[:, 2], 25.0 * 7.0)
     np.testing.assert_allclose(t.f0_core[:, [0, 3]], 25.0 * 9.0)
     assert np.isnan(t.f0_core[:, [1, 4]]).all()
-    t2 = assemble_results(
-        subs, [a, _result(2, 2, 6, 2.0)], 5, 5, photon_scale=25.0
-    )
+    t2 = assemble_results(subs, [a, _result(2, 2, 6, 2.0)], 5, 5, photon_scale=25.0)
     assert t2.f0_core is None
     bad = replace(b, f0_core=np.ones((2, 2, 5)))
     with pytest.raises(ValueError, match="f0_core"):
         assemble_results(subs, [a, bad], 5, 5, photon_scale=25.0)
 
 
-def test_results_files_keep_the_core_baseline(tmp_path):
-    """The core baseline goes into the results file and back, reaches the
-    trial's activity, and the trial's sizes say whether it is there; a
-    result without one (older files) reads back without one."""
+def test_results_files_keep_the_core_baseline(tmp_path: Path) -> None:
+    """The core baseline goes into the results file and back, reaches the trial's activity.
+
+    The trial's sizes say whether it is there; a
+    result without one (older files) reads back without one.
+    """
     a = _with_core(_result(3, 1, 6, 1.0), 4.0)
     b = _result(3, 1, 6, 1.0)
-    attrs = dict(
-        n_subproblems=1,
-        n_pixels=3,
-        n_sources=1,
-        photon_scale=2.0,
-        container="c",
-        container_hash="h",
-    )
+    attrs = {
+        "n_subproblems": 1,
+        "n_pixels": 3,
+        "n_sources": 1,
+        "photon_scale": 2.0,
+        "container": "c",
+        "container_hash": "h",
+    }
     pa = write_results(
-        tmp_path / "a.h5", _record(), {0: (np.arange(3), np.array([0]), a)},
+        tmp_path / "a.h5",
+        _record(),
+        {0: (np.arange(3), np.array([0]), a)},
         attrs,
     )
     pb = write_results(
-        tmp_path / "b.h5", _record(), {0: (np.arange(3), np.array([0]), b)},
+        tmp_path / "b.h5",
+        _record(),
+        {0: (np.arange(3), np.array([0]), b)},
         attrs,
     )
     back = read_results(pa).results[0]
@@ -205,15 +253,27 @@ def test_results_files_keep_the_core_baseline(tmp_path):
     assert trial_outcome([read_results(pb)], PARAMS).activity.f0_core is None
 
 
-def _core_outcome(t, n_px):
-    """The summary tests' trial outcome with a core baseline: F0 + 0.5."""
+def _core_outcome(t: int, n_px: int) -> TrialOutcome:
+    """Return the summary tests' trial outcome with a core baseline: F0 + 0.5.
+
+    Returns
+    -------
+    TrialOutcome
+        The trial outcome, with its activity's core baseline set.
+    """
     out = summary_outcome(t, n_px)
     out.activity.f0_core = out.activity.f0 + 0.5
     return out
 
 
-def _path(trials):
-    """A path result of the summary tests' plan with the given trials."""
+def _path(trials: list[tuple[int, Callable[[int, int], TrialOutcome]]]) -> PathResult:
+    """Return a path result of the summary tests' plan with the given trials.
+
+    Returns
+    -------
+    PathResult
+        The path result.
+    """
     plan = make_plan()
     return PathResult(
         plan=plan,
@@ -222,10 +282,12 @@ def _path(trials):
     )
 
 
-def test_summaries_hold_the_core_baseline(tmp_path):
-    """``sources/temporal/F0_core`` beside ``F0``, in the same layout; NaN in
-    a trial whose results have none; read and written by the summary
-    codec; absent when no trial has one."""
+def test_summaries_hold_the_core_baseline(tmp_path: Path) -> None:
+    """``sources/temporal/F0_core`` is beside F0, in the same layout.
+
+    It is NaN in a trial whose results have none; read and written by the summary
+    codec; absent when no trial has one.
+    """
     params = SiloParams().to_matlab(C, 80.0)
     exp, per = tmp_path / "e.h5", tmp_path / "p.h5"
     result = _path([(1, _core_outcome), (2, summary_outcome)])

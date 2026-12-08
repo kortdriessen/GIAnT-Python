@@ -1,9 +1,9 @@
 """Register every trial of a SLAP2 raster trial table (MultiRoiRegistration).
 
-Outputs go to ``<savedr>/motion_correction`` with GIAnT-MATLAB's names, and
-the registration fields of the trial table's ``motion_correction`` group are
-replaced in place (other groups and other ``motion_correction`` entries are
-kept), as ``MultiRoiRegistration.m`` does. The table must be MATLAB-written
+Outputs go to <savedr>/motion_correction with GIAnT-MATLAB's names, and
+the registration fields of the trial table's motion_correction group are
+replaced in place (other groups and other motion_correction entries are
+kept), as MultiRoiRegistration.m does. The table must be MATLAB-written
 (column-major).
 
 A request is validated before anything is written: the table's layout, the
@@ -11,8 +11,8 @@ device, and every recording that will be registered. A rejected request
 leaves the outputs and the table as they were.
 
 Cells of a ragged table without a recording (empty filename) are skipped:
-their output names stay empty and they are marked ``registration_failed``,
-as SILo's ``verifyFiles`` treats missing trials. (MATLAB's
+their output names stay empty and they are marked registration_failed,
+as SILo's verifyFiles treats missing trials. (MATLAB's
 MultiRoiRegistration does not skip them; their missing data file aborts the
 whole run.)
 """
@@ -24,10 +24,10 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Union
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 
 from ..io.hdf5 import write_matlab_value
 from ..io.trial_table import read_trial_table
@@ -44,12 +44,18 @@ log = logging.getLogger(__name__)
 
 
 def _now() -> str:
-    """Local time as MATLAB's ``yyyy-MM-dd'T'HH:mm:ss.SSSZZZZZ``."""
+    """Local time as MATLAB's yyyy-MM-dd'T'HH:mm:ss.SSSZZZZZ.
+
+    Returns
+    -------
+    str
+        The current local time, ISO 8601 with millisecond precision.
+    """
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
-def recorded_cells(filenames) -> np.ndarray:
-    """Which cells of a trial table's ``filename`` grid name a recording.
+def recorded_cells(filenames: npt.ArrayLike) -> np.ndarray:
+    """Which cells of a trial table's filename grid name a recording.
 
     Parameters
     ----------
@@ -62,8 +68,14 @@ def recorded_cells(filenames) -> np.ndarray:
         Same shape (rank two).
     """
 
-    def named(x) -> bool:
-        """Whether a cell holds a filename."""
+    def named(x: object) -> bool:
+        """Whether a cell holds a filename.
+
+        Returns
+        -------
+        bool
+            True if the cell is neither None nor NaN nor blank.
+        """
         if x is None or (isinstance(x, float) and np.isnan(x)):
             return False
         return bool(str(x).strip())
@@ -84,13 +96,13 @@ def output_names(
     trial, dmd : int
         One-based trial and DMD indices.
     params : MultiRoiRegistrationParams
-        Selects ``.tif`` or ``.h5`` and the rate in the name.
+        Selects .tif or .h5 and the rate in the name.
 
     Returns
     -------
     tuple of str
-        ``E<epoch>T<trial>DMD<dmd>_REGISTERED_DOWNSAMPLED-<hz>Hz.tif`` (or
-        ``.h5``) and ``E<epoch>T<trial>DMD<dmd>_ALIGNMENTDATA.h5``.
+        E<epoch>T<trial>DMD<dmd>_REGISTERED_DOWNSAMPLED-<hz>Hz.tif (or
+        .h5) and E<epoch>T<trial>DMD<dmd>_ALIGNMENTDATA.h5.
     """
     stem = f"E{int(round(epoch))}T{trial}DMD{dmd}"
     ext = ".tif" if params.save_tif else ".h5"
@@ -110,17 +122,15 @@ GPU_JOB_THREADS = 4
 GPU_MEMORY_SHARE = 0.85
 
 
-def job_workers(
-    device_type: str, execution: ExecutionOptions, n_jobs: int, n_cpu: int
-) -> tuple:
-    """Processes to register trials in, and the CPU threads of each.
+def job_workers(device_type: str, execution: ExecutionOptions, n_jobs: int, n_cpu: int) -> tuple:
+    """Return the processes to register trials in, and the CPU threads of each.
 
     Parameters
     ----------
     device_type : str
-        ``'cpu'`` or ``'cuda'``.
+        'cpu' or 'cuda'.
     execution : ExecutionOptions
-        ``max_workers`` (CPU) and ``gpu_workers`` (CUDA).
+        max_workers (CPU) and gpu_workers (CUDA).
     n_jobs : int
         Trials to register.
     n_cpu : int
@@ -129,7 +139,7 @@ def job_workers(
     Returns
     -------
     workers : int
-        At least 1, at most ``n_jobs``.
+        At least 1, at most n_jobs.
     threads : int or None
         None for one process (torch's default).
     """
@@ -145,10 +155,16 @@ def job_workers(
 def _register_job(job: dict) -> dict:
     """Register one trial; failures are logged and reported, not raised.
 
-    With ``gpu_fraction`` (several processes on one CUDA device) the
+    With gpu_fraction (several processes on one CUDA device) the
     process keeps to that share of the device's memory, so that the memory
     torch holds back for reuse in one process is not missing in another,
     and gives back what it holds when the trial is done.
+
+    Returns
+    -------
+    dict
+        failed: the trial's registration_failed; error: the
+        repr of the exception that was raised, or None.
     """
     import torch
 
@@ -182,12 +198,18 @@ def _register_job(job: dict) -> dict:
 
 
 def _retry_alone(jobs: list, results: list) -> list:
-    """Register again, one at a time, the trials that lacked device memory
-    while several shared the device.
+    """Register again, one at a time, the trials that lacked device memory.
 
-    Those are the trials whose registration raised an out-of-memory error
-    and the registered trials without the statistics file they were to get
+    These lacked memory while several trials shared the device. Those are
+    the trials whose registration raised an out-of-memory error and the
+    registered trials without the statistics file they were to get
     (registration skips the statistics when computing them fails).
+
+    Returns
+    -------
+    list
+        The outcome of each job: the earlier outcome, or that of the
+        registration done again.
     """
     from ..registration.stats.io import stats_path
 
@@ -196,23 +218,18 @@ def _retry_alone(jobs: list, results: list) -> list:
         if res["error"] is not None:
             again = "out of memory" in res["error"].lower()
         else:
-            again = (
-                bool(job.get("stats"))
-                and not stats_path(job["movie"]).is_file()
-            )
+            again = bool(job.get("stats")) and not stats_path(job["movie"]).is_file()
         if again:
             log.info("registering %s again, alone", Path(job["dat"]).name)
-            out[i] = _register_job(
-                {**job, "threads": None, "gpu_fraction": None}
-            )
+            out[i] = _register_job({**job, "threads": None, "gpu_fraction": None})
     return out
 
 
-def _reusable(movie: Path, adata: Path, settings: dict) -> Optional[bool]:
+def _reusable(movie: Path, adata: Path, settings: dict) -> bool | None:
     """Whether a trial's existing outputs can be kept, and their status.
 
     Outputs are kept only if their alignment file records the requested
-    settings, so that ``align_params`` describes every output in the
+    settings, so that align_params describes every output in the
     table. Outputs made with other settings, or that do not record theirs
     (e.g. MATLAB's), are registered again.
 
@@ -227,7 +244,7 @@ def _reusable(movie: Path, adata: Path, settings: dict) -> Optional[bool]:
     Returns
     -------
     bool or None
-        The alignment file's ``registrationFailed`` if the outputs can be
+        The alignment file's registrationFailed if the outputs can be
         kept; otherwise None (register the trial again).
     """
     from ..registration.outputs import SETTINGS_ATTR
@@ -251,7 +268,13 @@ def _reusable(movie: Path, adata: Path, settings: dict) -> Optional[bool]:
     return failed
 
 
-def _record(results, where, failed, fn_reg, fn_adata) -> None:
+def _record(
+    results: list,
+    where: list,
+    failed: np.ndarray,
+    fn_reg: np.ndarray,
+    fn_adata: np.ndarray,
+) -> None:
     """Enter each job's outcome in the trial table's grids.
 
     A trial whose registration raised published nothing; files left from
@@ -265,18 +288,27 @@ def _record(results, where, failed, fn_reg, fn_adata) -> None:
 
 
 def _check_column_major(f: h5py.File) -> None:
-    """Reject trial tables that are not MATLAB-written (column-major)."""
+    """Reject trial tables that are not MATLAB-written (column-major).
+
+    Raises
+    ------
+    ValueError
+        If the table is row-major.
+    """
     flag = f.get("row_major")
     if flag is not None and int(np.asarray(flag[()]).ravel()[0]) != 0:
-        raise ValueError(
-            "only MATLAB-written (column-major) trial tables can be updated"
-        )
+        raise ValueError("only MATLAB-written (column-major) trial tables can be updated")
 
 
 def _check_recordings(jobs: list) -> None:
     """Reject the request if a recording to register is not supported.
 
     Each data file is checked once, before anything is written.
+
+    Raises
+    ------
+    ValueError
+        If a recording is not supported or cannot be read.
     """
     from ..registration.multiroi import check_recording
 
@@ -289,8 +321,7 @@ def _check_recordings(jobs: list) -> None:
     if problems:
         listed = "; ".join(f"{p.name}: {e}" for p, e in problems.items())
         raise ValueError(
-            f"{len(problems)} recording(s) cannot be registered, so nothing "
-            f"was written: {listed}"
+            f"{len(problems)} recording(s) cannot be registered, so nothing was written: {listed}"
         )
 
 
@@ -317,10 +348,8 @@ def _stage(grp: h5py.Group, fields: dict) -> dict:
     return staged
 
 
-def _update_trial_table(
-    path: Path, fields: dict, group: str = "motion_correction"
-) -> None:
-    """Replace ``fields`` in one of the table's groups.
+def _update_trial_table(path: Path, fields: dict, group: str = "motion_correction") -> None:
+    """Replace fields in one of the table's groups.
 
     Other entries of the group (and their attributes) are left as they
     are. Every new value is first written under a staged name; old values
@@ -339,35 +368,35 @@ def _update_trial_table(
 
 
 def register_multiroi(
-    trial_table: Union[str, Path],
+    trial_table: str | Path,
     params: RegistrationParamsInput = None,
     *,
     execution: ExecutionInput = None,
     stats: bool = True,
 ) -> dict:
-    """Register all trials of a trial table (``MultiRoiRegistration``).
+    """Register all trials of a trial table (MultiRoiRegistration).
 
     Parameters
     ----------
     trial_table : str or Path
-        A MATLAB-written ``trial_table.h5``; it is updated in place.
+        A MATLAB-written trial_table.h5; it is updated in place.
     params : MultiRoiRegistrationParams, dict or None
         Scientific settings.
     execution : ExecutionOptions, dict or None
-        ``device`` selects CPU or CUDA. On the CPU, up to ``max_workers``
-        trials run in parallel processes; on CUDA, ``gpu_workers`` (one at
-        a time by default). ``max_trials`` is ignored.
+        device selects CPU or CUDA. On the CPU, up to max_workers
+        trials run in parallel processes; on CUDA, gpu_workers (one at
+        a time by default). max_trials is ignored.
     stats : bool
         Also write each registered trial's summary statistics
-        (``<stem>_REGSTATS-<hz>Hz.h5`` next to its movie, see
+        (<stem>_REGSTATS-<hz>Hz.h5 next to its movie, see
         :mod:`giant_python.registration.stats`). Trials whose outputs are
-        kept are not changed; ``giant reg-stats`` adds their statistics.
+        kept are not changed; giant reg-stats adds their statistics.
 
     Returns
     -------
     dict
-        The ``motion_correction`` fields written: ``fn_reg_ds``,
-        ``fn_adata``, ``registration_failed`` and ``align_params``. Trials
+        The motion_correction fields written: fn_reg_ds,
+        fn_adata, registration_failed and align_params. Trials
         whose registration raised, and cells without a recording, are
         failed and have empty filenames.
 
@@ -375,7 +404,7 @@ def register_multiroi(
     ------
     ValueError
         Before anything is written, for a row-major trial table, one
-        without ``slap2_info``, an unavailable device, or a recording to
+        without slap2_info, an unavailable device, or a recording to
         register that is not supported (or cannot be read).
     """
     from ..registration.multiroi import resolve_device
@@ -392,12 +421,8 @@ def register_multiroi(
     files = np.atleast_2d(np.asarray(tt.filename, dtype=object))
     n_dmd, n_trials = files.shape
     epoch = np.asarray(tt.epoch, dtype=float).reshape(n_dmd, n_trials)
-    first = np.asarray(tt.slap2_info.first_line, dtype=float).reshape(
-        n_dmd, n_trials
-    )
-    last = np.asarray(tt.slap2_info.last_line, dtype=float).reshape(
-        n_dmd, n_trials
-    )
+    first = np.asarray(tt.slap2_info.first_line, dtype=float).reshape(n_dmd, n_trials)
+    last = np.asarray(tt.slap2_info.last_line, dtype=float).reshape(n_dmd, n_trials)
     moco = Path(tt.savedr) / "motion_correction"
     device = resolve_device(execution.device)
     settings = settings_record(params)
@@ -418,27 +443,23 @@ def register_multiroi(
                     log.info("%s is already registered; skipping", adata)
                     failed[d, t] = saved  # as recorded when registered
                     continue
-            jobs.append(
-                {
-                    "dat": Path(tt.datadr) / str(files[d, t]),
-                    # fractional for continuous recordings; MATLAB keeps
-                    # them unrounded (ceil(first:dt:last))
-                    "first": float(first[d, t]),
-                    "last": float(last[d, t]),
-                    "movie": moco / movie,
-                    "adata": moco / adata,
-                    "params": params,
-                    "device": str(device),
-                    "threads": None,
-                    "stats": bool(stats),
-                }
-            )
+            jobs.append({
+                "dat": Path(tt.datadr) / str(files[d, t]),
+                # fractional for continuous recordings; MATLAB keeps
+                # them unrounded (ceil(first:dt:last))
+                "first": float(first[d, t]),
+                "last": float(last[d, t]),
+                "movie": moco / movie,
+                "adata": moco / adata,
+                "params": params,
+                "device": str(device),
+                "threads": None,
+                "stats": bool(stats),
+            })
             where.append((d, t))
     _check_recordings(jobs)
     moco.mkdir(parents=True, exist_ok=True)
-    workers, threads = job_workers(
-        device.type, execution, len(jobs), os.cpu_count() or 1
-    )
+    workers, threads = job_workers(device.type, execution, len(jobs), os.cpu_count() or 1)
     shared = device.type == "cuda" and workers > 1
     for job in jobs:
         job["threads"] = threads

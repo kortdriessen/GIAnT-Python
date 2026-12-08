@@ -6,6 +6,7 @@ data files. Pay special attention to 0- vs 1-based indices and array
 transposition when porting from MATLAB.
 """
 
+from collections.abc import Callable
 from importlib import import_module
 from typing import TYPE_CHECKING
 
@@ -34,8 +35,20 @@ _SCHEMA_EXPORTS = {
 }
 
 
-def __getattr__(name):
-    """Load model codecs lazily, avoiding schema/model import cycles."""
+def __getattr__(name: str) -> Callable[..., object]:
+    """Load model codecs lazily, avoiding schema/model import cycles.
+
+    Returns
+    -------
+    Callable[..., object]
+        The codec function named name, imported from its submodule and cached in the
+        module namespace.
+
+    Raises
+    ------
+    AttributeError
+        If name is not one of the lazily exported codecs.
+    """
     if name not in _SCHEMA_EXPORTS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = getattr(import_module(_SCHEMA_EXPORTS[name], __name__), name)

@@ -1,5 +1,9 @@
-"""Tests of reading SILo's annotations.h5 and moving ROIs to the consensus
-frame (loadAnnotationsH5, roisToConsensusFrame, shiftRoiData)."""
+"""Tests of reading SILo's annotations.h5 and moving ROIs to the consensus frame.
+
+MATLAB functions: loadAnnotationsH5, roisToConsensusFrame, shiftRoiData.
+"""
+
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -19,30 +23,34 @@ from giant_python.extraction.raster.annotations import (
 SHAPE = (12, 16)  # MATLAB rows x cols of the annotation image
 
 
-def _text(f, path, value):
-    """A string as MATLAB's saveAnnotationsH5 writes it (uint16 codes)."""
-    f.create_dataset(
-        path, data=np.array([[ord(c)] for c in value], dtype=np.uint16)
-    )
+def _text(f: h5py.File, path: str, value: str) -> None:
+    """Write a string as MATLAB's saveAnnotationsH5 writes it (uint16 codes)."""
+    f.create_dataset(path, data=np.array([[ord(c)] for c in value], dtype=np.uint16))
 
 
-def _matlab(f, path, value):
-    """A numeric array as MATLAB's h5write stores it (dimensions
-    reversed)."""
+def _matlab(f: h5py.File, path: str, value: np.ndarray) -> None:
+    """Write a numeric array as MATLAB's h5write stores it (dimensions reversed)."""
     f.create_dataset(path, data=np.ascontiguousarray(np.asarray(value).T))
 
 
-def write_annotations(path, zero_indexed=True):
-    """A file with two paths in MATLAB's layout; returns the masks."""
+def write_annotations(path: Path, zero_indexed: bool | None = True) -> list[np.ndarray]:
+    """Write a file with two paths in MATLAB's layout and return the masks.
+
+    Returns
+    -------
+    list[np.ndarray]
+        The boolean ROI masks written to the first path, in ROI order.
+    """
     masks = []
     with h5py.File(path, "w") as f:
         _matlab(f, "row_major", np.uint8([[0]]))
         if zero_indexed is not None:
             _matlab(f, "coords_zero_indexed", np.uint8([[int(zero_indexed)]]))
             _matlab(f, "schema_version", np.uint32([[2]]))
-        for d, (label, fn) in enumerate(
-            [("Soma 1", "E1T2DMD1_REGISTERED_DOWNSAMPLED-80Hz"), ("spine", "")]
-        ):
+        for d, (label, fn) in enumerate([
+            ("Soma 1", "E1T2DMD1_REGISTERED_DOWNSAMPLED-80Hz"),
+            ("spine", ""),
+        ]):
             root = f"Path{d + 1}"
             _text(f, f"{root}/dr", "C:\\data\\moco")
             if fn:
@@ -70,7 +78,7 @@ def write_annotations(path, zero_indexed=True):
 
 
 @pytest.mark.parametrize("zero_indexed", [True, False])
-def test_read_annotations(tmp_path, zero_indexed):
+def test_read_annotations(tmp_path: Path, zero_indexed: bool) -> None:
     """Strings, masks (MATLAB orientation) and geometry are read back."""
     path = tmp_path / "annotations.h5"
     masks = write_annotations(path, zero_indexed)
@@ -90,7 +98,7 @@ def test_read_annotations(tmp_path, zero_indexed):
     assert [a.path for a in paths] == [1, 2]
 
 
-def test_annotation_trial():
+def test_annotation_trial() -> None:
     """The annotation's file is matched with or without its extension."""
     fns = ["E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz.tif", "E1T2DMD1_X.h5"]
     assert annotation_trial("E1T1DMD1_REGISTERED_DOWNSAMPLED-80Hz", fns) == 0
@@ -100,9 +108,11 @@ def test_annotation_trial():
     assert annotation_trial("", fns) is None
 
 
-def test_rois_to_consensus_shift(tmp_path):
-    """Masks move by minus the trial's rounded shift, geometry exactly; a
-    trial that is not known or not aligned leaves them in place."""
+def test_rois_to_consensus_shift(tmp_path: Path) -> None:
+    """Masks move by minus the trial's rounded shift, geometry exactly.
+
+    A trial that is not known or not aligned leaves them in place.
+    """
     path = tmp_path / "annotations.h5"
     masks = write_annotations(path)
     ann = read_annotations(path)[0]
@@ -125,9 +135,11 @@ def test_rois_to_consensus_shift(tmp_path):
         rois_to_consensus(ann, ["a.tif", "b.tif"], warp, shape)
 
 
-def test_soma_mask_and_session(tmp_path):
-    """Soma masks are the union of the ROIs labelled SOMA; a session
-    without a file has no annotations."""
+def test_soma_mask_and_session(tmp_path: Path) -> None:
+    """Soma masks are the union of the ROIs labelled SOMA.
+
+    A session without a file has no annotations.
+    """
     rois = [
         UserRoi("soma", "polygon", np.eye(4, dtype=bool)),
         UserRoi("Spine", "circle", np.ones((4, 4), bool)),
@@ -147,7 +159,7 @@ def test_soma_mask_and_session(tmp_path):
     assert got[0] is None and got[1].path == 2 and got[2].path == 3
 
 
-def test_text_is_utf16(tmp_path):
+def test_text_is_utf16(tmp_path: Path) -> None:
     """MATLAB stores text as UTF-16 code units, surrogate pairs included."""
     label = "soma é😀"
     codes = np.frombuffer(label.encode("utf-16-le"), dtype="<u2")

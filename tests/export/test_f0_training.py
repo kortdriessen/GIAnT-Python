@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
@@ -17,14 +18,33 @@ N80 = 600
 
 
 @pytest.fixture(scope="module", params=["rigid", "patchwise"])
-def session(request, tmp_path_factory):
-    """A synthetic session (rigid or patchwise maps) of 600 frames."""
+def session(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """Build a synthetic session (rigid or patchwise maps) of 600 frames.
+
+    Returns
+    -------
+    dict[str, Any]
+        The session written by write_session: its run, motion-correction and baseline
+        folders.
+    """
     root = tmp_path_factory.mktemp(f"syn_{request.param}")
     return write_session(root, request.param, n80=N80)
 
 
-def _export(syn, out, **kw):
-    """Export the synthetic run with the given options."""
+def _export(
+    syn: dict[str, Any],
+    out: Path,
+    **kw: object,
+) -> dict:
+    """Export the synthetic run with the given options.
+
+    Returns
+    -------
+    dict
+        The export summary from export_run, including the per-trial records (trials).
+    """
     return export_run(
         syn["run"],
         out,
@@ -36,10 +56,11 @@ def _export(syn, out, **kw):
     )
 
 
-def test_layout_matches_the_training_reader(session, tmp_path):
-    """Datasets, shapes, dtypes and attributes as slap2_f0.io.TrialFile
-    reads them (the reader is not a dependency: its contract is checked
-    here)."""
+def test_layout_matches_the_training_reader(session: dict[str, Any], tmp_path: Path) -> None:
+    """Datasets, shapes, dtypes and attributes as slap2_f0.io.TrialFile reads them.
+
+    The reader is not a dependency: its contract is checked here.
+    """
     s = _export(session, tmp_path, kernel="exporter")
     assert [q["trial"] for q in s["trials"]] == [1, 2]
     for q in s["trials"]:
@@ -83,10 +104,12 @@ def test_layout_matches_the_training_reader(session, tmp_path):
         )
 
 
-def test_target_is_the_baseline(session, tmp_path):
-    """With the movie's own kernel and cubic placement the noiseless
-    target (movie - activity) is the baseline to 2% of the activity's
-    peak; QC says the activity matches the movie."""
+def test_target_is_the_baseline(session: dict[str, Any], tmp_path: Path) -> None:
+    """With the movie's own kernel and cubic placement the noiseless target is the baseline.
+
+    The target (movie - activity) is the baseline to 2% of the activity's
+    peak; QC says the activity matches the movie.
+    """
     s = _export(session, tmp_path, kernel="exporter", interp="cubic")
     for q in s["trials"]:
         with h5py.File(q["file"], "r") as f:
@@ -102,9 +125,11 @@ def test_target_is_the_baseline(session, tmp_path):
         assert q["targetOverBaselineSupport"] == pytest.approx(1.0, abs=1e-3)
 
 
-def test_linear_placement_blurs_the_peaks(session, tmp_path):
-    """Bilinear placement keeps the flux but lowers the peak pixels (the
-    viewer's rendering); cubic keeps both."""
+def test_linear_placement_blurs_the_peaks(session: dict[str, Any], tmp_path: Path) -> None:
+    """Bilinear placement keeps the flux but lowers the peak pixels (the viewer's rendering).
+
+    Cubic placement keeps both.
+    """
     lin = _export(session, tmp_path / "lin", kernel="exporter")
     cub = _export(session, tmp_path / "cub", kernel="exporter", interp="cubic")
     for a, b in zip(lin["trials"], cub["trials"]):
@@ -113,9 +138,11 @@ def test_linear_placement_blurs_the_peaks(session, tmp_path):
         assert a["eventResidualFraction"] > b["eventResidualFraction"]
 
 
-def test_exact_kernel_is_sharper(session, tmp_path):
-    """The exact kernel keeps the activity's total and sharpens its
-    peaks against the MATLAB exporter's kernel."""
+def test_exact_kernel_is_sharper(session: dict[str, Any], tmp_path: Path) -> None:
+    """The exact kernel keeps the activity's total and sharpens its peaks.
+
+    The peaks are compared against the MATLAB exporter's kernel.
+    """
     e = _export(session, tmp_path / "e", kernel="exporter", interp="cubic")
     x = _export(session, tmp_path / "x", kernel="exact", interp="cubic")
     for qe, qx in zip(e["trials"], x["trials"]):
@@ -130,9 +157,11 @@ def test_exact_kernel_is_sharper(session, tmp_path):
         assert ax.max() > ae.max()
 
 
-def test_summary_and_skipped_trial(tmp_path):
-    """export_summary.json holds every trial (NaN as null); a trial
-    without an across-trial map is reported, not written."""
+def test_summary_and_skipped_trial(tmp_path: Path) -> None:
+    """export_summary.json holds every trial (NaN as null).
+
+    A trial without an across-trial map is reported, not written.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     out = tmp_path / "out"
     _export(syn, out)  # a first export writes both trials
@@ -154,9 +183,11 @@ def test_summary_and_skipped_trial(tmp_path):
     assert len(j["trials"]) == N_TRIALS and j["options"]["kernel"] == "exact"
 
 
-def test_default_export_reconciles_trial_files(tmp_path):
-    """A default export removes earlier trial files it does not write and
-    lists them; an export with chosen trials leaves other files alone."""
+def test_default_export_reconciles_trial_files(tmp_path: Path) -> None:
+    """A default export removes earlier trial files it does not write and lists them.
+
+    An export with chosen trials leaves other files alone.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     out = tmp_path / "out"
     folder = out / "Path1"
@@ -177,13 +208,13 @@ def test_default_export_reconciles_trial_files(tmp_path):
     assert j["removed"] == s["removed"]
 
 
-def test_repeated_selectors_export_once(tmp_path):
-    """Repeated paths and trials give one job each (two workers never
-    write the same file)."""
+def test_repeated_selectors_export_once(tmp_path: Path) -> None:
+    """Repeated paths and trials give one job each.
+
+    Two workers never write the same file.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
-    s = _export(
-        syn, tmp_path / "out", paths=(1, 1), trials=(2, 2, 1), workers=2
-    )
+    s = _export(syn, tmp_path / "out", paths=(1, 1), trials=(2, 2, 1), workers=2)
     assert [(q["path"], q["trial"]) for q in s["trials"]] == [(1, 1), (1, 2)]
     assert all("error" not in q for q in s["trials"])
 
@@ -197,35 +228,44 @@ def test_repeated_selectors_export_once(tmp_path):
         {"paths": (2,)},
     ],
 )
-def test_selectors_outside_the_run_are_refused(tmp_path, kw):
-    """Trials outside 1..the table's trials and paths the run does not
-    have are refused before any job starts; the CLI reports a usage
-    error."""
+def test_selectors_outside_the_run_are_refused(
+    tmp_path: Path, kw: dict[str, tuple[int, ...]]
+) -> None:
+    """Trials outside 1..the table's trials and paths the run does not have are refused.
+
+    They are refused before any job starts; the CLI reports a usage error.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     with pytest.raises(ValueError, match="trials|paths"):
         _export(syn, tmp_path / "out", **kw)
     assert not (tmp_path / "out" / "Path1").exists()
     flag, values = next(iter(kw.items()))
     with pytest.raises(SystemExit) as e:
-        main(
-            [
-                "export-f0",
-                str(syn["run"]),
-                str(tmp_path / "o2"),
-                "--table",
-                str(syn["run"] / "trial_table.h5"),
-                "--moco-dir",
-                str(syn["moco"]),
-                f"--{flag}",
-                *[str(v) for v in values],
-            ]
-        )
+        main([
+            "export-f0",
+            str(syn["run"]),
+            str(tmp_path / "o2"),
+            "--table",
+            str(syn["run"] / "trial_table.h5"),
+            "--moco-dir",
+            str(syn["moco"]),
+            f"--{flag}",
+            *[str(v) for v in values],
+        ])
     assert e.value.code == 2
 
 
 @pytest.fixture(scope="module")
-def exported(tmp_path_factory):
-    """A synthetic session exported once (default options)."""
+def exported(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Any], Path]:
+    """Export a synthetic session once (default options).
+
+    Returns
+    -------
+    syn : dict[str, Any]
+        The synthetic session.
+    out : Path
+        The folder the session was exported to.
+    """
     root = tmp_path_factory.mktemp("bad_options")
     syn = write_session(root / "syn", "rigid", n80=200)
     _export(syn, root / "out")
@@ -245,10 +285,14 @@ def exported(tmp_path_factory):
         ({"interp": "nearest"}, None),
     ],
 )
-def test_invalid_options_keep_earlier_files(exported, kw, cli):
-    """An option every trial would fail on is refused before any trial,
-    so a rerun with it leaves the earlier export in place; the CLI
-    reports a usage error."""
+def test_invalid_options_keep_earlier_files(
+    exported: tuple[dict[str, Any], Path], kw: dict[str, Any], cli: list[str] | None
+) -> None:
+    """An option every trial would fail on is refused before any trial.
+
+    So a rerun with it leaves the earlier export in place; the CLI reports a
+    usage error.
+    """
     syn, out = exported
     files = sorted((out / "Path1").glob("trial_*.h5"))
     assert len(files) == N_TRIALS
@@ -259,23 +303,21 @@ def test_invalid_options_keep_earlier_files(exported, kw, cli):
     if cli is None:  # argparse's choices refuse these
         return
     with pytest.raises(SystemExit) as e:
-        main(
-            [
-                "export-f0",
-                str(syn["run"]),
-                str(out),
-                "--table",
-                str(syn["run"] / "trial_table.h5"),
-                "--moco-dir",
-                str(syn["moco"]),
-                *cli,
-            ]
-        )
+        main([
+            "export-f0",
+            str(syn["run"]),
+            str(out),
+            "--table",
+            str(syn["run"] / "trial_table.h5"),
+            "--moco-dir",
+            str(syn["moco"]),
+            *cli,
+        ])
     assert e.value.code == 2
     assert [f.stat().st_mtime_ns for f in files] == stamps
 
 
-def test_ignore_sources(tmp_path):
+def test_ignore_sources(tmp_path: Path) -> None:
     """Without sources: zero activity, no sources group, no QC."""
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     s = _export(syn, tmp_path / "out", ignore_sources=True)
@@ -287,33 +329,31 @@ def test_ignore_sources(tmp_path):
             assert not f["mask/footprint_support"][()].any()
 
 
-def test_cli(tmp_path):
-    """giant export-f0 writes the trials and returns 0."""
+def test_cli(tmp_path: Path) -> None:
+    """Giant export-f0 writes the trials and returns 0."""
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     out = tmp_path / "out"
-    rc = main(
-        [
-            "export-f0",
-            str(syn["run"]),
-            str(out),
-            "--table",
-            str(syn["run"] / "trial_table.h5"),
-            "--moco-dir",
-            str(syn["moco"]),
-            "--kernel",
-            "matched",
-            "--interp",
-            "cubic",
-            "--label",
-            "syn",
-        ]
-    )
+    rc = main([
+        "export-f0",
+        str(syn["run"]),
+        str(out),
+        "--table",
+        str(syn["run"] / "trial_table.h5"),
+        "--moco-dir",
+        str(syn["moco"]),
+        "--kernel",
+        "matched",
+        "--interp",
+        "cubic",
+        "--label",
+        "syn",
+    ])
     assert rc == 0
     with h5py.File(out / "Path1" / "trial_001.h5", "r") as f:
         assert f.attrs["label"] == "syn" and f.attrs["kernel"] == "matched"
 
 
-def test_movmedian_omitnan():
+def test_movmedian_omitnan() -> None:
     """The running median ignores NaN and shrinks at the ends."""
     rng = np.random.default_rng(0)
     x = rng.normal(size=(3, 300))
@@ -327,9 +367,11 @@ def test_movmedian_omitnan():
     assert np.isnan(m[2]).all()
 
 
-def test_event_residual_and_peaks():
-    """The event-triggered residual is 0 when the activity is the movie's
-    signal and 1 when no activity is removed."""
+def test_event_residual_and_peaks() -> None:
+    """The event-triggered residual is 0 when the activity is the movie's signal.
+
+    It is 1 when no activity is removed.
+    """
     from scipy import sparse
 
     T = 400
@@ -348,9 +390,12 @@ def test_event_residual_and_peaks():
     assert sl[0] == pytest.approx(1.0) and r[0] == pytest.approx(1.0)
 
 
-def _two_channels(syn) -> None:
-    """Rewrite the synthetic movies with a second channel (2 x the first
-    + 5), interleaved by frame, and set ``numChannels`` 2."""
+def _two_channels(syn: dict[str, Any]) -> None:
+    """Rewrite the synthetic movies with a second channel.
+
+    The second channel is 2 x the first + 5, interleaved by frame; also set
+    numChannels 2.
+    """
     for mf in sorted(syn["moco"].glob("*_REGISTERED_DOWNSAMPLED-80Hz.h5")):
         with h5py.File(mf, "r+") as f:
             a = f["mov"][()]  # (pages, cols, rows)
@@ -363,9 +408,11 @@ def _two_channels(syn) -> None:
         f["params/numChannels"][...] = 2
 
 
-def test_written_channels_and_mean_image(tmp_path):
-    """The mean image follows the written channels, as movie and
-    activity do (the reader indexes all three alike)."""
+def test_written_channels_and_mean_image(tmp_path: Path) -> None:
+    """The mean image follows the written channels, as movie and activity do.
+
+    The reader indexes all three alike.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     _two_channels(syn)
     s = _export(syn, tmp_path / "c2", channels=(2,))
@@ -373,9 +420,7 @@ def test_written_channels_and_mean_image(tmp_path):
         m, mi = f["movie"][()], f["mean_image"][()]
         valid = f["mask/valid"][()].astype(bool)
         assert m.shape[0] == 1 and mi.shape[0] == 1
-        np.testing.assert_allclose(
-            mi[0][valid], np.nanmean(m[0], 0)[valid], rtol=1e-4
-        )
+        np.testing.assert_allclose(mi[0][valid], np.nanmean(m[0], 0)[valid], rtol=1e-4)
         assert int(f.attrs["activityChannel"]) == 1
     s = _export(syn, tmp_path / "c21", channels=(2, 1))
     with h5py.File(s["trials"][0]["file"], "r") as f:
@@ -383,11 +428,13 @@ def test_written_channels_and_mean_image(tmp_path):
         np.testing.assert_allclose(mi[0], 2 * mi[1] + 5, rtol=1e-4)
 
 
-def test_mean_image_over_kept_frames_and_valid_pixels(tmp_path):
-    """The mean image leaves out the discarded frames and is NaN outside
-    the valid pixels, as slap2-f0 computes it at inference."""
+def test_mean_image_over_kept_frames_and_valid_pixels(tmp_path: Path) -> None:
+    """The mean image leaves out the discarded frames and is NaN outside the valid pixels.
+
+    This is as slap2-f0 computes it at inference.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
-    alf = sorted(syn["moco"].glob("*_ALIGNMENTDATA.h5"))[0]
+    alf = min(syn["moco"].glob("*_ALIGNMENTDATA.h5"))
     with h5py.File(alf, "r+") as f:
         rne = f["recNegErr"][()]
         rne[100:110] = 1.0  # a motion spike: those frames are discarded
@@ -415,10 +462,12 @@ def test_mean_image_over_kept_frames_and_valid_pixels(tmp_path):
     assert not valid[:, col - c0].any() and np.isnan(mi[:, col - c0]).all()
 
 
-def test_sources_without_traces_are_refused(tmp_path):
-    """Sources without dF_denoised traces would give zero activity (the
-    target would keep every event): the trials are reported, not
-    written."""
+def test_sources_without_traces_are_refused(tmp_path: Path) -> None:
+    """Sources without dF_denoised traces would give zero activity.
+
+    The target would keep every event, so the trials are reported, not
+    written.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     es = syn["run"] / "source_extraction" / "experiment_summary.h5"
     with h5py.File(es, "r+") as f:
@@ -430,34 +479,34 @@ def test_sources_without_traces_are_refused(tmp_path):
 
 
 @pytest.mark.parametrize("channels", [(0,), (3,), (1, 2)])
-def test_channels_outside_the_movie_are_refused(tmp_path, channels):
+def test_channels_outside_the_movie_are_refused(tmp_path: Path, channels: tuple[int, ...]) -> None:
     """Channels are one-based and within numChannels (1 here)."""
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     with pytest.raises(ValueError, match="channels"):
         _export(syn, tmp_path / "out", channels=channels)
     with pytest.raises(SystemExit) as e:  # the CLI reports it as a usage error
-        main(
-            [
-                "export-f0",
-                str(syn["run"]),
-                str(tmp_path / "o2"),
-                "--table",
-                str(syn["run"] / "trial_table.h5"),
-                "--moco-dir",
-                str(syn["moco"]),
-                "--channels",
-                *[str(c) for c in channels],
-            ]
-        )
+        main([
+            "export-f0",
+            str(syn["run"]),
+            str(tmp_path / "o2"),
+            "--table",
+            str(syn["run"] / "trial_table.h5"),
+            "--moco-dir",
+            str(syn["moco"]),
+            "--channels",
+            *[str(c) for c in channels],
+        ])
     assert e.value.code == 2
 
 
 # ------------------------------------------------- activity mask, events
 
 
-def _noisy_traces(syn, sd: float = 2.0) -> None:
-    """Give the synthetic run noisy dF_ls (noise SD ``sd`` around
-    dF_denoised) and an events trace at the denoised trace's jumps."""
+def _noisy_traces(syn: dict[str, Any], sd: float = 2.0) -> None:
+    """Give the synthetic run noisy dF_ls (noise SD sd around dF_denoised).
+
+    Also give it an events trace at the denoised trace's jumps.
+    """
     es = syn["run"] / "source_extraction" / "experiment_summary.h5"
     with h5py.File(es, "r+") as f:
         g = f["Path1/sources/temporal"]
@@ -468,10 +517,14 @@ def _noisy_traces(syn, sd: float = 2.0) -> None:
         g["events"][...] = np.where(jump > 5, jump, 0.0)
 
 
-def _plan_file(syn, unused=((8.0, 40.0),)) -> None:
-    """A minimal SILo plan file for path 1: the sources' seeds plus
-    ``unused`` seeds without a source (as giant silo keeps it in
-    source_extraction/silo/plan)."""
+def _plan_file(
+    syn: dict[str, Any], unused: tuple[tuple[float, float], ...] = ((8.0, 40.0),)
+) -> None:
+    """Write a minimal SILo plan file for path 1.
+
+    It holds the sources' seeds plus unused seeds without a source (as
+    giant silo keeps it in source_extraction/silo/plan).
+    """
     plan = syn["run"] / "source_extraction" / "silo" / "plan" / "path1.h5"
     plan.parent.mkdir(parents=True, exist_ok=True)
     rc = np.vstack([CENTRES, np.asarray(unused, float)])
@@ -484,9 +537,11 @@ def _plan_file(syn, unused=((8.0, 40.0),)) -> None:
         g["cols"] = pix[:, 1]
 
 
-def test_temporal_mask_rule():
-    """A crossing masks its frames, the widening after it and the shared
-    frames on both sides; nothing else."""
+def test_temporal_mask_rule() -> None:
+    """A crossing masks its frames, the widening after it and the shared frames on both sides.
+
+    Nothing else is masked.
+    """
     from giant_python.export.f0_mask import MaskRule, temporal_mask
 
     n200 = 500
@@ -496,9 +551,7 @@ def test_temporal_mask_rule():
     den[200:210, 0] = 10.0  # above 2 x 1 for 10 frames
     den[300:310, 1] = 1.5  # below the threshold
     rule = MaskRule(k=2, margin_px=0, widen_tau=1, share_frames=6)
-    tm = temporal_mask(
-        den, np.ones(2), lines200, np.zeros(n200, bool), ds, rule, 30
-    )
+    tm = temporal_mask(den, np.ones(2), lines200, np.zeros(n200, bool), ds, rule, 30)
     assert not tm[1].any()
     f = np.flatnonzero(tm[0])
     first = int(np.argmin(np.abs(ds - 200 * 54))) - 6
@@ -506,10 +559,12 @@ def test_temporal_mask_rule():
     assert f.min() == first and f.max() == last and f.size == last - first + 1
 
 
-def test_mask_widening_uses_the_activity_channel_decay():
-    """The widening's decay constant is the activity channel's (SILo's
-    ``tau_full``, else ``tau_s`` times the frame rate), not channel 2's
-    ``tau2``."""
+def test_mask_widening_uses_the_activity_channel_decay() -> None:
+    """The widening's decay constant is the activity channel's, not channel 2's tau2.
+
+    The activity channel's is SILo's tau_full, else tau_s times the
+    frame rate.
+    """
     from types import SimpleNamespace
 
     from giant_python.export.f0_training import _mask_inputs
@@ -517,19 +572,23 @@ def test_mask_widening_uses_the_activity_channel_decay():
     class Run:
         """A run with only the given params (as SiloRun.param reads them)."""
 
-        def __init__(self, params):
+        def __init__(self, params: dict[str, object]) -> None:
             """Keep the params."""
             self.params = params
 
-        def param(self, name, default=None):
-            """A param, the default when missing or empty."""
+        def param(self, name: str, default: object = None) -> object:
+            """Return a param, the default when missing or empty.
+
+            Returns
+            -------
+            object
+                The named param, or `default` if it is missing, None or an empty string.
+            """
             v = self.params.get(name, default)
             return default if v is None or v == "" else v
 
     p = SimpleNamespace(
-        sources=SimpleNamespace(
-            n=0, rejected_rc=np.zeros((0, 2)), unused_seeds=None
-        )
+        sources=SimpleNamespace(n=0, rejected_rc=np.zeros((0, 2)), unused_seeds=None)
     )
     # tau_full overrides tau_s (6 frames, not 0.024 s x 200 Hz = 4.8)
     both = {
@@ -551,10 +610,12 @@ def test_mask_widening_uses_the_activity_channel_decay():
     assert m["tau_seconds"] == pytest.approx(0.024)
 
 
-def test_activity_mask_written(tmp_path):
-    """mask/activity covers the sources' activity, never pixels far from a
-    footprint, and leaves quiet stretches; spots add to it; the rule and
-    the masked shares are recorded."""
+def test_activity_mask_written(tmp_path: Path) -> None:
+    """mask/activity covers the sources' activity, never pixels far from a footprint.
+
+    It also leaves quiet stretches; spots add to it; the rule and the masked
+    shares are recorded.
+    """
     from scipy import ndimage
 
     from giant_python.export.f0_mask import MaskRule
@@ -562,9 +623,7 @@ def test_activity_mask_written(tmp_path):
     syn = write_session(tmp_path / "syn", "rigid", n80=300)
     _noisy_traces(syn)
     _plan_file(syn)
-    rule = MaskRule(
-        k=2, margin_px=1, widen_tau=1, share_frames=6, spots="none"
-    )
+    rule = MaskRule(k=2, margin_px=1, widen_tau=1, share_frames=6, spots="none")
     s = _export(syn, tmp_path / "m", interp="cubic", activity_mask=rule)
     s2 = _export(
         syn,
@@ -599,7 +658,7 @@ def test_activity_mask_written(tmp_path):
             assert not am[~near][:, sup].any()
 
 
-def test_mask_and_event_stats_off_by_default(tmp_path):
+def test_mask_and_event_stats_off_by_default(tmp_path: Path) -> None:
     """Without the options neither the mask nor the statistics file."""
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     s = _export(syn, tmp_path / "out")
@@ -608,10 +667,12 @@ def test_mask_and_event_stats_off_by_default(tmp_path):
     assert not (tmp_path / "out" / "event_statistics.json").exists()
 
 
-def test_event_statistics(tmp_path):
-    """event_statistics.json: events are crossings of k noise SDs (SILo's
-    small noise events in its events trace do not count); rate, sizes and
-    the synchrony against chance."""
+def test_event_statistics(tmp_path: Path) -> None:
+    """event_statistics.json: events are crossings of k noise SDs.
+
+    SILo's small noise events in its events trace do not count; the file
+    also holds rate, sizes and the synchrony against chance.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=300)
     es = syn["run"] / "source_extraction" / "experiment_summary.h5"
     with h5py.File(es, "r+") as f:
@@ -636,9 +697,7 @@ def test_event_statistics(tmp_path):
     for src in p["sources"]:
         assert src["noise"] == pytest.approx(2.0, rel=0.15)
         assert src["events"] == starts.size
-        assert src["ratePerMin"] == pytest.approx(
-            starts.size / p["keptMinutes"]
-        )
+        assert src["ratePerMin"] == pytest.approx(starts.size / p["keptMinutes"])
         assert src["sizeRaw"]["q50"] == pytest.approx(40.0)
         assert src["sizeDff"]["q50"] == pytest.approx(40.0 / 50)
         assert src["ratesPerMin"]["3"] == pytest.approx(src["ratePerMin"])
@@ -650,7 +709,7 @@ def test_event_statistics(tmp_path):
     "bad",
     [{"k": 0}, {"margin_px": -1}, {"share_frames": 1.5}, {"spots": "all"}],
 )
-def test_invalid_mask_rule_refused(tmp_path, bad):
+def test_invalid_mask_rule_refused(tmp_path: Path, bad: dict[str, Any]) -> None:
     """An invalid mask rule is refused before any trial."""
     from giant_python.export.f0_mask import MaskRule
 
@@ -659,39 +718,39 @@ def test_invalid_mask_rule_refused(tmp_path, bad):
         _export(syn, tmp_path / "out", activity_mask=MaskRule(**bad))
 
 
-def test_cli_mask_and_event_stats(tmp_path):
-    """giant export-f0 --activity-mask --event-stats writes both."""
+def test_cli_mask_and_event_stats(tmp_path: Path) -> None:
+    """Giant export-f0 --activity-mask --event-stats writes both."""
     syn = write_session(tmp_path / "syn", "rigid", n80=300)
     _noisy_traces(syn)
     out = tmp_path / "out"
-    rc = main(
-        [
-            "export-f0",
-            str(syn["run"]),
-            str(out),
-            "--table",
-            str(syn["run"] / "trial_table.h5"),
-            "--moco-dir",
-            str(syn["moco"]),
-            "--activity-mask",
-            "--mask-k",
-            "3",
-            "--mask-spots",
-            "none",
-            "--event-stats",
-        ]
-    )
+    rc = main([
+        "export-f0",
+        str(syn["run"]),
+        str(out),
+        "--table",
+        str(syn["run"] / "trial_table.h5"),
+        "--moco-dir",
+        str(syn["moco"]),
+        "--activity-mask",
+        "--mask-k",
+        "3",
+        "--mask-spots",
+        "none",
+        "--event-stats",
+    ])
     assert rc == 0
     with h5py.File(out / "Path1" / "trial_001.h5", "r") as f:
         assert "mask/activity" in f and f.attrs["activityMaskK"] == 3.0
     assert (out / "event_statistics.json").exists()
 
 
-def test_exact_kernel_refused_when_200hz_frames_are_wider(tmp_path):
-    """With 200 Hz frames wider than the movie's (dt200 > dt80) the exact
-    and matched kernels cannot match the movie: the trials are reported,
-    not written with interpolated (too smooth) activity; the MATLAB
-    exporter's kernel still exports."""
+def test_exact_kernel_refused_when_200hz_frames_are_wider(tmp_path: Path) -> None:
+    """The exact and matched kernels cannot match the movie when 200 Hz frames are wider.
+
+    With 200 Hz frames wider than the movie's (dt200 > dt80) the trials are
+    reported, not written with interpolated (too smooth) activity; the
+    MATLAB exporter's kernel still exports.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
     es = syn["run"] / "source_extraction" / "experiment_summary.h5"
     with h5py.File(es, "r+") as f:
@@ -705,14 +764,20 @@ def test_exact_kernel_refused_when_200hz_frames_are_wider(tmp_path):
     assert all("error" not in q for q in s["trials"])
 
 
-def _trial_frames(syn) -> np.ndarray:
-    """SILo's 200 Hz frames per trial of the synthetic run."""
+def _trial_frames(syn: dict[str, Any]) -> np.ndarray:
+    """SILo's 200 Hz frames per trial of the synthetic run.
+
+    Returns
+    -------
+    np.ndarray
+        Integer number of frames of each trial, from Path1/frame_info/trial_num_frames.
+    """
     es = syn["run"] / "source_extraction" / "experiment_summary.h5"
     with h5py.File(es, "r") as f:
         return np.ravel(f["Path1/frame_info/trial_num_frames"][()]).astype(int)
 
 
-def _set_traces(syn, den, ls=None) -> None:
+def _set_traces(syn: dict[str, Any], den: np.ndarray, ls: np.ndarray | None = None) -> None:
     """Replace dF_denoised (and dF_ls: den + noise SD 2 unless given)."""
     es = syn["run"] / "source_extraction" / "experiment_summary.h5"
     with h5py.File(es, "r+") as f:
@@ -724,9 +789,11 @@ def _set_traces(syn, den, ls=None) -> None:
         g["dF_ls"][...] = ls
 
 
-def test_event_statistics_per_trial_and_observed_time(tmp_path):
-    """An event across a trial boundary counts once in each trial; a
-    trial without traces adds no observation time."""
+def test_event_statistics_per_trial_and_observed_time(tmp_path: Path) -> None:
+    """An event across a trial boundary counts once in each trial.
+
+    A trial without traces adds no observation time.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=300)
     n1, n2 = _trial_frames(syn)[:2]
     es = syn["run"] / "source_extraction" / "experiment_summary.h5"
@@ -741,15 +808,15 @@ def test_event_statistics_per_trial_and_observed_time(tmp_path):
     s0, s1 = p["paths"][0]["sources"][:2]
     assert s0["events"] == 3  # 2 in trial 1, 1 at the start of trial 2
     assert s1["events"] == 2  # trial 2 has no trace for it
-    assert s1["observedMinutes"] == pytest.approx(
-        s0["observedMinutes"] * n1 / (n1 + n2), rel=0.02
-    )
+    assert s1["observedMinutes"] == pytest.approx(s0["observedMinutes"] * n1 / (n1 + n2), rel=0.02)
     assert s1["ratePerMin"] == pytest.approx(2 / s1["observedMinutes"])
 
 
-def test_mask_refuses_active_sources_without_noise(tmp_path):
-    """A source with activity but no dF_ls (no noise estimate) would stay
-    unmasked: the trial is refused."""
+def test_mask_refuses_active_sources_without_noise(tmp_path: Path) -> None:
+    """A source with activity but no dF_ls (no noise estimate) would stay unmasked.
+
+    The trial is refused.
+    """
     from giant_python.export.f0_mask import MaskRule
 
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
@@ -764,14 +831,16 @@ def test_mask_refuses_active_sources_without_noise(tmp_path):
         assert "no noise estimate" in q["error"] and "[0]" in q["error"]
 
 
-def test_mask_fractions_count_finite_samples(tmp_path):
-    """The masked shares count only finite samples of the activity
-    channel (a valid pixel may miss some frames)."""
+def test_mask_fractions_count_finite_samples(tmp_path: Path) -> None:
+    """The masked shares count only finite samples of the activity channel.
+
+    A valid pixel may miss some frames.
+    """
     from giant_python.export.f0_mask import MaskRule
 
     syn = write_session(tmp_path / "syn", "rigid", n80=300)
     _noisy_traces(syn)
-    mf = sorted(syn["moco"].glob("*_REGISTERED_DOWNSAMPLED-80Hz.h5"))[0]
+    mf = min(syn["moco"].glob("*_REGISTERED_DOWNSAMPLED-80Hz.h5"))
     with h5py.File(mf, "r+") as f:
         key = next(iter(f.keys()))
         a = f[key][()]  # (frames, cols, rows)
@@ -779,9 +848,7 @@ def test_mask_fractions_count_finite_samples(tmp_path):
             np.random.default_rng(1).random(a[::5].shape) < 0.5, np.nan, a[::5]
         )  # 10% of the samples missing: every pixel stays valid
         f[key][...] = a
-    s = _export(
-        syn, tmp_path / "out", trials=(1,), activity_mask=MaskRule(k=2)
-    )
+    s = _export(syn, tmp_path / "out", trials=(1,), activity_mask=MaskRule(k=2))
     q = s["trials"][0]
     with h5py.File(q["file"], "r") as f:
         am = f["mask/activity"][()].astype(bool)
@@ -792,10 +859,11 @@ def test_mask_fractions_count_finite_samples(tmp_path):
     assert q["activityMaskFraction"] == pytest.approx(am[ok].mean())
 
 
-def test_event_statistics_unavailable_and_stale_file(tmp_path):
-    """An active source without a noise estimate is reported as
-    unavailable, not as zero events; a rerun without --event-stats removes
-    the earlier statistics."""
+def test_event_statistics_unavailable_and_stale_file(tmp_path: Path) -> None:
+    """An active source without a noise estimate is reported as unavailable, not as zero events.
+
+    A rerun without --event-stats removes the earlier statistics.
+    """
     syn = write_session(tmp_path / "syn", "rigid", n80=300)
     es = syn["run"] / "source_extraction" / "experiment_summary.h5"
     with h5py.File(es, "r") as f:
@@ -814,9 +882,12 @@ def test_event_statistics_unavailable_and_stale_file(tmp_path):
     assert not (out / "event_statistics.json").exists()
 
 
-def test_mask_seeds_refused_without_a_map(tmp_path):
-    """With --mask-spots seeds, a trial whose seeds cannot be placed (no
-    across-trial map) is refused rather than written without them."""
+def test_mask_seeds_refused_without_a_map(tmp_path: Path) -> None:
+    """With --mask-spots seeds, a trial whose seeds cannot be placed is refused.
+
+    Such a trial (no across-trial map) is refused rather than written
+    without them.
+    """
     from giant_python.export.f0_mask import MaskRule
 
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
@@ -844,9 +915,11 @@ def test_mask_seeds_refused_without_a_map(tmp_path):
     assert all("error" not in q for q in s["trials"])
 
 
-def test_mask_seeds_refused_without_a_plan_file(tmp_path):
-    """Without SILo's plan file the unused seeds are unknown, not absent:
-    --mask-spots seeds is refused; the default (no spots) exports."""
+def test_mask_seeds_refused_without_a_plan_file(tmp_path: Path) -> None:
+    """Without SILo's plan file the unused seeds are unknown, not absent.
+
+    --mask-spots seeds is refused; the default (no spots) exports.
+    """
     from giant_python.export.f0_mask import MaskRule
 
     syn = write_session(tmp_path / "syn", "rigid", n80=200)
@@ -857,9 +930,11 @@ def test_mask_seeds_refused_without_a_plan_file(tmp_path):
     assert all("error" not in q for q in s["trials"])
 
 
-def test_event_statistics_without_denoised_traces_or_f0(tmp_path):
-    """Without dF_denoised the path is reported as unavailable; without F0
-    the counts and raw sizes remain and dF/F is null."""
+def test_event_statistics_without_denoised_traces_or_f0(tmp_path: Path) -> None:
+    """Without dF_denoised the path is reported as unavailable.
+
+    Without F0 the counts and raw sizes remain and dF/F is null.
+    """
     from giant_python.export.f0_events import path_statistics
     from giant_python.viewer.run import SiloRun
 
@@ -879,9 +954,11 @@ def test_event_statistics_without_denoised_traces_or_f0(tmp_path):
     assert "dF_denoised" in p["unavailable"] and p["sources"] == []
 
 
-def test_synchrony_counts_only_observed_partners():
-    """A partner without a trace around an event neither coincides nor
-    counts towards chance; with full traces chance follows the rates."""
+def test_synchrony_counts_only_observed_partners() -> None:
+    """A partner without a trace around an event neither coincides nor counts towards chance.
+
+    With full traces chance follows the rates.
+    """
     from giant_python.export.f0_events import synchrony
 
     T = 1000

@@ -1,8 +1,8 @@
 """Deterministic parts of SiLo's subproblem solver: baseline and noise.
 
-Ports of the local functions of GIAnT-MATLAB's ``extractTrial.m`` that do
-not iterate to a tolerance: ``splitFreq`` (the baseline's starting value),
-``computeFloor``, ``getSurround``, ``bsplineBasis``, ``fitB`` (one bounded
+Ports of the local functions of GIAnT-MATLAB's extractTrial.m that do
+not iterate to a tolerance: splitFreq (the baseline's starting value),
+computeFloor, getSurround, bsplineBasis, fitB (one bounded
 quadratic program per pixel, solved here to machine precision) and the
 noise and SNR estimate. Arrays are pixels x frames or sources x frames,
 float64.
@@ -23,14 +23,19 @@ from .solver_setup import SolverParams, conv_operator, sel_coords
 
 
 def smooth_lowess(a: np.ndarray, window: int) -> np.ndarray:
-    """MATLAB ``smoothdata(a, 2, 'lowess', window, 'omitmissing')``.
+    """MATLAB smoothdata(a, 2, 'lowess', window, 'omitmissing').
 
-    Each value is replaced by a local linear fit over its ``window``
+    Each value is replaced by a local linear fit over its window
     nearest samples (the window is shifted at the ends to keep its
     length), with tricube weights that reach zero at the farthest of
     them. NaN samples are left out of the fit. Where the weights leave
     fewer than two samples, the result is their weighted mean, or the
     mean of the window's samples if all weights are zero.
+
+    Returns
+    -------
+    np.ndarray
+        The smoothed array, same shape as a (pixels x frames).
     """
     a = np.asarray(a, dtype=np.float64)
     n = a.shape[1]
@@ -64,40 +69,52 @@ def smooth_lowess(a: np.ndarray, window: int) -> np.ndarray:
     return out
 
 
-def ordfilt_rows(
-    a: np.ndarray, order: int, n: int, pad: str = "zeros"
-) -> np.ndarray:
-    """MATLAB ``ordfilt2(a, order, ones(1, n), pad)`` along the rows.
+def ordfilt_rows(a: np.ndarray, order: int, n: int, pad: str = "zeros") -> np.ndarray:
+    """MATLAB ordfilt2(a, order, ones(1, n), pad) along the rows.
 
-    The ``order``-th smallest (1-based) of each window of ``n`` samples;
-    an even window reaches ``n/2 - 1`` samples back and ``n/2`` ahead.
-    ``pad`` is 'zeros' or 'symmetric'.
+    The order-th smallest (1-based) of each window of n samples;
+    an even window reaches n/2 - 1 samples back and n/2 ahead.
+    pad is 'zeros' or 'symmetric'.
+
+    Returns
+    -------
+    np.ndarray
+        The filtered rows, same shape as a (at least two-dimensional).
     """
     a = np.atleast_2d(np.asarray(a, dtype=np.float64))
     mode = {"zeros": "constant", "symmetric": "reflect"}[pad]
     origin = -1 if n % 2 == 0 else 0
     out = np.empty_like(a)
     for i, row in enumerate(a):
-        out[i] = ndimage.rank_filter(
-            row, order - 1, size=n, mode=mode, cval=0.0, origin=origin
-        )
+        out[i] = ndimage.rank_filter(row, order - 1, size=n, mode=mode, cval=0.0, origin=origin)
     return out
 
 
 def interp1_extrap(x: np.ndarray, y: np.ndarray, xq: np.ndarray) -> np.ndarray:
-    """MATLAB ``interp1(x, y', xq, 'linear', 'extrap')`` for rows of y."""
+    """MATLAB interp1(x, y', xq, 'linear', 'extrap') for rows of y.
+
+    Returns
+    -------
+    np.ndarray
+        The rows of y interpolated (and extrapolated) at xq.
+    """
     j = np.clip(np.searchsorted(x, xq, side="right") - 1, 0, x.size - 2)
     frac = (xq - x[j]) / (x[j + 1] - x[j])
     return y[:, j] + (y[:, j + 1] - y[:, j]) * frac
 
 
 def split_freq_pages(ma: np.ndarray, lp_factor: int) -> np.ndarray:
-    """Low-pass of the page means in ``splitFreq`` (pixels x pages).
+    """Low-pass of the page means in splitFreq (pixels x pages).
 
     A lowess fit marks the pages that lie low (at or below a low order
     statistic of their window's residuals); the others are dropped and the
     rest averaged in a moving window, with up to three more passes to fill
     windows that held no low page.
+
+    Returns
+    -------
+    np.ndarray
+        The low-passed page means (pixels x pages).
     """
     ma = np.array(ma, dtype=np.float64)
     resid = ma - smooth_lowess(ma, lp_factor)
@@ -114,20 +131,18 @@ def split_freq_pages(ma: np.ndarray, lp_factor: int) -> np.ndarray:
     return sma
 
 
-def split_freq(
-    a: np.ndarray, denoise_window: int, lp_factor: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """MATLAB's ``splitFreq``: a slow lower envelope of ``a`` and the rest.
+def split_freq(a: np.ndarray, denoise_window: int, lp_factor: int) -> tuple[np.ndarray, np.ndarray]:
+    """MATLAB's splitFreq: a slow lower envelope of a and the rest.
 
-    ``a`` (pixels x frames) is averaged in pages of ``denoise_window``
-    frames, the page means are low-passed over ``lp_factor`` pages keeping
+    a (pixels x frames) is averaged in pages of denoise_window
+    frames, the page means are low-passed over lp_factor pages keeping
     the low ones (:func:`split_freq_pages`), and the result is
     interpolated linearly back to the frames.
 
     Returns
     -------
     lp, hp : ndarray
-        The low-pass component and ``a - lp``.
+        The low-pass component and a - lp.
     """
     a = np.asarray(a, dtype=np.float64)
     n_px, n_t = a.shape
@@ -136,9 +151,7 @@ def split_freq(
         with np.errstate(invalid="ignore"):
             lp = np.repeat(np.nanmean(a, axis=1)[:, None], n_t, axis=1)
         return lp, a - lp
-    pages = a[:, : n_pages * denoise_window].reshape(
-        n_px, n_pages, denoise_window
-    )
+    pages = a[:, : n_pages * denoise_window].reshape(n_px, n_pages, denoise_window)
     with np.errstate(invalid="ignore"):
         ma = np.nanmean(pages, axis=2)
     sma = split_freq_pages(ma, lp_factor)
@@ -154,22 +167,30 @@ def initial_baseline(
 
     Where the low-pass is NaN (a pixel with no low page for longer than
     the fill passes of :func:`split_freq_pages` reach), the baseline is
-    ``min_baseline`` (default: ``params.min_baseline``), as MATLAB's
-    ``max`` returns it.
+    ``min_baseline`` (default: params.min_baseline), as MATLAB's
+    max returns it.
+
+    Returns
+    -------
+    np.ndarray
+        The baseline, same shape as y (pixels x frames).
     """
     lp, _ = split_freq(y, params.denoise_window, params.lp_factor)
     mb = params.min_baseline if min_baseline is None else float(min_baseline)
     return np.fmax(mb, lp)
 
 
-def compute_floor(
-    x: np.ndarray, denoise_window: float, baseline_window: float
-) -> np.ndarray:
-    """MATLAB's ``computeFloor`` of the activity (sources x frames).
+def compute_floor(x: np.ndarray, denoise_window: float, baseline_window: float) -> np.ndarray:
+    """MATLAB's computeFloor of the activity (sources x frames).
 
-    A running median over ``2 ceil(denoise_window) + 1`` frames, then the
+    A running median over 2 ceil(denoise_window) + 1 frames, then the
     10th-percentile order statistic over a baseline window, then a moving
     mean over a baseline window (symmetric padding for the first two).
+
+    Returns
+    -------
+    np.ndarray
+        The floor (sources x frames).
     """
     x = np.atleast_2d(np.asarray(x, dtype=np.float64))
     order = math.ceil(0.1 * baseline_window)
@@ -181,7 +202,14 @@ def compute_floor(
 
 
 def _shorth_center(vals: np.ndarray) -> float | None:
-    """Mode center from shortest half of ``vals`` (1-D)."""
+    """Mode center from shortest half of vals (1-D).
+
+    Returns
+    -------
+    float or None
+        The median of the shortest half, or None if there are fewer than 16
+        values.
+    """
     n = vals.size
     if n < 16:
         return None
@@ -194,8 +222,20 @@ def _shorth_center(vals: np.ndarray) -> float | None:
 def _solve_wls_block(
     nt_blk: np.ndarray, rhs_blk: np.ndarray, obs_blk: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Solve one ``(B, K, K)`` WLS block; fall back per frame if a frame's
-    observed footprints become collinear."""
+    """Solve one (B, K, K) WLS block.
+
+    Fall back per frame if a frame's observed footprints become collinear.
+
+    Returns
+    -------
+    z_b : np.ndarray
+        The solution of each frame, shape (B, K).
+    c_b : np.ndarray
+        The diagonal of the inverse normal matrix of each frame, shape (B, K).
+    obs : np.ndarray
+        Boolean mask (B, K) of the observed footprints; frames that could
+        not be solved are all False.
+    """
     b_len, n_src = rhs_blk.shape
     idx_k = np.arange(n_src)
     unobs = ~obs_blk
@@ -223,10 +263,18 @@ def _solve_wls_block(
 _BLOCK_POOLS: dict = {}
 
 
-def _block_pool():
-    """Threads for independent blocks of numpy work: as many as the
-    solver's (torch's) thread count, or None for one. Kept per process (a
-    forked child gets its own: the parent's threads do not exist there)."""
+def _block_pool() -> ThreadPoolExecutor | None:
+    """Return threads for independent blocks of numpy work.
+
+    As many as the solver's (torch's) thread count, or None for one. Kept
+    per process (a forked child gets its own: the parent's threads do not
+    exist there).
+
+    Returns
+    -------
+    ThreadPoolExecutor or None
+        The pool of this process, or None if the solver uses one thread.
+    """
     import torch
 
     n = torch.get_num_threads()
@@ -244,10 +292,17 @@ def _per_frame_wls_traces(
     h: np.ndarray,
     resid_var: np.ndarray,
     block_frames: int = 256,
-):
-    """Per-frame WLS projection of ``y - b`` onto ``h`` in bounded frame
-    blocks excluding synthetic samples: ``(z_all, cov_t, obs_src)`` or ``None``
-    if insufficient."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Per-frame WLS projection of y - b onto h.
+
+    The projection is done in bounded frame blocks excluding synthetic
+    samples.
+
+    Returns
+    -------
+    tuple or None
+        (z_all, cov_t, obs_src), or None if insufficient.
+    """
     fin_f = np.isfinite(finv_a) & (finv_a > 0)
     if not fin_f.any():
         return None
@@ -276,8 +331,14 @@ def _per_frame_wls_traces(
     cov_t = np.ones((n_src, n_f), dtype=np.float64)
     obs_src = np.zeros((n_src, n_f), dtype=bool)
 
-    def block(t0):
-        """One block of frames: its traces, variances and coverage."""
+    def block(t0: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Solve one block of frames: its traces, variances and coverage.
+
+        Returns
+        -------
+        tuple
+            The block's (z, cov, obs) from :func:`_solve_wls_block`.
+        """
         t1 = min(t0 + block_frames, n_f)
         obs_b = obs_pf[:, t0:t1]
         den_b = np.where(obs_b, rv_scale[:, None] * finv_a[:, t0:t1], 1.0)
@@ -299,8 +360,14 @@ def _per_frame_wls_traces(
     else:
         err, err_call = np.geterr(), np.geterrcall()
 
-        def worker(t0):
-            """Solve a block with the caller's NumPy error settings."""
+        def worker(t0: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            """Solve a block with the caller's NumPy error settings.
+
+            Returns
+            -------
+            tuple
+                The block's (z, cov, obs).
+            """
             with np.errstate(call=err_call, **err):
                 return block(t0)
 
@@ -313,10 +380,14 @@ def _per_frame_wls_traces(
     return z_all, cov_t, obs_src
 
 
-def _source_lag_factor(
-    zc: np.ndarray, quiet: np.ndarray, tau: float, max_lag: int
-) -> float:
-    """Short-lag correlation factor ``1 + 2 * sum((1 - l/tau) * rho_l)``."""
+def _source_lag_factor(zc: np.ndarray, quiet: np.ndarray, tau: float, max_lag: int) -> float:
+    """Short-lag correlation factor 1 + 2 * sum((1 - l/tau) * rho_l).
+
+    Returns
+    -------
+    float
+        The factor.
+    """
     n_f = zc.size
     c_temp = 1.0
     for lag in range(1, max_lag + 1):
@@ -344,9 +415,17 @@ def _projected_trace_noise(
     tau: float,
     wls: tuple | None = None,
 ) -> np.ndarray:
-    """WLS-projected trace noise SD from ``y - b`` (avoiding fitted-activity
-    noise absorption), with per-pixel/per-frame synthetic-sample exclusion,
-    footprint renormalization, and short-lag temporal correlation."""
+    """Compute the WLS-projected trace noise SD from y - b.
+
+    This avoids fitted-activity noise absorption, with per-pixel/per-frame
+    synthetic-sample exclusion, footprint renormalization, and short-lag
+    temporal correlation.
+
+    Returns
+    -------
+    np.ndarray
+        The noise SD of each source (sources,).
+    """
     diag_var = np.diag(cov)
     if not np.isfinite(diag_var).all():
         return np.sqrt(diag_var / tau)
@@ -360,12 +439,7 @@ def _projected_trace_noise(
     z_all, cov_t, obs_src = wls
     out = np.empty(h.shape[1], dtype=np.float64)
     for k in range(h.shape[1]):
-        ok_k = (
-            obs_src[k]
-            & np.isfinite(z_all[k])
-            & np.isfinite(cov_t[k])
-            & (cov_t[k] > 0)
-        )
+        ok_k = obs_src[k] & np.isfinite(z_all[k]) & np.isfinite(cov_t[k]) & (cov_t[k] > 0)
         if ok_k.sum() < 16 or not (diag_var[k] > 0):
             out[k] = math.sqrt(max(0.0, float(diag_var[k])) / tau)
             continue
@@ -376,8 +450,7 @@ def _projected_trace_noise(
         var_ref_k = float(np.mean(cov_t[k, ok_k]))
         zc = np.where(
             ok_k,
-            (z_all[k] - mu0)
-            * np.sqrt(var_ref_k / np.where(ok_k, cov_t[k], 1.0)),
+            (z_all[k] - mu0) * np.sqrt(var_ref_k / np.where(ok_k, cov_t[k], 1.0)),
             0.0,
         )
         neg = ok_k & (zc < 0.0)
@@ -386,7 +459,7 @@ def _projected_trace_noise(
             continue
         g0 = float((zc[neg] ** 2).mean())
         quiet = ok_k & (np.abs(zc) <= 2.5 * math.sqrt(g0))
-        max_lag = min(max(int(math.floor(tau)), 0), 6, int(ok_k.sum()) // 4)
+        max_lag = min(max(math.floor(tau), 0), 6, int(ok_k.sum()) // 4)
         c_temp = _source_lag_factor(zc, quiet, tau, max_lag)
         out[k] = math.sqrt(g0 * c_temp / float(tau))
     return out
@@ -443,13 +516,13 @@ def activity_noise(
     *,
     pixel_var: np.ndarray | None = None,
     return_wls: bool = False,
-):
-    """Noise and SNR of the activity, as ``extractSources`` estimates them.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Noise and SNR of the activity, as extractSources estimates them.
 
     The variance of each pixel's residual is taken from its negative
     residuals, weighted by the freshness; the activity's noise follows
-    from the footprints by weighted least squares, over ``tau`` frames
-    (``snr_mode='diagonal'``), or directly from the WLS-projected negative
+    from the footprints by weighted least squares, over tau frames
+    (snr_mode='diagonal'), or directly from the WLS-projected negative
     and quiet residuals so spatial bilinear covariance and short-lag
     temporal correlation enter (``snr_mode='projected'``).
     When ``pixel_var`` is given, pixels with fewer than 8 negative
@@ -493,9 +566,7 @@ def activity_noise(
                 yb, np.asarray(finv, np.float64), h, resid_var
             )
         if snr_mode == "projected":
-            x_noise = _projected_trace_noise(
-                y, b, finv, h, resid_var, cov, tau, wls=wls
-            )
+            x_noise = _projected_trace_noise(y, b, finv, h, resid_var, cov, tau, wls=wls)
         else:
             x_noise = np.sqrt(np.diag(cov) / tau)
         x_snr = np.std(x, axis=1, ddof=1) / x_noise
@@ -504,10 +575,20 @@ def activity_noise(
     return resid_var, x_noise, x_snr
 
 
-def _bspline_parts(n_t: int, delta: float):
-    """Values and first column of the four splines at each frame."""
+def _bspline_parts(n_t: int, delta: float) -> tuple[np.ndarray, np.ndarray, int]:
+    """Values and first column of the four splines at each frame.
+
+    Returns
+    -------
+    vals : np.ndarray
+        The four splines' values at each frame, shape (frames, 4).
+    first : np.ndarray
+        Index of each frame's first spline coefficient.
+    n_coef : int
+        Number of coefficients (intervals + 3).
+    """
     t = np.arange(n_t, dtype=np.float64)
-    n = max(1, int(math.floor((n_t - 1) / delta + 0.5)))
+    n = max(1, math.floor((n_t - 1) / delta + 0.5))
     delta = max(n_t - 1, 1) / n
     u = t / delta
     i = np.minimum(np.floor(u), n - 1)
@@ -528,21 +609,30 @@ def _bspline_parts(n_t: int, delta: float):
 
 
 def bspline_basis(n_t: int, delta: float) -> sparse.csr_matrix:
-    """MATLAB's ``bsplineBasis``: uniform cubic B-splines on 0..n_t-1.
+    """MATLAB's bsplineBasis: uniform cubic B-splines on 0..n_t-1.
 
-    The knot spacing is adjusted from ``delta`` so that whole knot
+    The knot spacing is adjusted from delta so that whole knot
     intervals tile the trial. Sparse, frames x (intervals + 3).
+
+    Returns
+    -------
+    sparse.csr_matrix
+        The basis, frames x (intervals + 3).
     """
     vals, first, n_coef = _bspline_parts(n_t, delta)
     cols = first[:, None] + np.arange(4)[None, :]
     rows = np.broadcast_to(np.arange(n_t)[:, None], cols.shape)
-    return sparse.csr_matrix(
-        (vals.ravel(), (rows.ravel(), cols.ravel())), shape=(n_t, n_coef)
-    )
+    return sparse.csr_matrix((vals.ravel(), (rows.ravel(), cols.ravel())), shape=(n_t, n_coef))
 
 
 def _bspline_products(n_t: int, delta: float) -> sparse.csr_matrix:
-    """Products of the splines at each frame: frames x (coef * coef)."""
+    """Products of the splines at each frame: frames x (coef * coef).
+
+    Returns
+    -------
+    sparse.csr_matrix
+        The products, frames x (coef * coef).
+    """
     vals, first, n_coef = _bspline_parts(n_t, delta)
     cols = first[:, None] + np.arange(4)[None, :]
     prod = vals[:, :, None] * vals[:, None, :]
@@ -555,15 +645,21 @@ def _bspline_products(n_t: int, delta: float) -> sparse.csr_matrix:
 
 
 def curvature_penalty(n_coef: int) -> np.ndarray:
-    """Squared second differences of the spline coefficients, per interval."""
+    """Squared second differences of the spline coefficients, per interval.
+
+    Returns
+    -------
+    np.ndarray
+        The penalty matrix, n_coef x n_coef.
+    """
     d = np.zeros((n_coef - 2, n_coef))
     i = np.arange(n_coef - 2)
     d[i, i], d[i, i + 1], d[i, i + 2] = 1, -2, 1
     return d.T @ d / (n_coef - 3)
 
 
-def _bvls_fallback(g, c, lb, ub):
-    """One bounded QP by scipy, with the objective as given.
+def _bvls_fallback(g: np.ndarray, c: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+    """Solve one bounded QP by scipy, with the objective as given.
 
     Variables whose bounds coincide are set to them first, and the others
     solved with their contribution moved into the linear term: by
@@ -571,6 +667,11 @@ def _bvls_fallback(g, c, lb, ub):
     positive definite, and otherwise (G singular, so that the linear term
     may act alone along some direction) by L-BFGS-B on the objective
     itself. No ridge is added.
+
+    Returns
+    -------
+    np.ndarray
+        The solution (n,).
     """
     fixed = lb >= ub
     x = np.where(fixed, lb, 0.0)
@@ -598,8 +699,14 @@ def _bvls_fallback(g, c, lb, ub):
         if scale == 0:
             scale = 1.0  # no linear term: G's unit diagonal sets the scale
 
-        def objective(v):
-            """The objective and its gradient, over the linear term's scale."""
+        def objective(v: np.ndarray) -> tuple[float, np.ndarray]:
+            """Evaluate the objective and its gradient, over the linear term's scale.
+
+            Returns
+            -------
+            tuple
+                The objective value and its gradient.
+            """
             gv = gf @ v
             return (0.5 * v @ gv - cf @ v) / scale, (gv - cf) / scale
 
@@ -609,21 +716,40 @@ def _bvls_fallback(g, c, lb, ub):
             jac=True,
             method="L-BFGS-B",
             bounds=list(zip(lo, hi)),
-            options=dict(maxiter=20000, ftol=0.0, gtol=1e-12),
+            options={"maxiter": 20000, "ftol": 0.0, "gtol": 1e-12},
         ).x
     return x
 
 
-def _qp_objective(g, c, x):
-    """``x'Gx/2 - c'x`` of each problem of a stack."""
+def _qp_objective(g: np.ndarray, c: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Compute x'Gx/2 - c'x of each problem of a stack.
+
+    Returns
+    -------
+    np.ndarray
+        The objective of each problem (m,).
+    """
     return 0.5 * np.einsum("mi,mij,mj->m", x, g, x) - (c * x).sum(1)
 
 
-def _qp_backtrack(g, c, x, target, grad, lo, hi):
-    """Projected steps from x towards target that lower the objective.
+def _qp_backtrack(
+    g: np.ndarray,
+    c: np.ndarray,
+    x: np.ndarray,
+    target: np.ndarray,
+    grad: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+) -> np.ndarray:
+    """Take projected steps from x towards target that lower the objective.
 
     The step of each problem is halved until its objective decreases
     enough; a problem that finds no such step stays at x.
+
+    Returns
+    -------
+    np.ndarray
+        The new points, same shape as x.
     """
     f0 = _qp_objective(g, c, x)
     alpha = np.ones(x.shape[0])
@@ -649,15 +775,15 @@ def solve_box_qp(
     max_iter: int = 100,
     tol: float = 1e-10,
 ) -> tuple[np.ndarray, dict]:
-    """Minimize ``x'Gx/2 - c'x`` within bounds, for a stack of problems.
+    """Minimize x'Gx/2 - c'x within bounds, for a stack of problems.
 
     A projected Newton method on the free variables (exact for a
     quadratic once the active bounds are identified), run for all problems
     at once; a problem it does not finish goes to scipy's bounded-variable
     least squares. A variable whose row of G is zero enters the objective
-    through ``c`` alone: it goes to its upper bound where ``c`` is
-    positive, to its lower bound where ``c`` is negative, and to its
-    bound nearest zero where ``c`` is zero.
+    through c alone: it goes to its upper bound where c is
+    positive, to its lower bound where c is negative, and to its
+    bound nearest zero where c is zero.
 
     Parameters
     ----------
@@ -670,9 +796,9 @@ def solve_box_qp(
     -------
     x : ndarray of shape (m, n)
     info : dict
-        ``converged`` (per problem; False where the fallback was used) and
-        ``kkt``, the largest gradient component among the variables that
-        no bound holds, relative to the largest of ``c`` (both with G
+        converged (per problem; False where the fallback was used) and
+        kkt, the largest gradient component among the variables that
+        no bound holds, relative to the largest of c (both with G
         scaled to a unit diagonal). It is computed on the objective as
         given, also for the fallback's solutions; a warning is given if
         one of those is above 1e-6.
@@ -687,8 +813,16 @@ def solve_box_qp(
     lo, hi = lb / scale, ub / scale
     eye = np.eye(n)
 
-    def newton_point(gk, x, grad, active):
-        """Minimum over the free variables, the active ones held."""
+    def newton_point(
+        gk: np.ndarray, x: np.ndarray, grad: np.ndarray, active: np.ndarray
+    ) -> np.ndarray:
+        """Compute the minimum over the free variables, the active ones held.
+
+        Returns
+        -------
+        np.ndarray
+            The new points, same shape as x.
+        """
         free = ~active
         gm = gk * (free[:, :, None] & free[:, None, :])
         gm = gm + eye[None] * active[:, :, None]
@@ -700,8 +834,15 @@ def solve_box_qp(
             step = np.linalg.solve(gm + 1e-12 * eye[None], rhs)
         return x + step[..., 0]
 
-    def kkt_residual(x):
-        """Gradient, active bounds and the largest free gradient."""
+    def kkt_residual(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute the gradient, active bounds and the largest free gradient.
+
+        Returns
+        -------
+        tuple
+            (grad, active, kkt): the gradient, the mask of variables a
+            bound holds, and the largest gradient among the others.
+        """
         grad = np.einsum("mij,mj->mi", gs, x) - cs
         active = ((x <= lo) & (grad > 0)) | ((x >= hi) & (grad < 0)) | dead
         return grad, active, np.where(active, 0.0, np.abs(grad)).max(1)
@@ -717,15 +858,11 @@ def solve_box_qp(
         todo = ~done
         gk, xt, gt = gs[todo], x[todo], grad[todo]
         target = newton_point(gk, xt, gt, active[todo])
-        x[todo] = _qp_backtrack(
-            gk, cs[todo], xt, target, gt, lo[todo], hi[todo]
-        )
+        x[todo] = _qp_backtrack(gk, cs[todo], xt, target, gt, lo[todo], hi[todo])
     for i in np.nonzero(~done)[0]:
         keep = ~dead[i]
         xi = np.zeros(n)
-        xi[keep] = _bvls_fallback(
-            gs[i][np.ix_(keep, keep)], cs[i][keep], lo[i][keep], hi[i][keep]
-        )
+        xi[keep] = _bvls_fallback(gs[i][np.ix_(keep, keep)], cs[i][keep], lo[i][keep], hi[i][keep])
         x[i] = xi
     kkt = kkt_residual(x)[2] / grad_scale
     if np.any(kkt[~done] > 1e-6):
@@ -742,20 +879,28 @@ def solve_box_qp(
 
 
 def surround_operators(sel: np.ndarray, params: SolverParams) -> list:
-    """The three surround filters as pixels x pixels matrices.
+    """Return the three surround filters as pixels x pixels matrices.
 
     Dense where the filter reaches a good share of the pixels (a small
     subproblem), sparse otherwise.
+
+    Returns
+    -------
+    list
+        One matrix per filter of params.bfilter, dense or sparse.
     """
     ops = [conv_operator(sel, f) for f in params.bfilter]
-    return [
-        op.toarray() if op.nnz > 0.05 * op.shape[0] * op.shape[1] else op
-        for op in ops
-    ]
+    return [op.toarray() if op.nnz > 0.05 * op.shape[0] * op.shape[1] else op for op in ops]
 
 
 def get_surround(hp: np.ndarray, operators: list) -> np.ndarray:
-    """MATLAB's ``getSurround``: ``(filters, pixels, frames)``."""
+    """MATLAB's getSurround: (filters, pixels, frames).
+
+    Returns
+    -------
+    np.ndarray
+        The surround predictors, shape (filters, pixels, frames).
+    """
     return np.stack([op @ hp for op in operators])
 
 
@@ -770,31 +915,29 @@ def baseline_programs(
     operators: list | None = None,
     offset: np.ndarray | None = None,
 ) -> dict:
-    """The per-pixel quadratic programs of ``fitB``.
+    """Build the per-pixel quadratic programs of fitB.
 
     Each pixel's coefficients are those of its sources' contributions,
     the three surround predictors and the baseline spline, in that order.
-    With ``offset`` (pixels x frames), the programs fit ``y - offset``:
+    With offset (pixels x frames), the programs fit y - offset:
     the baseline is then the offset plus the surround and spline parts
-    (``SolverParams.baseline_mode`` 'fit_from'). The coefficients' bounds
-    still scale with the mean of ``y``.
+    (SolverParams.baseline_mode 'fit_from'). The coefficients' bounds
+    still scale with the mean of y.
 
     Returns
     -------
     dict
-        ``g`` (pixels x n x n) and ``c`` (pixels x n): the normal
+        g (pixels x n x n) and c (pixels x n): the normal
         equations, with the curvature penalty on the spline block;
-        ``lb``, ``ub``: the bounds; ``surround`` (3 x pixels x frames) and
-        ``spline`` (frames x coefficients, sparse): the baseline's
-        predictors; ``n_sources``.
+        lb, ub: the bounds; surround (3 x pixels x frames) and
+        spline (frames x coefficients, sparse): the baseline's
+        predictors; n_sources.
     """
     n_px, n_t = y.shape
     n_src = h.shape[1]
     hx = h @ x
     target = y if offset is None else y - offset
-    _, hp = split_freq(
-        target - hx, 2 * params.denoise_window, params.lp_factor
-    )
+    _, hp = split_freq(target - hx, 2 * params.denoise_window, params.lp_factor)
     hp[np.isnan(hp)] = 0
     if operators is None:
         operators = surround_operators(sel, params)
@@ -850,9 +993,7 @@ def baseline_programs(
     wide = 10 * scale[:, None] * np.ones((1, n))
     lb = -wide
     lb[:, :n_src] = 0
-    return dict(
-        g=g, c=c, lb=lb, ub=wide, surround=sur, spline=bs, n_sources=n_src
-    )
+    return {"g": g, "c": c, "lb": lb, "ub": wide, "surround": sur, "spline": bs, "n_sources": n_src}
 
 
 def baseline_from_coef(
@@ -861,8 +1002,16 @@ def baseline_from_coef(
     min_baseline: float,
     offset: np.ndarray | None = None,
 ) -> np.ndarray:
-    """The baseline of ``fitB`` from its coefficients: surround + spline
-    (plus the offset the programs were formed with, if any)."""
+    """Compute the baseline of fitB from its coefficients.
+
+    The baseline is surround + spline (plus the offset the programs were
+    formed with, if any).
+
+    Returns
+    -------
+    np.ndarray
+        The baseline (pixels x frames), bounded below by min_baseline.
+    """
     n_src = programs["n_sources"]
     sur, bs = programs["surround"], programs["spline"]
     d = n_src + sur.shape[0]
@@ -885,14 +1034,14 @@ def fit_baseline(
     return_info: bool = False,
     offset: np.ndarray | None = None,
     min_baseline: float | None = None,
-):
-    """MATLAB's ``fitB``: the baseline given the activity, per pixel.
+) -> np.ndarray | tuple[np.ndarray, dict]:
+    """MATLAB's fitB: the baseline given the activity, per pixel.
 
-    For each pixel, a bounded weighted least-squares fit of ``y`` to the
+    For each pixel, a bounded weighted least-squares fit of y to the
     sources' contributions (>= 0), three fast predictors from the
     surrounding pixels and a slow cubic B-spline with a curvature penalty.
     The baseline is the fit without the sources' part, bounded below by
-    ``params.min_baseline``.
+    params.min_baseline.
 
     Parameters
     ----------
@@ -907,7 +1056,7 @@ def fit_baseline(
     sel : ndarray of bool
         The crop of selected pixels.
     operators : list, optional
-        :func:`surround_operators` of ``sel``, to reuse them.
+        :func:`surround_operators` of sel, to reuse them.
     return_info : bool
         Also return the coefficients and the programs' convergence.
     offset : ndarray of shape (pixels, frames), optional
@@ -918,16 +1067,12 @@ def fit_baseline(
     Returns
     -------
     b : ndarray of shape (pixels, frames)
-    info : dict, if ``return_info``
-        ``coef`` (pixels x (sources + 3 + spline coefficients)), and
-        ``converged`` and ``kkt`` of :func:`solve_box_qp`.
+    info : dict, if return_info
+        coef (pixels x (sources + 3 + spline coefficients)), and
+        converged and kkt of :func:`solve_box_qp`.
     """
-    programs = baseline_programs(
-        b0, y, x, h, finv, sel, params, operators, offset
-    )
-    coef, info = solve_box_qp(
-        programs["g"], programs["c"], programs["lb"], programs["ub"]
-    )
+    programs = baseline_programs(b0, y, x, h, finv, sel, params, operators, offset)
+    coef, info = solve_box_qp(programs["g"], programs["c"], programs["lb"], programs["ub"])
     mb = params.min_baseline if min_baseline is None else float(min_baseline)
     b = baseline_from_coef(coef, programs, mb, offset)
     if return_info:
@@ -992,7 +1137,7 @@ def gain_programs(
     gain_prior_sd: float = 0.0,
     s0_var: np.ndarray | None = None,
 ) -> dict:
-    """Per-pixel programs of the gain fit, ``fitB``'s with one predictor.
+    """Per-pixel programs of the gain fit, fitB's with one predictor.
 
     Each pixel's data are fitted by its sources' contributions (each with
     a coefficient >= 0, as in :func:`baseline_programs`) and a gain times
@@ -1005,8 +1150,8 @@ def gain_programs(
     Returns
     -------
     dict
-        ``g`` (pixels x n x n), ``c`` (pixels x n), ``lb``, ``ub`` with
-        ``n = sources + 1`` (the gain last), and ``n_sources``.
+        g (pixels x n x n), c (pixels x n), lb, ub with
+        n = sources + 1 (the gain last), and n_sources.
     """
     n_px, _ = y.shape
     n_src = h.shape[1]
@@ -1039,7 +1184,7 @@ def gain_programs(
         scale = np.fmax(1e-3, y.mean(1))
         ub = 10 * scale[:, None] * np.ones((1, n))
         ub[:, n_src] = GAIN_MAX
-    return dict(g=g, c=c, lb=lb, ub=ub, n_sources=n_src)
+    return {"g": g, "c": c, "lb": lb, "ub": ub, "n_sources": n_src}
 
 
 def fit_gain(
@@ -1054,7 +1199,7 @@ def fit_gain(
     gain_fit_mode: str = "qp",
     s0_var: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The baseline ``max(min_baseline, gain * predictor)`` per pixel.
+    """Return the baseline max(min_baseline, gain * predictor) per pixel.
 
     When ``gain_fit_mode == 'qp'``, solves :func:`gain_programs` by
     :func:`solve_box_qp`. When ``gain_fit_mode == 'wls'``, computes the
@@ -1119,49 +1264,49 @@ def shared_time_course(
     halves: tuple | None = None,
     s0_var: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """A factor per frame shared by pixels, and how it was shrunk.
+    """Estimate a factor per frame shared by pixels, and how it was shrunk.
 
-    From pixels (outside the footprints) with data ``y``, predicted
-    baseline ``q`` and sources' part ``src`` (all pixels x frames): per
-    frame, the weighted least-squares factor of ``q`` in ``y - src``,
+    From pixels (outside the footprints) with data y, predicted
+    baseline q and sources' part src (all pixels x frames): per
+    frame, the weighted least-squares factor of q in y - src,
 
         c_t = sum_p w r q / sum_p w q^2,  r = y - src,
         w = 1 / (F (q + src + 1))  (the solver's loss weights),
 
-    whose sampling variance is ``alpha / sum_p w q^2``, with ``alpha`` the
+    whose sampling variance is alpha / sum_p w q^2, with alpha the
     mean weighted squared residual of the observed samples (not filled in)
     of the reliable frames (1 if the loss's variance model holds).
     Each frame's factor is then shrunk towards their precision-weighted
-    mean ``m`` by the empirical-Bayes weight ``s2 / (s2 + var_t)``, where
-    ``s2`` is the variance of the factors about ``m`` beyond their
+    mean m by the empirical-Bayes weight s2 / (s2 + var_t), where
+    s2 is the variance of the factors about m beyond their
     sampling variance (at least 0), estimated from the reliable frames
-    (sampling variance at most ``RELIABLE_FACTOR`` times its median, or
+    (sampling variance at most RELIABLE_FACTOR times its median, or
     times ten times its 10th percentile if that is lower; this leaves out
     filled-in frames, also where they are most of the trial). Without a
-    shared change the factor is ``m`` throughout.
+    shared change the factor is m throughout.
 
-    How ``s2`` is estimated:
+    How s2 is estimated:
 
-    - with ``halves`` (two boolean masks over the pixels, spatially apart:
+    - with halves (two boolean masks over the pixels, spatially apart:
       the solver splits the outside pixels at their median column or row
-      with a gap): ``s2`` is the covariance over the reliable frames of
+      with a gap): s2 is the covariance over the reliable frames of
       the factors estimated from each half alone. A change shared by the
       pixels appears in both halves; noise shared only by neighbouring
       pixels (the 200 Hz frames are resampled, so neighbours share
       photons) does not. The sampling variance of each frame is then the
-      factors' remaining variance, ``var(c) - s2``, apportioned by the
-      frame's precision. With fewer than ``MIN_HALF`` pixels in a half,
-      ``s2`` is 0.
-    - without: ``s2`` is the factors' variance beyond the sampling
+      factors' remaining variance, var(c) - s2, apportioned by the
+      frame's precision. With fewer than MIN_HALF pixels in a half,
+      s2 is 0.
+    - without: s2 is the factors' variance beyond the sampling
       variance that independent pixel noise would give. This holds only
-      for independent noise (it over-estimates ``s2`` on resampled
+      for independent noise (it over-estimates s2 on resampled
       frames).
 
     Returns
     -------
     c : ndarray of shape (frames,)
     info : dict
-        ``raw`` (the unshrunk factors), ``mean`` (m), ``alpha``, ``s2``.
+        raw (the unshrunk factors), mean (m), alpha, s2.
     """
     y, q, src = (np.asarray(a, np.float64) for a in (y, q, src))
     if s0_var is None:
@@ -1178,7 +1323,7 @@ def shared_time_course(
     raw = np.ones(n_t)
     raw[ok] = num[ok] / den[ok]
     if not ok.any():
-        return raw, dict(raw=raw, mean=1.0, alpha=float("nan"), s2=0.0)
+        return raw, {"raw": raw, "mean": 1.0, "alpha": float("nan"), "s2": 0.0}
     m = float(num[ok].sum() / den[ok].sum())
     raw[~ok] = m
     # reliable frames: sampling variance (proportional to 1 / den) at most
@@ -1198,7 +1343,7 @@ def shared_time_course(
     alpha = float((w * (r - raw * q) ** 2)[seen].sum() / dof)
     var_t = alpha * inv
     spread = float(((raw[rel] - m) ** 2).sum() / max(int(rel.sum()) - 1, 1))
-    record = dict(raw=raw, mean=m, alpha=alpha, var_raw=spread)
+    record = {"raw": raw, "mean": m, "alpha": alpha, "var_raw": spread}
     if halves is None:
         s2 = max(0.0, spread - float(var_t[rel].mean()))
     else:
@@ -1220,13 +1365,22 @@ def shared_time_course(
     return c, record
 
 
-def _shared_variance_halves(w, r, q, rel, halves):
-    """Covariance of two halves' factors over the reliable frames (>= 0).
+def _shared_variance_halves(
+    w: np.ndarray, r: np.ndarray, q: np.ndarray, rel: np.ndarray, halves: tuple
+) -> tuple[float, float, np.ndarray]:
+    """Compute the covariance of two halves' factors over the reliable frames (>= 0).
 
-    Returns ``(s2, cov, both)``: ``both`` are the frames reliable for the
-    whole set and for each half, over which the covariance is taken.
-    ``s2`` is 0 when a half has fewer than ``MIN_HALF`` pixels or fewer
-    than two frames are reliable in both.
+    Returns
+    -------
+    s2 : float
+        The covariance, at least 0. It is 0 when a half has fewer than
+        MIN_HALF pixels or fewer than two frames are reliable in both.
+    cov : float
+        The covariance before it is bounded below by 0 (NaN where s2 is
+        0 for lack of pixels or frames).
+    both : np.ndarray
+        The frames reliable for the whole set and for each half, over which
+        the covariance is taken.
     """
     a, b = (np.asarray(x, dtype=bool) for x in halves)
     if a.sum() < MIN_HALF or b.sum() < MIN_HALF:
@@ -1250,12 +1404,17 @@ def _shared_variance_halves(w, r, q, rel, halves):
 
 
 def reliable_frames(den: np.ndarray) -> np.ndarray:
-    """Frames whose factor is reliable, from its precision ``den``.
+    """Frames whose factor is reliable, from its precision den.
 
-    A frame is reliable if ``den`` is positive and its sampling variance
-    (proportional to ``1 / den``) is at most ``RELIABLE_FACTOR`` times its
+    A frame is reliable if den is positive and its sampling variance
+    (proportional to 1 / den) is at most RELIABLE_FACTOR times its
     median over those frames, or times ten times its 10th percentile if
     that is lower (for trials where most frames are filled in).
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask of the reliable frames, same shape as den.
     """
     den = np.asarray(den, dtype=np.float64)
     ok = den > 0
@@ -1268,12 +1427,14 @@ def reliable_frames(den: np.ndarray) -> np.ndarray:
     return out
 
 
-def outside_halves(sel: np.ndarray, outside: np.ndarray, gap: float = 1.0):
+def outside_halves(
+    sel: np.ndarray, outside: np.ndarray, gap: float = 1.0
+) -> tuple[np.ndarray, np.ndarray]:
     """Two spatially separate halves of the outside pixels.
 
     The outside pixels (a boolean mask over the subproblem's pixels, in
-    ``sel``'s column-major order) are split at their median column, or
-    row if they extend further in rows; pixels within ``gap`` of the
+    sel's column-major order) are split at their median column, or
+    row if they extend further in rows; pixels within gap of the
     median are left out, so that the halves share no neighbours.
 
     Returns
@@ -1303,26 +1464,26 @@ def fit_network_gain(
     s0_var: np.ndarray | None = None,
     min_baseline: float | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """The baseline step of the 'gain' and 'gain_shared' modes.
+    """Fit the baseline step of the 'gain' and 'gain_shared' modes.
 
-    'gain': ``B = g_p * b_ext`` with one gain per pixel
-    (:func:`fit_gain`). 'gain_shared' (``shared``): ``B = g_p * b_ext *
-    c_t``. The gains are fitted first with ``c = 1``; ``c`` is then
+    'gain': B = g_p * b_ext with one gain per pixel
+    (:func:`fit_gain`). 'gain_shared' (shared): B = g_p * b_ext *
+    c_t. The gains are fitted first with c = 1; c is then
     estimated from the pixels where every footprint is below
-    ``params.outside_footprint`` of its largest value
+    params.outside_footprint of its largest value
     (:func:`shared_time_course`; held at 1 with fewer than
-    ``MIN_OUTSIDE`` such pixels), and the gains are fitted again with
-    ``b_ext * c`` as the predictor.
+    MIN_OUTSIDE such pixels), and the gains are fitted again with
+    b_ext * c as the predictor.
 
     Parameters
     ----------
     b0 : ndarray of shape (pixels, frames)
-        Current baseline (sets ``fitB``'s weights).
+        Current baseline (sets fitB's weights).
     b_ext : ndarray of shape (pixels, frames)
         The external baseline.
     y, finv : ndarray of shape (pixels, frames)
     x : ndarray of shape (sources, frames)
-        Activity (thresholded, as for ``fitB``).
+        Activity (thresholded, as for fitB).
     h : ndarray of shape (pixels, sources)
     params : SolverParams
     shared : bool
@@ -1344,8 +1505,8 @@ def fit_network_gain(
     -------
     b : ndarray of shape (pixels, frames)
     info : dict
-        ``gain`` (pixels); with ``shared``: ``shared`` (frames, c),
-        ``n_outside``, and the :func:`shared_time_course` record.
+        gain (pixels); with shared: shared (frames, c),
+        n_outside, and the :func:`shared_time_course` record.
     """
     prior_sd = (
         getattr(params, "gain_prior_sd", 0.0)
@@ -1372,7 +1533,7 @@ def fit_network_gain(
         gain_fit_mode=fit_mode,
         s0_var=s0_var,
     )
-    info = dict(gain=coef[:, -1].copy())
+    info = {"gain": coef[:, -1].copy()}
     if not shared:
         return b, info
     n_src = h.shape[1]
@@ -1407,7 +1568,14 @@ def fit_network_gain(
 
 
 def source_f0(h: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Footprint-weighted baseline of each source (sources x frames)."""
+    """Footprint-weighted baseline of each source (sources x frames).
+
+    Returns
+    -------
+    np.ndarray
+        The baseline of each source, shape (sources, frames): the footprint-weighted
+        average of the baseline b over the pixels.
+    """
     return (h.T @ b) / (h * h).sum(0)[:, None]
 
 
@@ -1419,7 +1587,9 @@ around the footprint's peak pixel."""
 def core_mask(
     h: np.ndarray, rows: np.ndarray, cols: np.ndarray, half: int = CORE_HALF
 ) -> np.ndarray:
-    """Each source's core: the pixels within ``half`` pixels (in row and in
+    """Return each source's core.
+
+    The core is the pixels within half pixels (in row and in
     column) of its footprint's peak pixel.
 
     Parameters
@@ -1430,22 +1600,25 @@ def core_mask(
         The pixels' positions (any common frame).
     half : int
         Half-width of the core: 0 is the peak pixel alone, 1 the 3 x 3
-        around it (pixels that are not among ``rows``, ``cols`` are not in
+        around it (pixels that are not among rows, cols are not in
         it).
 
     Returns
     -------
     ndarray of bool, shape (pixels, sources)
         No pixel for a source whose footprint is 0 everywhere.
+
+    Raises
+    ------
+    ValueError
+        If h, rows and cols disagree in the number of pixels, or half is
+        negative.
     """
     h = np.asarray(h, dtype=np.float64)
     rows = np.asarray(rows).ravel()
     cols = np.asarray(cols).ravel()
     if h.shape[0] != rows.size or rows.size != cols.size:
-        raise ValueError(
-            f"{h.shape[0]} footprint pixels and {rows.size} rows, "
-            f"{cols.size} columns"
-        )
+        raise ValueError(f"{h.shape[0]} footprint pixels and {rows.size} rows, {cols.size} columns")
     if half < 0:
         raise ValueError("half must not be negative")
     if h.shape[0] == 0:
@@ -1468,9 +1641,9 @@ def source_core_f0(
     """Baseline of each source's core in footprint units (sources x frames).
 
     The baseline summed over the core (:func:`core_mask`) divided by the
-    share of the footprint in it, ``sum_C b / sum_C h``. A source's dF in
-    footprint units divided by this is the dF/F of its core, ``sum_C (h dF)
-    / sum_C b``: the flux of the source's activity in the core over the
+    share of the footprint in it, sum_C b / sum_C h. A source's dF in
+    footprint units divided by this is the dF/F of its core, sum_C (h dF)
+    / sum_C b: the flux of the source's activity in the core over the
     baseline there. Unlike :func:`source_f0`, whose weights are the
     footprint itself, it does not depend on how far the footprint reaches
     beyond the core. NaN for a source without a footprint.

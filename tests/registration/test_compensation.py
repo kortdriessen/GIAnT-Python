@@ -1,11 +1,16 @@
 """Online-motion compensation (compensateOnline) on synthetic data."""
 
+from collections.abc import Sequence
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
+from giant_python.io.slap2_raster import RasterLayout
 from giant_python.registration import multiroi
 from giant_python.registration.compensation import (
+    LineOffsets,
     dmd_y,
     frame_offsets,
     line_offsets,
@@ -14,9 +19,12 @@ from giant_python.registration.sources import make_source
 
 from .synthetic import make_layout, online_offsets, write_recording
 
+# the layout, its online offsets (x, y_header, y_dmd) and the true motion
+OnlineRecording = tuple[RasterLayout, tuple[np.ndarray, np.ndarray, np.ndarray], np.ndarray]
 
-def test_dmd_y_leads_header_switches():
-    """y switches 2 lines early, 6 with x, never before the last switch."""
+
+def test_dmd_y_leads_header_switches() -> None:
+    """Y switches 2 lines early, 6 with x, never before the last switch."""
     x = np.array([0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2])
     y = np.array([0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 5, 5, 7, 7])
     sw = np.flatnonzero((np.diff(x) != 0) | (np.diff(y) != 0)) + 2
@@ -30,14 +38,19 @@ def test_dmd_y_leads_header_switches():
     x2 = np.array([0, 0, 0, 0, 0, 0, 0, 0, 3, 3])
     y2 = np.array([0, 0, 0, 0, 0, 0, 0, 0, 4, 4])
     sw2 = np.array([9])
-    np.testing.assert_array_equal(
-        dmd_y(x2, y2, sw2), [0, 0, 4, 4, 4, 4, 4, 4, 4, 4]
-    )
+    np.testing.assert_array_equal(dmd_y(x2, y2, sw2), [0, 0, 4, 4, 4, 4, 4, 4, 4, 4])
 
 
 @pytest.fixture(scope="module")
-def online_recording(tmp_path_factory):
-    """Synthetic recording whose online offsets move the DMD pattern."""
+def online_recording(tmp_path_factory: pytest.TempPathFactory) -> OnlineRecording:
+    """Synthetic recording whose online offsets move the DMD pattern.
+
+    Returns
+    -------
+    OnlineRecording
+        The raster layout, its online offsets (x, y_header, y_dmd) and the true
+        motion.
+    """
     path = tmp_path_factory.mktemp("rec") / "online_DMD1-TRIAL000001.dat"
     layout = make_layout(path, n_cycles=1400, seed=5)
     online = online_offsets(layout.total_lines)
@@ -45,7 +58,7 @@ def online_recording(tmp_path_factory):
     return layout, online, truth
 
 
-def test_line_offsets_reproduce_dmd_timing(online_recording):
+def test_line_offsets_reproduce_dmd_timing(online_recording: OnlineRecording) -> None:
     """Headers decode, y_eff equals the generator's DMD y."""
     layout, (x, y, y_dmd), _ = online_recording
     off = line_offsets(layout, (1, layout.total_lines))
@@ -60,8 +73,25 @@ def test_line_offsets_reproduce_dmd_timing(online_recording):
     assert part.x[0] == x[lo - 1] and part.x[-1] == x[hi - 1]
 
 
-def frames_reference(layout, former_samples, offsets, times, dt, box):
-    """Compensated weighted means by the definition (slow loops)."""
+def frames_reference(
+    layout: RasterLayout,
+    former_samples: np.ndarray,
+    offsets: LineOffsets,
+    times: np.ndarray,
+    dt: int,
+    box: Sequence[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compensated weighted means by the definition (slow loops).
+
+    Returns
+    -------
+    num : np.ndarray
+        (channels, frames, h, w) sums of the weighted, compensated samples
+        landing on each pixel of box.
+    den : np.ndarray
+        Same shape as num: the sums of the weights, so num / den is the
+        compensated weighted mean.
+    """
     p, total = layout.lines_per_cycle, layout.total_lines
     r0, r1, c0, c1 = box
     h, w = r1 - r0 + 1, c1 - c0 + 1
@@ -85,7 +115,7 @@ def frames_reference(layout, former_samples, offsets, times, dt, box):
     return num, den
 
 
-def test_compensated_frames_match_definition(online_recording):
+def test_compensated_frames_match_definition(online_recording: OnlineRecording) -> None:
     """Each sample moves by its line's offset minus the frame's."""
     from giant_python.io.slap2_raster import read_raster_samples
     from giant_python.registration.frames import FrameFormer
@@ -102,43 +132,48 @@ def test_compensated_frames_match_definition(online_recording):
         former.cols.min(),
         former.cols.max(),
     )
-    num, den = frames_reference(
-        layout, samples, src.compensation, times, 20, box
-    )
+    num, den = frames_reference(layout, samples, src.compensation, times, 20, box)
     with np.errstate(invalid="ignore"):
         want = (num / den).astype(np.float32)
     got = src.window.image(vals, float("nan")).numpy()
     np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
     np.testing.assert_allclose(got, want, rtol=1e-6)
-    np.testing.assert_allclose(
-        src.window.image(fresh, 0.0).numpy(), den[0], rtol=1e-6
-    )
+    np.testing.assert_allclose(src.window.image(fresh, 0.0).numpy(), den[0], rtol=1e-6)
 
 
-def total_motion_error(res, adata, truth, header):
+def total_motion_error(
+    res: multiroi.TrialRegistration,
+    adata: dict,
+    truth: np.ndarray,
+    header: tuple[np.ndarray, np.ndarray],
+) -> float:
     """RMS error of the total motion against the kernel-averaged truth.
 
     Compensated: motion plus each frame's reference offset (relative to
-    ``refOffset``). Uncompensated: motion plus the header offsets at the
-    frame's line (``header = (x, y)``), as GIAnT-MATLAB's transplant
+    refOffset). Uncompensated: motion plus the header offsets at the
+    frame's line (header = (x, y)), as GIAnT-MATLAB's transplant
     evaluation adds them.
+
+    Returns
+    -------
+    float
+        Root-mean-square error of the motion estimate after removing its median
+        offset from the truth.
     """
     dt = 20
     kernel = np.exp(-np.abs(np.arange(-3 * dt, 3 * dt + 1)) / dt)
     kernel /= kernel.sum()
-    true = np.stack(
-        [np.convolve(truth[:, i], kernel, "same") for i in (0, 1)]
-    )[:, res.ds_frames - 1]
+    true = np.stack([np.convolve(truth[:, i], kernel, "same") for i in (0, 1)])[
+        :, res.ds_frames - 1
+    ]
     est = np.stack([res.motion_r, res.motion_c])
     oc = adata["slap2"]["onlineCompensation"]
     if oc["enabled"].item():
         ref = oc["refOffset"].ravel()
-        est = est + np.stack(
-            [
-                oc["frameRefY"].ravel() - ref[1],
-                oc["frameRefX"].ravel() - ref[0],
-            ]
-        )
+        est = est + np.stack([
+            oc["frameRefY"].ravel() - ref[1],
+            oc["frameRefX"].ravel() - ref[0],
+        ])
     else:
         x, y = header
         est = est + np.stack([y[res.ds_frames - 1], x[res.ds_frames - 1]])
@@ -148,8 +183,8 @@ def total_motion_error(res, adata, truth, header):
 
 
 def test_compensated_registration_recovers_motion(
-    online_recording, tmp_path, monkeypatch
-):
+    online_recording: OnlineRecording, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Total motion follows the truth with compensation, not without."""
     from giant_python.io.hdf5 import load_struct_h5
 
@@ -157,9 +192,7 @@ def test_compensated_registration_recovers_motion(
     monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
     errors = {}
     for comp in (True, False):
-        params = multiroi.MultiRoiRegistrationParams(
-            maxshift=6, compensate_online=comp
-        )
+        params = multiroi.MultiRoiRegistrationParams(maxshift=6, compensate_online=comp)
         res = multiroi.register_trial(
             layout.files[0],
             1,
@@ -178,7 +211,7 @@ def test_compensated_registration_recovers_motion(
     assert errors[True] < errors[False] / 3
 
 
-def test_compensation_on_cuda_matches_cpu(online_recording):
+def test_compensation_on_cuda_matches_cpu(online_recording: OnlineRecording) -> None:
     """Compensated frames agree on CUDA and CPU (skipped without a GPU)."""
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device")

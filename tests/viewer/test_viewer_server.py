@@ -5,34 +5,43 @@ import json
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from email.message import Message
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from giant_python.cli import build_parser
-from giant_python.viewer.server import make_server, make_store
+from giant_python.viewer.server import Store, make_server, make_store
 
-from .synthetic import H, N_TRIALS, W, write_session
+from .synthetic import N_TRIALS, H, W, write_session
 
 
 @pytest.fixture
-def server(tmp_path):
-    """A running server on a synthetic session with two runs."""
+def server(tmp_path: Path) -> Iterator[tuple[str, Store]]:
+    """Start a running server on a synthetic session with two runs.
+
+    Yields
+    ------
+    url : str
+        The server's address.
+    store : Store
+        The store of runs the server serves.
+    """
     syn = write_session(tmp_path, "patchwise")
-    args = build_parser().parse_args(
-        [
-            "view",
-            f"net={syn['run']}",
-            f"other={syn['run']}",
-            "--moco-dir",
-            str(syn["moco"]),
-            "--baseline-dir",
-            str(syn["base"]),
-            "--port",
-            "0",
-            "--no-browser",
-        ]
-    )
+    args = build_parser().parse_args([
+        "view",
+        f"net={syn['run']}",
+        f"other={syn['run']}",
+        "--moco-dir",
+        str(syn["moco"]),
+        "--baseline-dir",
+        str(syn["base"]),
+        "--port",
+        "0",
+        "--no-browser",
+    ])
     assert isinstance(args, argparse.Namespace) and args.command == "view"
     store = make_store(args)
     srv = make_server(store, "127.0.0.1", 0)
@@ -43,13 +52,21 @@ def server(tmp_path):
     srv.server_close()
 
 
-def _get(url):
-    """Body and headers of a GET."""
+def _get(url: str) -> tuple[bytes, Message]:
+    """Body and headers of a GET.
+
+    Returns
+    -------
+    body : bytes
+        The response body.
+    headers : Message
+        The response headers.
+    """
     with urllib.request.urlopen(url, timeout=60) as r:
         return r.read(), r.headers
 
 
-def test_api(server):
+def test_api(server: tuple[str, Store]) -> None:
     """Every endpoint answers with the expected shapes."""
     base, store = server
     body, _ = _get(base + "/")
@@ -66,10 +83,7 @@ def test_api(server):
     s = json.loads(_get(base + "/api/source?path=1&run=net&id=1")[0])
     assert len(s["trial_rc"]) == N_TRIALS and s["events"]
     tb, hd = _get(base + "/api/source_traces?path=1&run=net&id=1")
-    assert (
-        np.frombuffer(tb, np.float32).size
-        == 4 * store.runs[0].path(1).lines.size
-    )
+    assert np.frombuffer(tb, np.float32).size == 4 * store.runs[0].path(1).lines.size
     st = json.loads(_get(base + "/api/trial?path=1&trial=0")[0])
     n_layers = len(st["layers"])
     assert n_layers == 1 + 2 * 2 + 1 + 2  # movie, 2 runs x 2, base, 2 res
@@ -86,7 +100,7 @@ def test_api(server):
     assert json.loads(_get(base + "/api/progress?key=1/0")[0]) == {"msg": ""}
 
 
-def test_api_errors(server):
+def test_api_errors(server: tuple[str, Store]) -> None:
     """Unknown paths and bad keys are errors, not crashes."""
     base, _ = server
     with pytest.raises(urllib.error.HTTPError) as e:
@@ -103,7 +117,7 @@ def test_api_errors(server):
     assert e.value.code == 400
 
 
-def test_runs_must_share_the_activity_channel(tmp_path):
+def test_runs_must_share_the_activity_channel(tmp_path: Path) -> None:
     """Runs read with different activity channels are not compared."""
     from giant_python.viewer.run import SiloRun
     from giant_python.viewer.server import Store
@@ -125,7 +139,7 @@ def test_runs_must_share_the_activity_channel(tmp_path):
         Store([a, b], session)
 
 
-def test_large_valid_kernel_is_reported(tmp_path):
+def test_large_valid_kernel_is_reported(tmp_path: Path) -> None:
     """A 9 x 9 support (81 values) is still described."""
     import h5py
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, List, Tuple, cast
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -13,10 +13,10 @@ from .geometry import ref_pixs_to_drc
 
 def expand_psf(
     psf2d: np.ndarray, ex_fac: int = 2
-) -> Tuple[torch.Tensor, Tuple[int, int], torch.Tensor, Tuple[int, int]]:
+) -> tuple[torch.Tensor, tuple[int, int], torch.Tensor, tuple[int, int]]:
     """Normalize a PSF and build a center-aligned higher-resolution copy.
 
-    The expanded PSF is an ``ex_fac``x up-sampled cubic-spline interpolation
+    The expanded PSF is an ex_facx up-sampled cubic-spline interpolation
     that keeps the center aligned. Localization constructs its center/surround
     filter separately with :func:`gaussian_kernel_2d`.
 
@@ -32,11 +32,11 @@ def expand_psf(
     psf_tensor : torch.Tensor
         Sum-normalized PSF.
     psf_center : tuple of int
-        ``(row, col)`` center of ``psf_tensor``.
+        (row, col) center of psf_tensor.
     psf_tensor_expanded : torch.Tensor
         Sum-normalized expanded PSF.
     psf_center_expanded : tuple of int
-        ``(row, col)`` center of ``psf_tensor_expanded``.
+        (row, col) center of psf_tensor_expanded.
     """
     psf_arr = np.asarray(psf2d, dtype=np.float32)
     psf_tensor = torch.from_numpy(psf_arr).float()
@@ -46,21 +46,11 @@ def expand_psf(
 
     expanded_center_y = (psf_shape[0] * ex_fac - 1) / 2
     expanded_center_x = (psf_shape[1] * ex_fac - 1) / 2
-    orig_y = torch.linspace(
-        -expanded_center_y, expanded_center_y, psf_shape[0]
-    )
-    orig_x = torch.linspace(
-        -expanded_center_x, expanded_center_x, psf_shape[1]
-    )
-    expanded_y = torch.linspace(
-        -expanded_center_y, expanded_center_y, psf_shape[0] * ex_fac
-    )
-    expanded_x = torch.linspace(
-        -expanded_center_x, expanded_center_x, psf_shape[1] * ex_fac
-    )
-    interp_spline = RectBivariateSpline(
-        orig_y.numpy(), orig_x.numpy(), psf_tensor.numpy()
-    )
+    orig_y = torch.linspace(-expanded_center_y, expanded_center_y, psf_shape[0])
+    orig_x = torch.linspace(-expanded_center_x, expanded_center_x, psf_shape[1])
+    expanded_y = torch.linspace(-expanded_center_y, expanded_center_y, psf_shape[0] * ex_fac)
+    expanded_x = torch.linspace(-expanded_center_x, expanded_center_x, psf_shape[1] * ex_fac)
+    interp_spline = RectBivariateSpline(orig_y.numpy(), orig_x.numpy(), psf_tensor.numpy())
     psf_tensor_expanded = torch.from_numpy(
         interp_spline(expanded_y.numpy(), expanded_x.numpy())
     ).float()
@@ -73,13 +63,11 @@ def expand_psf(
     return psf_tensor, psf_center, psf_tensor_expanded, psf_center_expanded
 
 
-def shrink_psf(
-    psf2d: np.ndarray, scale_y: float = 1.0, scale_x: float = 0.75
-) -> np.ndarray:
+def shrink_psf(psf2d: np.ndarray, scale_y: float = 1.0, scale_x: float = 0.75) -> np.ndarray:
     """Spatially shrink a PSF on the same grid (TEMPORARY).
 
     Resamples the PSF on a grid whose coordinates are divided by the per-axis
-    scale so a ``scale < 1`` narrows the PSF's spatial footprint along that
+    scale so a scale < 1 narrows the PSF's spatial footprint along that
     axis while keeping the same array shape and center; the result is
     re-normalized to sum to 1. Used only for the temporary activity-image
     experiment.
@@ -89,15 +77,15 @@ def shrink_psf(
     psf2d : ndarray
         The (cropped) PSF for this DMD.
     scale_y : float
-        Spatial shrink factor along the row (y) axis (``< 1`` shrinks,
-        ``1`` is a no-op).
+        Spatial shrink factor along the row (y) axis (< 1 shrinks,
+        1 is a no-op).
     scale_x : float
-        Spatial shrink factor along the column (x) axis (``< 1`` shrinks,
-        ``1`` is a no-op).
+        Spatial shrink factor along the column (x) axis (< 1 shrinks,
+        1 is a no-op).
 
     Returns
     -------
-    ndarray of shape ``psf2d.shape``, float32
+    ndarray of shape psf2d.shape, float32
         The shrunk, sum-normalized PSF.
     """
     psf_arr = np.asarray(psf2d, dtype=np.float32)
@@ -115,13 +103,11 @@ def shrink_psf(
     return shrunk
 
 
-def gaussian_kernel_2d(
-    sigma: float, truncate: float = 4.0
-) -> Tuple[torch.Tensor, Tuple[int, int]]:
+def gaussian_kernel_2d(sigma: float, truncate: float = 4.0) -> tuple[torch.Tensor, tuple[int, int]]:
     """Build a sum-normalized isotropic 2-D Gaussian kernel (TEMPORARY).
 
     Used by the temporary difference-of-Gaussians activity-image experiment,
-    which replaces the PSF-derived ``D``/``D_expanded`` convolution matrices
+    which replaces the PSF-derived D/D_expanded convolution matrices
     with an isotropic center/surround pair. The subtraction itself still
     happens in :func:`compute_rho`, after per-column normalization.
 
@@ -136,9 +122,9 @@ def gaussian_kernel_2d(
     Returns
     -------
     kernel : torch.Tensor
-        Sum-normalized ``(2 * radius + 1, 2 * radius + 1)`` kernel.
+        Sum-normalized (2 * radius + 1, 2 * radius + 1) kernel.
     center : tuple of int
-        ``(row, col)`` center index of ``kernel``.
+        (row, col) center index of kernel.
     """
     radius = int(np.ceil(truncate * sigma))
     coords = np.arange(-radius, radius + 1, dtype=np.float64)
@@ -151,27 +137,27 @@ def gaussian_kernel_2d(
 def build_convolution_matrix(
     sel_pixels_2d: np.ndarray,
     psf_tensor: torch.Tensor,
-    psf_center: Tuple[int, int],
+    psf_center: tuple[int, int],
 ) -> torch.Tensor:
     """Build a dense PSF-convolution matrix for one plane's selected pixels.
 
-    Entry ``(t, s)`` is the PSF weight for the offset from source pixel ``s``
-    to target pixel ``t`` (zero where the offset falls outside the PSF). Used
-    with both the base and expanded PSFs to form ``D``/``D_expanded``.
+    Entry (t, s) is the PSF weight for the offset from source pixel s
+    to target pixel t (zero where the offset falls outside the PSF). Used
+    with both the base and expanded PSFs to form D/D_expanded.
 
     Parameters
     ----------
     sel_pixels_2d : ndarray of shape (n_plane, 2)
-        In-plane ``[row, col]`` coordinates.
+        In-plane [row, col] coordinates.
     psf_tensor : torch.Tensor
         Sum-normalized PSF (base or expanded).
     psf_center : tuple of int
-        ``(row, col)`` center of ``psf_tensor``.
+        (row, col) center of psf_tensor.
 
     Returns
     -------
     torch.Tensor
-        Dense ``(n_plane, n_plane)`` convolution matrix.
+        Dense (n_plane, n_plane) convolution matrix.
     """
     n = sel_pixels_2d.shape[0]
     if n == 0:
@@ -185,10 +171,7 @@ def build_convolution_matrix(
     psf_np = psf_tensor.numpy()
     psf_shape = psf_np.shape
     valid_mask = (
-        (rel_rows >= 0)
-        & (rel_rows < psf_shape[0])
-        & (rel_cols >= 0)
-        & (rel_cols < psf_shape[1])
+        (rel_rows >= 0) & (rel_rows < psf_shape[0]) & (rel_cols >= 0) & (rel_cols < psf_shape[1])
     )
     out = np.zeros((n, n), dtype=np.float32)
     out[valid_mask] = psf_np[rel_rows[valid_mask], rel_cols[valid_mask]]
@@ -202,41 +185,39 @@ def build_motion_h_matrices(
     sel_pix_idxs: np.ndarray,
     num_super_pixels: int,
     dmd_pixels_per_row: int,
-) -> List[torch.Tensor]:
-    """Build one sparse superpixel<-selected-pixel ``H`` per motion bin.
+) -> list[torch.Tensor]:
+    """Build one sparse superpixel<-selected-pixel H per motion bin.
 
-    Each motion bin shifts the base ``H`` columns (image pixels) by its 2-D
+    Each motion bin shifts the base H columns (image pixels) by its 2-D
     motion, then remaps them into selected-pixel column space.
 
     Parameters
     ----------
     sparse_h_inds : ndarray of shape (2, nnz)
-        Base ``H`` COO row/column indices (from ``geometry.build_sparse_h``).
+        Base H COO row/column indices (from geometry.build_sparse_h).
     sparse_h_vals : ndarray of shape (nnz,)
-        Base ``H`` values.
+        Base H values.
     unique_motion_to_keep_yx : ndarray of shape (n_yx_bins, 2)
         Kept 2-D motion vectors.
     sel_pix_idxs : ndarray of int
         Sorted flat selected-pixel indices.
     num_super_pixels : int
-        Number of superpixels (``H`` row count).
+        Number of superpixels (H row count).
     dmd_pixels_per_row : int
         Grid geometry (column-shift stride).
 
     Returns
     -------
     list of torch.Tensor
-        One sparse COO ``(num_super_pixels, n_sel)`` tensor per motion bin.
+        One sparse COO (num_super_pixels, n_sel) tensor per motion bin.
     """
     n_mot = len(unique_motion_to_keep_yx)
-    h_mots: List[torch.Tensor | None] = [None] * n_mot
+    h_mots: list[torch.Tensor | None] = [None] * n_mot
     base_sparse_rows = sparse_h_inds[0]
     base_sparse_cols = sparse_h_inds[1]
     motion_shifts = unique_motion_to_keep_yx[:, 0].astype(
         np.int64, copy=False
-    ) * dmd_pixels_per_row + unique_motion_to_keep_yx[:, 1].astype(
-        np.int64, copy=False
-    )
+    ) * dmd_pixels_per_row + unique_motion_to_keep_yx[:, 1].astype(np.int64, copy=False)
     shifted_inds = np.empty((2, base_sparse_cols.shape[0]), dtype=np.int64)
     shifted_inds[0] = base_sparse_rows
     for i, pix_shift in enumerate(motion_shifts):
@@ -250,7 +231,7 @@ def build_motion_h_matrices(
             dtype=torch.float32,
         )
     # Every slot is populated by the corresponding motion shift above.
-    return cast(List[torch.Tensor], h_mots)
+    return cast(list[torch.Tensor], h_mots)
 
 
 def build_sparse_h(
@@ -258,17 +239,17 @@ def build_sparse_h(
     psf2d: np.ndarray,
     dmd_pixels_per_column: int,
     dmd_pixels_per_row: int,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Build the sparse ``H`` PSF-convolution matrix (COO index/value arrays).
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build the sparse H PSF-convolution matrix (COO index/value arrays).
 
-    ``H`` projects image space (flattened ``z*(rows*cols) + row*cols + col``)
+    H projects image space (flattened z*(rows*cols) + row*cols + col)
     into superpixel space by convolving each superpixel's reference pixel with
     the PSF.
 
     Parameters
     ----------
     subsample_matrix_inds : ndarray of shape (n_superpixels, 2)
-        ``[ref_pixel (0-based), superpixel_id (1-based)]`` per superpixel.
+        [ref_pixel (0-based), superpixel_id (1-based)] per superpixel.
     psf2d : ndarray
         The (thresholded/cropped) PSF for this DMD.
     dmd_pixels_per_column, dmd_pixels_per_row : int
@@ -292,20 +273,12 @@ def build_sparse_h(
 
     row_offsets = np.arange(psf_h, dtype=np.int32) - (psf_h // 2)
     col_offsets = np.arange(psf_w, dtype=np.int32) - (psf_w // 2)
-    row_offsets_flat = np.broadcast_to(
-        row_offsets.reshape(-1, 1), (psf_h, psf_w)
-    ).ravel()
-    col_offsets_flat = np.broadcast_to(
-        col_offsets.reshape(1, -1), (psf_h, psf_w)
-    ).ravel()
+    row_offsets_flat = np.broadcast_to(row_offsets.reshape(-1, 1), (psf_h, psf_w)).ravel()
+    col_offsets_flat = np.broadcast_to(col_offsets.reshape(1, -1), (psf_h, psf_w)).ravel()
     psf_vals_flat = psf2d.ravel()
 
-    sparse_h_inds = np.zeros(
-        (2, num_super_pixels * filter_size), dtype=np.int32
-    )
-    sparse_h_vals = np.zeros(
-        (num_super_pixels * filter_size,), dtype=np.float32
-    )
+    sparse_h_inds = np.zeros((2, num_super_pixels * filter_size), dtype=np.int32)
+    sparse_h_vals = np.zeros((num_super_pixels * filter_size,), dtype=np.float32)
     sparse_h_inds[0] = np.repeat(subsample_matrix_inds[:, 1] - 1, filter_size)
     for sp in range(num_super_pixels):
         start = sp * filter_size

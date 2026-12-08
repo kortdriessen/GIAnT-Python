@@ -1,10 +1,9 @@
-"""Trial table model (``trialTable`` struct / trial_table.h5)."""
+"""Trial table model (trialTable struct / trial_table.h5)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
 
 import numpy as np
 
@@ -13,7 +12,7 @@ import numpy as np
 class Slap2Info:
     """SLAP2-specific trial metadata stored alongside the trial table.
 
-    Corresponds to the ``slap2_info`` sub-struct in GIAnT-MATLAB. Holds the
+    Corresponds to the slap2_info sub-struct in GIAnT-MATLAB. Holds the
     reference stack(s), per-trial line ranges, and inferred timing.
 
     Attributes
@@ -28,23 +27,19 @@ class Slap2Info:
     """
 
     ref_stack: dict = field(default_factory=dict)
-    first_line: Union[np.ndarray, list] = field(default_factory=list)
-    last_line: Union[np.ndarray, list] = field(default_factory=list)
-    trial_start_time_inferred: Union[np.ndarray, list] = field(
-        default_factory=list
-    )
-    trial_end_time_from_pc: Union[np.ndarray, list] = field(
-        default_factory=list
-    )
+    first_line: np.ndarray | list = field(default_factory=list)
+    last_line: np.ndarray | list = field(default_factory=list)
+    trial_start_time_inferred: np.ndarray | list = field(default_factory=list)
+    trial_end_time_from_pc: np.ndarray | list = field(default_factory=list)
 
 
 @dataclass
 class TrialTable:
     """Trial table: the metadata that threads through the whole pipeline.
 
-    Mirrors the ``trialTable`` struct and its trial_table.h5 serialization in
+    Mirrors the trialTable struct and its trial_table.h5 serialization in
     GIAnT-MATLAB. The motion-correction and source-extraction stages append
-    their groups (``motion_correction``, ``source_extraction``) to this same
+    their groups (motion_correction, source_extraction) to this same
     structure, so it is the shared state held by :class:`~giant_python.\
 pipeline.pipeline.Pipeline`.
 
@@ -55,13 +50,13 @@ pipeline.pipeline.Pipeline`.
     savedr : Path or None
         Directory in which results are written.
     filename : ndarray or list
-        File names, shaped ``(n_dmds, n_trials)``.
+        File names, shaped (n_dmds, n_trials).
     true_trial_ix : ndarray or list
-        Trial indices, shaped ``(n_dmds, n_trials)``.
+        Trial indices, shaped (n_dmds, n_trials).
     epoch : ndarray or list
-        Epoch numbers, shaped ``(n_dmds, n_trials)``.
+        Epoch numbers, shaped (n_dmds, n_trials).
     slap2_info : Slap2Info or None
-        SLAP2-only metadata (``None`` for Bergamo).
+        SLAP2-only metadata (None for Bergamo).
     motion_correction : dict or None
         Populated by the registration stage (registered filenames, alignment
         data filenames, per-trial failure flags, and registration parameters).
@@ -69,30 +64,28 @@ pipeline.pipeline.Pipeline`.
         Populated by the extraction stage (analysis params, raw input files).
     """
 
-    datadr: Optional[Path] = None
-    savedr: Optional[Path] = None
-    filename: Union[np.ndarray, list] = field(default_factory=list)
-    true_trial_ix: Union[np.ndarray, list] = field(default_factory=list)
-    epoch: Union[np.ndarray, list] = field(default_factory=list)
-    slap2_info: Optional[Slap2Info] = None
-    motion_correction: Optional[dict] = None
-    source_extraction: Optional[dict] = None
+    datadr: Path | None = None
+    savedr: Path | None = None
+    filename: np.ndarray | list = field(default_factory=list)
+    true_trial_ix: np.ndarray | list = field(default_factory=list)
+    epoch: np.ndarray | list = field(default_factory=list)
+    slap2_info: Slap2Info | None = None
+    motion_correction: dict | None = None
+    source_extraction: dict | None = None
     # Provenance only; never a trial-table HDF5 field.
-    source_path: Optional[Path] = field(
-        default=None, repr=False, compare=False
-    )
+    source_path: Path | None = field(default=None, repr=False, compare=False)
 
     @classmethod
-    def from_h5(cls, path: Union[str, Path]) -> "TrialTable":
+    def from_h5(cls, path: str | Path) -> TrialTable:
         """Load a trial table from a MATLAB-compatible trial_table.h5 file.
 
         Faithful deserialization: the on-disk group hierarchy (README
-        ``trial_table.h5`` schema) is mirrored into the model with no path
-        resolution or file probing. ``slap2_info`` becomes a
-        :class:`Slap2Info`; ``motion_correction`` / ``source_extraction`` stay
+        trial_table.h5 schema) is mirrored into the model with no path
+        resolution or file probing. slap2_info becomes a
+        :class:`Slap2Info`; motion_correction / source_extraction stay
         as nested dicts (present only once those stages have run). Callers that
-        need a runtime view (absolute ``fn_adata`` paths, kept-trial mask, per-
-        DMD ``alignHz``) resolve it separately.
+        need a runtime view (absolute fn_adata paths, kept-trial mask, per-
+        DMD alignHz) resolve it separately.
 
         Parameters
         ----------

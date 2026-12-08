@@ -1,6 +1,6 @@
 """A small synthetic SILo run for the viewer's tests.
 
-Writes what ``giant view`` reads, in the layout ``giant silo`` writes it
+Writes what giant view reads, in the layout giant silo writes it
 (the summaries in MATLAB's orientation, h5py's axes reversed): a trial
 table, two trials of one path with registered 80 Hz movies (HDF5) and
 alignment files, network baselines, and both summaries. The movie is a
@@ -12,10 +12,13 @@ trace averaged into the 80 Hz frames with the given weights.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 
 from giant_python.extraction.raster.alignment import TrialWarp
 from giant_python.viewer.render import frame_weights
@@ -29,7 +32,14 @@ BASELINE = 10.0
 
 
 def make_warp(mode: str) -> TrialWarp:
-    """Each trial's map from the canvas to its registered frame."""
+    """Each trial's map from the canvas to its registered frame.
+
+    Returns
+    -------
+    TrialWarp
+        The two trials' maps: shifts only for "rigid", otherwise with a patchwise displacement
+        field.
+    """
     shifts = np.array([[0.3, -0.4], [-0.6, 0.5]])
     if mode == "rigid":
         return TrialWarp.from_shifts(shifts)
@@ -42,51 +52,84 @@ def make_warp(mode: str) -> TrialWarp:
     return TrialWarp(affine, nodes, 15.0, disp)
 
 
-def gaussian(shape, centre, sigma=SIGMA, at=None):
-    """A Gaussian image summing to 1 on the canvas grid (zero beyond 3
-    sigma); with ``at = (rows, cols)``, the same function evaluated at
-    those canvas positions instead of the grid."""
+def gaussian(
+    shape: tuple[int, int],
+    centre: Sequence[float],
+    sigma: float = SIGMA,
+    at: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Build a Gaussian image summing to 1 on the canvas grid (zero beyond 3 sigma).
+
+    With at = (rows, cols), the same function evaluated at those canvas
+    positions instead of the grid.
+
+    Returns
+    -------
+    np.ndarray
+        The Gaussian image, normalized by its sum on the grid.
+    """
     rr, cc = np.mgrid[: shape[0], : shape[1]]
 
-    def f(r, c):
-        """The truncated, unnormalized Gaussian."""
+    def f(r: np.ndarray, c: np.ndarray) -> np.ndarray:
+        """Evaluate the truncated, unnormalized Gaussian.
+
+        Returns
+        -------
+        np.ndarray
+            The Gaussian at (r, c), zero beyond 3 sigma from the centre.
+        """
         d2 = (r - centre[0]) ** 2 + (c - centre[1]) ** 2
-        return np.where(
-            d2 > (3 * sigma) ** 2, 0.0, np.exp(-d2 / (2 * sigma**2))
-        )
+        return np.where(d2 > (3 * sigma) ** 2, 0.0, np.exp(-d2 / (2 * sigma**2)))
 
     z = f(rr, cc).sum()
     return (f(rr, cc) if at is None else f(*at)) / z
 
 
 def traces(n200: int, n_src: int) -> np.ndarray:
-    """Denoised traces ``(n200, sources)``: decaying events."""
+    """Denoised traces (n200, sources): decaying events.
+
+    Returns
+    -------
+    np.ndarray
+        The (n200, n_src) traces: six random events per source, each decaying exponentially.
+    """
     rng = np.random.default_rng(2)
     x = np.zeros((n200, n_src))
     k = np.exp(-np.arange(40) / 4.8)
     for s in range(n_src):
         spikes = np.zeros(n200)
-        spikes[rng.choice(np.arange(20, n200 - 50), 6, replace=False)] = (
-            rng.uniform(20, 80, 6)
-        )
+        spikes[rng.choice(np.arange(20, n200 - 50), 6, replace=False)] = rng.uniform(20, 80, 6)
         x[:, s] = np.convolve(spikes, k)[:n200]
     return x
 
 
-def _put(g, name: str, a) -> None:
-    """Write ``a`` as MATLAB would (h5py shows the axes reversed)."""
+def _put(g: h5py.Group, name: str, a: npt.ArrayLike) -> None:
+    """Write a as MATLAB would (h5py shows the axes reversed)."""
     a = np.asarray(a)
     g.create_dataset(name, data=a.T if a.ndim > 1 else a)
 
 
-def _strings(a) -> np.ndarray:
-    """A string array for the trial table."""
+def _strings(a: npt.ArrayLike) -> np.ndarray:
+    """Convert to a string array for the trial table.
+
+    Returns
+    -------
+    np.ndarray
+        The values as an object array with h5py's string dtype.
+    """
     return np.asarray(a, dtype=object).astype(h5py.string_dtype())
 
 
-def write_session(root: Path, mode: str = "rigid", n80: int = 120):
-    """Write the synthetic session under ``root``; returns a dict of its
-    folders, the warp and the true trial-frame footprints and traces."""
+def write_session(root: Path, mode: str = "rigid", n80: int = 120) -> dict[str, Any]:
+    """Write the synthetic session under root.
+
+    Returns
+    -------
+    dict
+        Its folders (run, moco, base), the warp, the true trial-frame footprints
+        (true_fp) and the movies, the 200 Hz traces (x200), their frame lines and
+        the 80 Hz frame times (ds).
+    """
     root = Path(root)
     moco, base, run = (root / x for x in ("moco", "base", "run"))
     for d in (moco, base, run / "source_extraction"):
@@ -108,9 +151,7 @@ def write_session(root: Path, mode: str = "rigid", n80: int = 120):
         true_fp.append(fps)
         movies.append(mov.astype(np.float32))
         stem = f"E1T{t + 1}DMD1"
-        with h5py.File(
-            moco / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5", "w"
-        ) as f:
+        with h5py.File(moco / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.h5", "w") as f:
             f["mov"] = movies[-1].transpose(0, 2, 1)  # (pages, cols, rows)
         with h5py.File(moco / f"{stem}_ALIGNMENTDATA.h5", "w") as f:
             f["DSframes"] = ds[:, None]
@@ -134,23 +175,21 @@ def write_session(root: Path, mode: str = "rigid", n80: int = 120):
 
 
 def _write_table(path: Path, savedr: Path, moco: Path) -> None:
-    """A one-path, two-trial trial table (row-major)."""
+    """Write a one-path, two-trial trial table (row-major)."""
     names = [f"E1T{t + 1}DMD1" for t in range(N_TRIALS)]
     with h5py.File(path, "w") as f:
         f["row_major"] = np.array([[1]], np.uint8)
-        f["filename"] = _strings(
-            [[f"x-TRIAL{t + 1:06d}.dat" for t in range(N_TRIALS)]]
-        )
+        f["filename"] = _strings([[f"x-TRIAL{t + 1:06d}.dat" for t in range(N_TRIALS)]])
         g = f.create_group("motion_correction")
-        g["fn_reg_ds"] = _strings(
-            [[f"{n}_REGISTERED_DOWNSAMPLED-80Hz.h5" for n in names]]
-        )
+        g["fn_reg_ds"] = _strings([[f"{n}_REGISTERED_DOWNSAMPLED-80Hz.h5" for n in names]])
         g["fn_adata"] = _strings([[f"{n}_ALIGNMENTDATA.h5" for n in names]])
         f["savedr"] = _strings([[str(savedr)]])
         f["datadr"] = _strings([[str(savedr / "raw")]])
 
 
-def _write_summaries(out: Path, warp, lines, x200, mode: str) -> None:
+def _write_summaries(
+    out: Path, warp: TrialWarp, lines: np.ndarray, x200: list[np.ndarray], mode: str
+) -> None:
     """Both summaries of the synthetic run."""
     n_src, total = CENTRES.shape[0], lines.size * N_TRIALS
     fp = np.stack([gaussian((H, W), c) for c in CENTRES])  # canvas

@@ -1,11 +1,11 @@
 """SILo's kinetics test: sources whose transients are faster than the sensor.
 
-Port of GIAnT-MATLAB's ``sourceKinetics.m`` and ``rejectFastSources.m``
+Port of GIAnT-MATLAB's sourceKinetics.m and rejectFastSources.m
 (main 5a0673b). Each source's strongest transients in its least-squares
 trace (activity channel, pooled over trials) are averaged, and the average
 one decay time constant after the peak, relative to the peak, is divided by
-the sensor's ``exp(-1)``: about 1 for the sensor's kinetics, about 0 for
-one- or two-frame transients. Sources scoring below ``min_kinetic_score``
+the sensor's exp(-1): about 1 for the sensor's kinetics, about 0 for
+one- or two-frame transients. Sources scoring below min_kinetic_score
 are removed after extraction.
 
 An evidence test can remove, with them, sources whose extracted activity is
@@ -14,14 +14,14 @@ default): meant for permissive seeding (GIAnT-Python#51), whose extra seeds
 the kinetics test cannot judge, since a source with fewer than
 :data:`MIN_EVENTS` events gets no score and is kept.
 
-Traces are ``(sources, frames)`` per trial, NaN at discarded frames, as
-SILo's ``E{t}.dF.ls(:, :, 1)``.
+Traces are (sources, frames) per trial, NaN at discarded frames, as
+SILo's E{t}.dF.ls(:, :, 1).
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Optional, Sequence
 
 import numpy as np
 from scipy.signal import lfilter, peak_prominences
@@ -34,12 +34,17 @@ MIN_EVENTS = 5
 
 
 def movmean_omitnan(x: np.ndarray, window: int) -> np.ndarray:
-    """MATLAB ``movmean(x, window, 2, 'omitnan')`` along the last axis.
+    """MATLAB movmean(x, window, 2, 'omitnan') along the last axis.
 
-    The window holds ``floor(window / 2)`` samples before and
-    ``ceil(window / 2) - 1`` after each sample (centred for odd windows),
+    The window holds floor(window / 2) samples before and
+    ceil(window / 2) - 1 after each sample (centred for odd windows),
     shrunk at the ends; NaN are left out, and a window with no number gives
     NaN.
+
+    Returns
+    -------
+    np.ndarray
+        The moving mean, the shape of x.
     """
     x = np.asarray(x, dtype=np.float64)
     n = x.shape[-1]
@@ -58,15 +63,25 @@ def movmean_omitnan(x: np.ndarray, window: int) -> np.ndarray:
 
 
 def _plateaus(y: np.ndarray) -> list:
-    """Local maxima of one row as MATLAB's ``islocalmax`` finds them.
+    """Local maxima of one row as MATLAB's islocalmax finds them.
 
     A run of equal values is a maximum if both its neighbours are lower.
-    The first and last samples are never maxima. Returns ``(first, last,
-    mark)`` of each maximum's run, where ``mark`` is its centre (the left
+    The first and last samples are never maxima. Returns (first, last,
+    mark) of each maximum's run, where mark is its centre (the left
     one of the two centres of a run of even length).
 
-    ``y`` must be one row (:func:`islocalmax` passes each row); anything
+    y must be one row (:func:`islocalmax` passes each row); anything
     else is a ValueError.
+
+    Returns
+    -------
+    list
+        (first, last, mark) of each maximum's run, as described above.
+
+    Raises
+    ------
+    ValueError
+        If y is not one row.
     """
     if np.ndim(y) != 1:
         raise ValueError(f"one row is needed; got shape {np.shape(y)}")
@@ -84,10 +99,10 @@ def _plateaus(y: np.ndarray) -> list:
 
 
 def islocalmax(y: np.ndarray, min_separation: float = 0) -> np.ndarray:
-    """MATLAB ``islocalmax(y, 2, 'MinSeparation', s)`` for each row.
+    """MATLAB islocalmax(y, 2, 'MinSeparation', s) for each row.
 
     With a minimum separation, maxima are taken from left to right; one
-    closer than ``min_separation`` samples to the last maximum kept (from
+    closer than min_separation samples to the last maximum kept (from
     the end of that maximum's run of equal values to the start of its
     own) replaces it if it is more prominent and is dropped otherwise.
     This reproduces MATLAB R2024b on rows with and without runs of equal
@@ -105,7 +120,7 @@ def islocalmax(y: np.ndarray, min_separation: float = 0) -> np.ndarray:
 
     Returns
     -------
-    ndarray of bool, the shape of ``y``
+    ndarray of bool, the shape of y
     """
     y = np.asarray(y, dtype=np.float64)
     rows = np.atleast_2d(y)
@@ -131,9 +146,9 @@ def islocalmax(y: np.ndarray, min_separation: float = 0) -> np.ndarray:
 
 
 def source_kinetics(
-    traces: Sequence[Optional[np.ndarray]], tau_s: float, analyze_hz: float
+    traces: Sequence[np.ndarray | None], tau_s: float, analyze_hz: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Kinetics score of each source (``sourceKinetics.m``).
+    """Kinetics score of each source (sourceKinetics.m).
 
     Each trial's trace is high-passed (moving mean over 1 s or 10 tau,
     whichever is longer) and filtered with the sensor's decay (an
@@ -157,15 +172,13 @@ def source_kinetics(
     Returns
     -------
     score : ndarray of shape (sources,)
-        ``(avg(L) / avg(0)) / exp(-L / tau)`` with ``L = round(tau)``
-        frames; NaN for sources with fewer than 5 events or when ``L`` is
+        (avg(L) / avg(0)) / exp(-L / tau) with L = round(tau)
+        frames; NaN for sources with fewer than 5 events or when L is
         under 3 frames.
     n_events : ndarray of int, shape (sources,)
         Events averaged per source.
     """
-    present = [
-        np.asarray(t, dtype=np.float64) for t in traces if t is not None
-    ]
+    present = [np.asarray(t, dtype=np.float64) for t in traces if t is not None]
     present = [t for t in present if t.size]
     n_src = present[0].shape[0] if present else 0
     score = np.full(n_src, np.nan)
@@ -209,11 +222,7 @@ def source_kinetics(
                 if lo < 0 or hi > n_t - 1:
                     continue
                 q = lo + int(np.argmax(x[s, lo : hi + 1]))
-                if (
-                    q + lag > n_t - 1
-                    or not valid[s, q]
-                    or not valid[s, q + lag]
-                ):
+                if q + lag > n_t - 1 or not valid[s, q] or not valid[s, q + lag]:
                     continue
                 sum0[s] += x[s, q]
                 sum_l[s] += x[s, q + lag]
@@ -225,7 +234,7 @@ def source_kinetics(
 
 @dataclass
 class KineticsTest:
-    """Result of the kinetics test (``rejectFastSources``).
+    """Result of the kinetics test (rejectFastSources).
 
     Attributes
     ----------
@@ -250,19 +259,19 @@ class KineticsTest:
     keep: np.ndarray
     score: np.ndarray
     n_events: np.ndarray
-    weak: Optional[np.ndarray] = None
-    snr: Optional[np.ndarray] = None
-    event_rate: Optional[np.ndarray] = None
-    seed_height: Optional[np.ndarray] = None
+    weak: np.ndarray | None = None
+    snr: np.ndarray | None = None
+    event_rate: np.ndarray | None = None
+    seed_height: np.ndarray | None = None
 
     @property
     def kept_score(self) -> np.ndarray:
-        """Scores of the kept sources (MATLAB's ``kinetics.score``)."""
+        """Scores of the kept sources (MATLAB's kinetics.score)."""
         return self.score[self.keep]
 
     @property
     def kept_n_events(self) -> np.ndarray:
-        """Event counts of the kept sources (``kinetics.nEvents``)."""
+        """Event counts of the kept sources (kinetics.nEvents)."""
         return self.n_events[self.keep]
 
     @property
@@ -272,15 +281,15 @@ class KineticsTest:
 
 
 def reject_fast_sources(
-    traces: Sequence[Optional[np.ndarray]],
+    traces: Sequence[np.ndarray | None],
     n_sources: int,
     tau_s: float,
     analyze_hz: float,
     min_kinetic_score: float,
 ) -> KineticsTest:
-    """Which sources the kinetics test keeps (``rejectFastSources.m``).
+    """Which sources the kinetics test keeps (rejectFastSources.m).
 
-    Sources scoring below ``min_kinetic_score`` are removed when it is
+    Sources scoring below min_kinetic_score are removed when it is
     above 0; sources that cannot be scored (NaN) are kept. The removed
     sources were fitted together with the kept ones, so the kept sources'
     traces are those of the joint fit.
@@ -312,15 +321,19 @@ def reject_fast_sources(
     return KineticsTest(keep=keep, score=score, n_events=n_events)
 
 
-def mean_snr(
-    snrs: Sequence[Optional[np.ndarray]], n_sources: int
-) -> np.ndarray:
-    """Each source's SNR averaged over the trials that have one.
+def mean_snr(snrs: Sequence[np.ndarray | None], n_sources: int) -> np.ndarray:
+    """Compute each source's SNR averaged over the trials that have one.
 
-    ``snrs`` holds each trial's per-source SNR (the solver's: the SD of the
-    denoised activity over its noise, ``TrialActivity.snr``), or None for a
+    snrs holds each trial's per-source SNR (the solver's: the SD of the
+    denoised activity over its noise, TrialActivity.snr), or None for a
     trial without sources; NaN where no trial has one. Only NaN is left
-    out, as in the summary's ``SNR`` (an infinite SNR stays infinite).
+    out, as in the summary's SNR (an infinite SNR stays infinite).
+
+    Returns
+    -------
+    np.ndarray
+        The mean SNR of each source, shape (n_sources,); NaN where no
+        trial has one.
     """
     total = np.zeros(n_sources)
     count = np.zeros(n_sources)
@@ -336,11 +349,13 @@ def mean_snr(
 
 
 def source_minutes(
-    traces: Sequence[Optional[np.ndarray]], n_sources: int, analyze_hz: float
+    traces: Sequence[np.ndarray | None], n_sources: int, analyze_hz: float
 ) -> np.ndarray:
-    """Minutes of each source's trace in which the kinetics test looks for
-    events: its frames that were not discarded (not NaN) in the trials with
-    traces (as for :func:`source_kinetics`), at ``analyze_hz``.
+    """Return the minutes of each source's trace that the kinetics test searches.
+
+    The kinetics test looks for events in each source's frames that were not
+    discarded (not NaN) in the trials with traces (as for
+    :func:`source_kinetics`), at analyze_hz.
 
     Returns
     -------
@@ -361,11 +376,11 @@ def weak_sources(
     min_snr: float = 0.0,
     min_event_rate: float = 0.0,
 ) -> np.ndarray:
-    """Sources whose extracted activity is too weak (the evidence test).
+    """Return the sources whose extracted activity is too weak (the evidence test).
 
     A source is weak when its SNR averaged over trials (:func:`mean_snr`) is
-    below ``min_snr`` or when the kinetics test found fewer than
-    ``min_event_rate`` events per minute of its trace (its events,
+    below min_snr or when the kinetics test found fewer than
+    min_event_rate events per minute of its trace (its events,
     :func:`source_kinetics`, over :func:`source_minutes`); 0 turns either
     criterion off. A rate rather than a count, so that the criterion means
     the same in short and long recordings. A source without an SNR or a
@@ -377,6 +392,11 @@ def weak_sources(
     Returns
     -------
     ndarray of bool, shape (sources,)
+
+    Raises
+    ------
+    ValueError
+        If min_snr or min_event_rate is negative.
     """
     if min_snr < 0 or min_event_rate < 0:
         raise ValueError("min_snr and min_event_rate must be nonnegative")
