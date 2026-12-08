@@ -1,4 +1,4 @@
-"""The ``giant register`` command's summary and exit code."""
+"""The giant register command's summary and exit code."""
 
 from pathlib import Path
 
@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from giant_python import cli
+from giant_python.models.params import ExecutionOptions, MultiRoiRegistrationParams
 
 
 @pytest.mark.parametrize(
@@ -18,10 +19,18 @@ from giant_python import cli
     ],
 )
 def test_register_reports_failed_trials(
-    monkeypatch, capsys, failed, names, recorded, code
-):
-    """Flagged trials are listed; a trial that raised makes the exit code
-    nonzero; a cell without a recording is listed as skipped."""
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failed: list[list[bool]],
+    names: list[list[str]],
+    recorded: list[list[str]],
+    code: int,
+) -> None:
+    """Flagged trials are listed.
+
+    A trial that raised makes the exit code nonzero; a cell without a
+    recording is listed as skipped.
+    """
     from types import SimpleNamespace
 
     from giant_python.io import trial_table
@@ -47,11 +56,11 @@ def test_register_reports_failed_trials(
     assert ("No recording (skipped): trial 2 (path 1)" in out) == (n_rec == 1)
 
 
-@pytest.mark.parametrize(
-    "flags,save_tif", [([], False), (["--h5"], False), (["--tif"], True)]
-)
-def test_register_movie_format(monkeypatch, flags, save_tif):
-    """Registered movies are HDF5 unless ``--tif`` asks for TIFF."""
+@pytest.mark.parametrize("flags,save_tif", [([], False), (["--h5"], False), (["--tif"], True)])
+def test_register_movie_format(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str], save_tif: bool
+) -> None:
+    """Registered movies are HDF5 unless --tif asks for TIFF."""
     from types import SimpleNamespace
 
     from giant_python.io import trial_table
@@ -59,8 +68,14 @@ def test_register_movie_format(monkeypatch, flags, save_tif):
 
     seen = {}
 
-    def fake(table, params, **kwargs):
-        """A registration that records its parameters and writes nothing."""
+    def fake(table: str | Path, params: MultiRoiRegistrationParams, **kwargs: object) -> dict:
+        """Fake a registration that records its parameters and writes nothing.
+
+        Returns
+        -------
+        dict
+            The result fields of a single registered trial.
+        """
         seen["params"] = params
         return {
             "registration_failed": np.array([[False]]),
@@ -76,13 +91,13 @@ def test_register_movie_format(monkeypatch, flags, save_tif):
     assert seen["params"].save_tif is save_tif
 
 
-def test_register_movie_formats_exclusive():
-    """``--tif`` and ``--h5`` cannot be combined."""
+def test_register_movie_formats_exclusive() -> None:
+    """``--tif`` and --h5 cannot be combined."""
     with pytest.raises(SystemExit):
         cli.main(["register", "trial_table.h5", "--tif", "--h5"])
 
 
-def test_register_gpu_workers_reach_the_pipeline(monkeypatch):
+def test_register_gpu_workers_reach_the_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
     """``--gpu-workers`` sets the execution option (default 1)."""
     from types import SimpleNamespace
 
@@ -91,8 +106,19 @@ def test_register_gpu_workers_reach_the_pipeline(monkeypatch):
 
     seen = []
 
-    def fake(table, params, execution=None, **kwargs):
-        """A registration that records its execution options."""
+    def fake(
+        table: str | Path,
+        params: MultiRoiRegistrationParams,
+        execution: ExecutionOptions | None = None,
+        **kwargs: object,
+    ) -> dict:
+        """Fake a registration that records its execution options.
+
+        Returns
+        -------
+        dict
+            The result fields of a single registered trial.
+        """
         seen.append(execution.gpu_workers)
         return {
             "registration_failed": np.array([[False]]),
@@ -109,9 +135,12 @@ def test_register_gpu_workers_reach_the_pipeline(monkeypatch):
     assert seen == [1, 8]
 
 
-def test_job_workers_per_device():
-    """Processes and threads per process: ``max_workers`` on the CPU,
-    ``gpu_workers`` on CUDA, never more processes than trials."""
+def test_job_workers_per_device() -> None:
+    """Processes and threads per process.
+
+    max_workers on the CPU, gpu_workers on CUDA, never more
+    processes than trials.
+    """
     from giant_python.models.params import ExecutionOptions
     from giant_python.pipeline.register import GPU_JOB_THREADS, job_workers
 
@@ -127,16 +156,26 @@ def test_job_workers_per_device():
 
 
 def test_trials_short_of_device_memory_are_registered_again(
-    tmp_path, monkeypatch
-):
-    """After several trials shared a device: a trial that ran out of memory
-    and a registered trial without its statistics file run again, alone;
-    other failures and complete trials do not."""
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After several trials shared a device, some trials run again.
+
+    A trial that ran out of memory and a registered trial without its
+    statistics file run again, alone; other failures and complete trials do
+    not.
+    """
     from giant_python.pipeline import register
     from giant_python.registration.stats.io import stats_path
 
-    def job(name, stats=True):
-        """A job whose movie is ``name`` in the test folder."""
+    def job(name: str, stats: bool = True) -> dict:
+        """Build a job whose movie is name in the test folder.
+
+        Returns
+        -------
+        dict
+            The job: the recording, the movie, whether to compute statistics,
+            and its threads and GPU fraction.
+        """
         movie = tmp_path / f"{name}_REGISTERED_DOWNSAMPLED-80Hz.h5"
         return {
             "dat": tmp_path / f"{name}.dat",
@@ -158,8 +197,14 @@ def test_trials_short_of_device_memory_are_registered_again(
     ]
     again = []
 
-    def fake(j):
-        """Record the job and report success."""
+    def fake(j: dict) -> dict:
+        """Record the job and report success.
+
+        Returns
+        -------
+        dict
+            A result that is not failed and has no error.
+        """
         again.append((Path(j["dat"]).stem, j["threads"], j["gpu_fraction"]))
         return {"failed": False, "error": None}
 

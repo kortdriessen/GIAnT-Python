@@ -1,20 +1,20 @@
 [build-system]
-requires = ["setuptools"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "giant-python"
+version = "0.1.14"
 description = "Python translation of the GIAnT-MATLAB analysis package."
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.10"
 authors = [
-    {name = "Allen Institute for Neural Dynamics"}
+    {name = "Neural Dynamics accelerator at the Allen Institute"}
 ]
 classifiers = [
     "Programming Language :: Python :: 3"
 ]
 readme = "README.md"
-dynamic = ["version"]
 
 # NOTE: The SLAP2 band-scan (BandSILo) source-extraction backend requires
 # ``slap2_utils`` (raw SLAP2 data-file reader). It is not published on PyPI, so
@@ -39,57 +39,69 @@ giant = "giant_python.cli:main"
 
 [dependency-groups]
 dev = [
-    'black',
-    'flake8',
-    'interrogate',
-    'isort',
-    'Sphinx',
-    'furo'
+    "ruff>=0.15.20,<1.0.0",
+    "pytest-cov>=7.1.0,<8.0.0",
+    "interrogate>=1.7.0,<2.0.0"
+]
+docs = [
+    "Sphinx>=9.1.0,<10.0.0",
+    "furo==2025.12.19"
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.uv.dependency-groups]
+docs = { requires-python = ">=3.12" }
 
-[tool.setuptools.package-data]
-# Bundle the default point-spread-function template used by the BandSILo
-# (band-scan) source-extraction backend, and the pages of `giant view`,
-# `giant spine view` and `giant annotate-raster`.
-giant_python = [
-    "assets/psfs/*.tif",
-    "viewer/page.html",
-    "spine/view/page.html",
-    "annotator/page.html",
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/giant_python"]
+
+[tool.pytest.ini_options]
+addopts = [
+    "--cov=src",
+    "--cov-report=term-missing"
 ]
 
-[tool.setuptools.dynamic]
-version = {attr = "giant_python.__version__"}
+[tool.coverage.report]
+exclude_lines = [
+    "if __name__ == .__main__.:",
+    "^from .* import .*",
+    "^import .*",
+    "pragma: no cover"
+]
+fail_under = 80
 
-[tool.black]
-line-length = 79
-target_version = ['py310']
-exclude = '''
+[tool.ruff]
+preview = true
+src = ["src", "tests"]
+include = ["*.py", "*.pyi", "**/pyproject.toml"]
+exclude = [
+    ".git",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "venv",
+    "build",
+    "dist",
+    "docs"
+]
+line-length = 100
 
-(
-  /(
-      \.eggs         # exclude a few common directories in the
-    | \.git          # root of the project
-    | \.hg
-    | \.mypy_cache
-    | \.venv
-    | _build
-    | build
-    | dist
-    | .conda
-  )/
-  | .gitignore
-)
-'''
+[tool.ruff.lint]
+select = ["I", "E", "F", "W", "ANN", "W505", "D", "DOC"]
 
-[tool.isort]
-line_length = 79
-profile = "black"
-skip = [".conda"]
+[tool.ruff.lint.pycodestyle]
+max-doc-length = 100
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.format]
+docstring-code-format = true
 
 [tool.interrogate]
-exclude = ["setup.py", "docs", "build", ".conda"]
+ignore-init-methods = true
+ignore-init-module = true
+exclude = ["docs", "build", ".conda", ".venv", "env"]
 fail-under = 100

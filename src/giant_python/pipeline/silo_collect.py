@@ -2,19 +2,19 @@
 
 Reads every planned path's plan, results files, localization files (the
 trials' own peaks) and alignment files (the motion records), runs the
-kinetics test, and writes ``experiment_summary.h5`` and
-``per_trial_summary.h5`` in GIAnT-MATLAB's schema, then the trial table's
-``source_extraction`` fields (``analysis_params``, ``fn_raw``), as
-``SILo.m`` does at its end.
+kinetics test, and writes experiment_summary.h5 and
+per_trial_summary.h5 in GIAnT-MATLAB's schema, then the trial table's
+source_extraction fields (analysis_params, fn_raw), as
+SILo.m does at its end.
 
-With the network's baseline, ``experiment_summary.h5`` also gets the
-attributes ``baseline_source``, ``baseline_mode``, ``localization_baseline``,
-``network_baseline`` (JSON: per trial-path, the baseline file and the
+With the network's baseline, experiment_summary.h5 also gets the
+attributes baseline_source, baseline_mode, localization_baseline,
+network_baseline (JSON: per trial-path, the baseline file and the
 network's checkpoint that extraction used) and
-``localization_network_baseline`` (the same for localization, which
-decided the seeds); the ``params`` struct records
-the settings that differ from MATLAB's (``baselineSource``,
-``baselineMode``, ``peakth``, ``localizationSurround``, ...).
+localization_network_baseline (the same for localization, which
+decided the seeds); the params struct records
+the settings that differ from MATLAB's (baselineSource,
+baselineMode, peakth, localizationSurround, ...).
 """
 
 from __future__ import annotations
@@ -23,7 +23,8 @@ import json
 import os
 import time
 import warnings
-from typing import Optional
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import h5py
 import numpy as np
@@ -32,27 +33,48 @@ from ..models.params import SiloExecution, SiloParams
 from .silo_session import SiloSession, attr, now, skip_hash
 from .silo_solve import solve_science
 
+if TYPE_CHECKING:
+    from ..extraction.raster.results import TrialOutcome, TrialShape
+    from ..extraction.raster.solver_setup import SolverParams
+
 
 def _results_files(session: SiloSession, d: int, t: int) -> list:
-    """The results files of trial-path ``(d, t)``."""
+    """Return the results files of trial-path (d, t).
+
+    Returns
+    -------
+    list
+        The paths of its results files in the session's results folder, sorted; empty if
+        the folder does not exist.
+    """
     stem = f"path{d + 1}_trial{t + 1:04d}"
     folder = session.results_dir
     if not folder.exists():
         return []
     return sorted(
-        p
-        for p in folder.glob(f"{stem}*.h5")
-        if p.stem == stem or p.stem.startswith(stem + "_s")
+        p for p in folder.glob(f"{stem}*.h5") if p.stem == stem or p.stem.startswith(stem + "_s")
     )
 
 
 def _container_hash(
-    session, params, plan_hash, d, t, baseline_dir=None
-) -> Optional[str]:
-    """The prepare hash of trial-path ``(d, t)`` from its current inputs;
+    session: SiloSession,
+    params: SiloParams,
+    plan_hash: str,
+    d: int,
+    t: int,
+    baseline_dir: str | Path | None = None,
+) -> str | None:
+    """Return the prepare hash of trial-path (d, t) from its current inputs.
+
     None if its raw recording or its network baseline is not here (a
     collect machine without them: results are then checked against plan
-    and settings only)."""
+    and settings only).
+
+    Returns
+    -------
+    str or None
+        The prepare hash; None if the raw recording or the network baseline is not here.
+    """
     from .silo import (
         _baseline_file,
         _prepare_hash,
@@ -79,21 +101,26 @@ def _current(
     files: list,
     plan_hash: str,
     science: str,
-    container_hash: Optional[str] = None,
+    container_hash: str | None = None,
 ) -> list:
-    """The results files made from the plan ``plan_hash`` (and, when
-    given, the container ``container_hash``: the trial's current raw data,
-    lines and alignment) with the scientific solve settings ``science``;
-    others are left out, with a warning (they are from earlier runs)."""
+    """Return the results files made from the plan plan_hash.
+
+    When given, the container container_hash (the trial's current raw data,
+    lines and alignment) is matched too, and the scientific solve settings are
+    science; others are left out, with a warning (they are from earlier runs).
+
+    Returns
+    -------
+    list
+        The files made from the plan (and the container, if given) with the solve
+        settings science.
+    """
     keep, stale = [], []
     for f in files:
         ok = (
             attr(f, "plan_hash") == plan_hash
             and attr(f, "solve_science") == science
-            and (
-                container_hash is None
-                or attr(f, "container_hash") == container_hash
-            )
+            and (container_hash is None or attr(f, "container_hash") == container_hash)
         )
         (keep if ok else stale).append(f)
     if stale:
@@ -105,42 +132,70 @@ def _current(
 
 
 class _OutcomeLoader:
-    """Assembles a trial from its results files when called; its sizes
-    (``sizes``) and its activity-channel traces (``activity_ls``) can be
-    read without assembling it (the summaries need those of every trial
-    before they write any)."""
+    """Assemble a trial from its results files when called.
 
-    def __init__(self, files: list, solver_params) -> None:
-        """The trial's results files and the solver's parameters."""
+    Its sizes (sizes) and its activity-channel traces (activity_ls) can be
+    read without assembling it (the summaries need those of every trial
+    before they write any).
+    """
+
+    def __init__(self, files: list, solver_params: SolverParams) -> None:
+        """Record the trial's results files and the solver's parameters."""
         self.files = files
         self.solver_params = solver_params
 
-    def __call__(self):
-        """Read the files and assemble the trial."""
+    def __call__(self) -> TrialOutcome:
+        """Read the files and assemble the trial.
+
+        Returns
+        -------
+        TrialOutcome
+            The trial assembled from its results files.
+        """
         from ..extraction.raster.results import read_results, trial_outcome
 
-        return trial_outcome(
-            [read_results(f) for f in self.files], self.solver_params
-        )
+        return trial_outcome([read_results(f) for f in self.files], self.solver_params)
 
-    def sizes(self):
-        """The trial's sizes (:func:`~giant_python.extraction.raster.
-        results.trial_shape`)."""
+    def sizes(self) -> TrialShape:
+        """Return the trial's sizes.
+
+        See :func:`~giant_python.extraction.raster.results.trial_shape`.
+
+        Returns
+        -------
+        TrialShape
+            The trial's sizes, read without assembling it.
+        """
         from ..extraction.raster.results import trial_shape
 
         return trial_shape(self.files, self.solver_params)
 
-    def activity_ls(self):
-        """The trial's activity-channel least-squares traces and SNR
-        (:func:`~giant_python.extraction.raster.results.trial_ls`)."""
+    def activity_ls(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return the trial's activity-channel least-squares traces and SNR.
+
+        See :func:`~giant_python.extraction.raster.results.trial_ls`.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray] or None
+            (ls, snr): the traces of shape (sources, frames) and the SNR of shape
+            (sources,); None when the trial has no activity.
+        """
         from ..extraction.raster.results import trial_ls
 
         return trial_ls(self.files, 0, self.solver_params)
 
 
-def _outcome_loader(files: list, solver_params):
-    """A function that assembles a trial from its results files
-    (:class:`_OutcomeLoader`)."""
+def _outcome_loader(files: list, solver_params: SolverParams) -> _OutcomeLoader:
+    """Return a function that assembles a trial from its results files.
+
+    See :class:`_OutcomeLoader`.
+
+    Returns
+    -------
+    _OutcomeLoader
+        The loader for files; calling it assembles the trial.
+    """
     return _OutcomeLoader(files, solver_params)
 
 
@@ -148,14 +203,14 @@ def path_result(
     session: SiloSession,
     params: SiloParams,
     d: int,
-    baseline_dir=None,
-    provenance: Optional[dict] = None,
-) -> Optional[object]:
-    """Everything the summaries need of path ``d``, read from its files.
+    baseline_dir: str | Path | None = None,
+    provenance: dict | None = None,
+) -> object | None:
+    """Everything the summaries need of path d, read from its files.
 
-    ``provenance``, if given, gets the network baseline (its identity, as
+    provenance, if given, gets the network baseline (its identity, as
     the results files record it) of each trial-path assembled here, keyed
-    ``path<d>_trial<tttt>``: from the files that are used, not from earlier
+    path<d>_trial<tttt>: from the files that are used, not from earlier
     runs' files left in the folder.
 
     Returns
@@ -168,7 +223,7 @@ def path_result(
     FileNotFoundError
         If a valid trial has neither a skip marker of the current plan nor
         results files made from the current plan with the current
-        scientific solve settings (``solve_science``).
+        scientific solve settings (solve_science).
     """
     from ..extraction.raster.plan import read_plan
     from ..extraction.raster.stage_files import read_localization
@@ -246,9 +301,11 @@ def path_result(
 
 
 def update_trial_table(session: SiloSession, params_matlab: dict) -> None:
-    """Write the trial table's ``source_extraction`` fields as SILo does
-    (``analysis_params``, ``fn_raw``); the rest of the table is left as it
-    is."""
+    """Write the trial table's source_extraction fields as SILo does.
+
+    The fields are analysis_params and fn_raw; the rest of the table is left as it
+    is.
+    """
     from .register import _update_trial_table
 
     fn_raw = np.array(
@@ -285,26 +342,26 @@ def _measured_photon_scale(
 def collect(
     session: SiloSession,
     params: SiloParams,
-    execution: Optional[SiloExecution] = None,
+    execution: SiloExecution | None = None,
     update_table: bool = True,
-    start_time: Optional[str] = None,
+    start_time: str | None = None,
     save_subproblems_dir: str = "",
-    baseline_dir=None,
+    baseline_dir: str | Path | None = None,
 ) -> dict:
-    """Stage ``collect``: the summaries and the trial table's fields.
+    """Stage collect: the summaries and the trial table's fields.
 
     Parameters
     ----------
     session : SiloSession
     params : SiloParams
     execution : SiloExecution, optional
-        Recorded as ``nWorkers`` (``workers``).
+        Recorded as nWorkers (workers).
     update_table : bool
-        Write ``source_extraction`` into the trial table.
+        Write source_extraction into the trial table.
     start_time : str, optional
-        ``startTime`` to record (default: now).
+        startTime to record (default: now).
     save_subproblems_dir : str
-        ``saveSubproblemsDir`` to record.
+        saveSubproblemsDir to record.
     baseline_dir : str or Path, optional
         Folder of the network's baselines (default: the session's), to
         check the results against them; without the files there the
@@ -322,10 +379,7 @@ def collect(
     start_time = start_time or now()
     t0 = time.perf_counter()
     used: dict = {}
-    results = [
-        path_result(session, params, d, baseline_dir, used)
-        for d in range(session.n_paths)
-    ]
+    results = [path_result(session, params, d, baseline_dir, used) for d in range(session.n_paths)]
     kept = {}
     for d, r in enumerate(results):
         if r is None:
@@ -371,9 +425,7 @@ def collect(
             if used:
                 f.attrs["network_baseline"] = json.dumps(used, sort_keys=True)
             if localized:
-                f.attrs["localization_network_baseline"] = json.dumps(
-                    localized, sort_keys=True
-                )
+                f.attrs["localization_network_baseline"] = json.dumps(localized, sort_keys=True)
     spots = {}
     if any(r is not None for r in results):
         from .silo_spots import annotate_spots
@@ -410,9 +462,17 @@ def collect(
 
 
 def localization_baselines(session: SiloSession) -> dict:
-    """The network baselines the planned paths' trials were localized with
-    (which decided the seeds), keyed ``path<d>_trial<tttt>``; empty with
-    the moving median."""
+    """Return the network baselines the planned paths' trials were localized with.
+
+    They decided the seeds; keyed path<d>_trial<tttt>; empty with
+    the moving median.
+
+    Returns
+    -------
+    dict
+        The network baseline of each such trial-path, keyed path<d>_trial<tttt>;
+        empty with the moving median.
+    """
     from .silo import check_plan_localizations, localization_baseline
 
     out = {}
@@ -428,9 +488,16 @@ def localization_baselines(session: SiloSession) -> dict:
     return out
 
 
-def _baseline_identity(files: list) -> Optional[dict]:
-    """The network baseline recorded in a trial's results files (they are
-    of one container, so they record the same), or None."""
+def _baseline_identity(files: list) -> dict | None:
+    """Return the network baseline recorded in a trial's results files, or None.
+
+    The files are of one container, so they record the same.
+
+    Returns
+    -------
+    dict or None
+        The recorded network baseline; None if no file records one.
+    """
     for f in files:
         value = attr(f, "network_baseline")
         if value:
@@ -440,8 +507,14 @@ def _baseline_identity(files: list) -> Optional[dict]:
     return None
 
 
-def read_kept(path) -> dict:
-    """Sources per path in an experiment summary (debugging aid)."""
+def read_kept(path: str | Path) -> dict:
+    """Return the sources per path in an experiment summary (debugging aid).
+
+    Returns
+    -------
+    dict
+        The number of sources of each path, by the path's group name.
+    """
     out = {}
     with h5py.File(path, "r") as f:
         for name in f:

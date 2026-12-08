@@ -1,6 +1,6 @@
 """Synthetic events injected into the raw samples of a SLAP2 recording.
 
-A copy of a session's raw ``.dat`` files is made in which the raster samples
+A copy of a session's raw .dat files is made in which the raster samples
 of one channel hold extra photons from synthetic sources whose positions,
 footprints, event times, sizes and time course are known; a truth file
 records them. Everything else in the copy (file and line headers, line
@@ -10,57 +10,57 @@ original's, byte for byte.
 **Where the sources are.** Sources are fixed in the tissue as the session's
 own registration sees it. Each path has a *path frame*: the registered frame
 of its reference trial (by default the first injected trial), with zero-based
-``(row, col)`` coordinates of the registered movie (as
+(row, col) coordinates of the registered movie (as
 :func:`~giant_python.extraction.raster.trial.load_registered_trial` returns
-it, MATLAB orientation; pixel centres at integers). Trial ``t``'s registered
-frame is the path frame shifted by ``trial_shift[t]`` (a position ``p`` in
-the path frame is ``p + trial_shift[t]`` in the trial's frame), estimated by
+it, MATLAB orientation; pixel centres at integers). Trial t's registered
+frame is the path frame shifted by trial_shift[t] (a position p in
+the path frame is p + trial_shift[t] in the trial's frame), estimated by
 aligning the trials' mean images (:func:`align_images`) unless given, for
 example as SILo's across-trial alignment.
 
-A sample of DMD pixel ``(r, c)`` (zero-based) on line ``l`` lies at
-``(r, c) + shift(l)`` in the trial's registered frame (:func:`trial_geometry`)
-with, as SILo's ``loadTrial`` combines them::
+A sample of DMD pixel (r, c) (zero-based) on line l lies at
+(r, c) + shift(l) in the trial's registered frame (:func:`trial_geometry`)
+with, as SILo's loadTrial combines them::
 
     shift(l) = o(l) - (trim - 1) + maxshift - M(l)
 
-where ``trim`` is the first DMD row and column of the registration window
-(one-based ``trimRows(1)``, ``trimCols(1)``), ``M(l)`` the registration's
-motion interpolated to the line (``pchip``, extrapolated), and, when the
-registration undid the online motion correction (``compensateOnline``),
-``o(l) = mapping @ ([x(l), y_eff(l)] - refOffset)`` with the line's online
-offsets and ``M`` the continuous motion ``motionDS + mapping @ (frameRef -
-refOffset)``; without compensation ``o = 0`` and ``M = motionDS`` (the
+where trim is the first DMD row and column of the registration window
+(one-based trimRows(1), trimCols(1)), M(l) the registration's
+motion interpolated to the line (pchip, extrapolated), and, when the
+registration undid the online motion correction (compensateOnline),
+o(l) = mapping @ ([x(l), y_eff(l)] - refOffset) with the line's online
+offsets and M the continuous motion motionDS + mapping @ (frameRef -
+refOffset); without compensation o = 0 and M = motionDS (the
 registration's motion then includes the online offsets). A source therefore
 stays still in the registered movie of the original data; in the tissue it
 moves with the registration's error.
 
 **What is added.** The expected extra raw counts of a sample of the injected
-channel are ``photon_scale * sum_j f_j(p - p_j) * a_j(t)`` over sources
-``j``: ``f_j`` is the footprint (peak 1), ``p`` the sample's registered
-position, ``p_j`` the source's, and ``a_j`` the source's events convolved
-with the indicator's time course at the line's time ``(l - 1) *
-line_period``. Event sizes are in the units of GIAnT's ground-truth refit
-test: frame counts / ``photon_scale`` at the source's peak pixel at the
+channel are photon_scale * sum_j f_j(p - p_j) * a_j(t) over sources
+j: f_j is the footprint (peak 1), p the sample's registered
+position, p_j the source's, and a_j the source's events convolved
+with the indicator's time course at the line's time (l - 1) *
+line_period. Event sizes are in the units of GIAnT's ground-truth refit
+test: frame counts / photon_scale at the source's peak pixel at the
 event's peak, in SILo's 200 Hz frames. Frames formed from raw samples keep
 only part of an instantaneous peak (their kernel averages over several
 milliseconds and the pixel's few samples per cycle, resampling blurs it), so
 each source's tissue amplitude is its event size divided by the share its
 frames keep, measured on noiseless frames of unit events
 (:func:`calibrate_frame_peaks`). The
-expectation is divided by the raw units per photon ``g``; a Poisson draw
-``N`` of it adds ``floor(N * g + U)`` raw counts (``U`` uniform on [0, 1), so
-the mean is exactly ``N * g``), saturating at 32767. Invalid samples
+expectation is divided by the raw units per photon g; a Poisson draw
+N of it adds floor(N * g + U) raw counts (U uniform on [0, 1), so
+the mean is exactly N * g), saturating at 32767. Invalid samples
 (-32768) are left as they are.
 
-``g`` is measured on the original recording (:func:`measure_raw_per_photon`)
+g is measured on the original recording (:func:`measure_raw_per_photon`)
 as the variance-to-mean ratio of its raw samples, so injected photons carry
 the shot noise of real ones; it is larger than the mean single-photon pulse
 height, which is also recorded.
 
-Run as ``python -m giant_python.simulation.injection inject TRIAL_TABLE
-OUT_DIR`` (or call :func:`inject_session`); after registering the copy
-(``giant register OUT_DIR/trial_table.h5``), ``... compare OUT_DIR`` (or
+Run as python -m giant_python.simulation.injection inject TRIAL_TABLE
+OUT_DIR (or call :func:`inject_session`); after registering the copy
+(giant register OUT_DIR/trial_table.h5), ... compare OUT_DIR (or
 :func:`record_copy_registration`) records where the copy's registered frames
 put the sources.
 """
@@ -76,13 +76,14 @@ import shutil
 import sys
 import time
 import warnings
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import h5py
 import numpy as np
+from numpy.typing import ArrayLike
 from scipy import ndimage
 from scipy.interpolate import PchipInterpolator
 from scipy.spatial import cKDTree
@@ -99,7 +100,7 @@ from ..registration.compensation import line_offsets
 log = logging.getLogger(__name__)
 
 PHOTON_SCALE = 25.0
-"""Raw counts of one size unit (GIAnT's ``photonScale`` for SLAP2)."""
+"""Raw counts of one size unit (GIAnT's photonScale for SLAP2)."""
 
 SIZE_CLASSES = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
 """Event sizes of GIAnT's ground-truth refit test."""
@@ -122,10 +123,14 @@ calibration stretch are placed anew before the injection gives up."""
 
 
 def _rng(seed: int, *key: int) -> np.random.Generator:
-    """An independent generator for one purpose (``key``) of a seed."""
-    ss = np.random.SeedSequence(
-        int(seed), spawn_key=tuple(int(k) for k in key)
-    )
+    """Make an independent generator for one purpose (key) of a seed.
+
+    Returns
+    -------
+    np.random.Generator
+        A generator seeded from seed and spawn key key.
+    """
+    ss = np.random.SeedSequence(int(seed), spawn_key=tuple(int(k) for k in key))
     return np.random.default_rng(ss)
 
 
@@ -139,20 +144,20 @@ class InjectionSettings:
     Attributes
     ----------
     size_classes : tuple of float
-        Event sizes in units of ``photon_scale`` raw counts (see
-        ``size_reference``).
+        Event sizes in units of photon_scale raw counts (see
+        size_reference).
     class_weights : tuple of float, optional
         Relative frequency of each size class (default: equal).
     rate_hz : float
         Rate of each source's events outside their dead time: the interval
-        between events is ``min_interval_s`` plus an exponential with mean
-        ``1 / rate_hz`` (so the mean rate is ``1 / (min_interval_s + 1 /
-        rate_hz)``). 0 injects nothing.
+        between events is min_interval_s plus an exponential with mean
+        1 / rate_hz (so the mean rate is 1 / (min_interval_s + 1 /
+        rate_hz)). 0 injects nothing.
     min_interval_s : float
         Dead time after each event of a source.
     sync_share : float
         Share (0 to 1) of the events that come at onsets common to all
-        sources of a path and trial: one train with ``sync_share`` of the
+        sources of a path and trial: one train with sync_share of the
         rate is given to every source, and each source's own train has the
         rest. Sizes stay independent. A source's own event within the dead
         time of a common one is dropped, and the dead time weighs more on
@@ -165,12 +170,12 @@ class InjectionSettings:
         Event onsets keep at least this distance from the trial's first and
         last line.
     tau_s : float
-        Decay time constant of the indicator (SILo's ``tau_s``).
+        Decay time constant of the indicator (SILo's tau_s).
     rise_s : float
         Rise time constant; 0 for an instant rise. Otherwise the time course
-        is ``exp(-t / tau_s) - exp(-t / rise_s)`` scaled to a peak of 1.
+        is exp(-t / tau_s) - exp(-t / rise_s) scaled to a peak of 1.
     sigma_px : float
-        Width of the default Gaussian footprint (SILo's ``sigma_px``), in
+        Width of the default Gaussian footprint (SILo's sigma_px), in
         registered pixels.
     radius_sigmas : float
         The Gaussian footprint is zero beyond this many sigmas.
@@ -182,22 +187,22 @@ class InjectionSettings:
         Raw units per photon; by default measured on each path's reference
         trial (:func:`measure_raw_per_photon`).
     analyze_hz : float
-        Rate of the frames (SILo's ``analyzeHz``) at which sizes are
+        Rate of the frames (SILo's analyzeHz) at which sizes are
         calibrated and the truth gives each source's traces.
     seed : int
         Seeds placement, events, calibration and photon draws.
     size_reference : str
-        ``'frames'`` (default): a size is the event's expected peak in
-        SILo's ``analyze_hz`` frames at the source's peak pixel, in frame
-        counts / ``photon_scale`` (the units of GIAnT's ground-truth refit
+        'frames' (default): a size is the event's expected peak in
+        SILo's analyze_hz frames at the source's peak pixel, in frame
+        counts / photon_scale (the units of GIAnT's ground-truth refit
         test); each source's injected amplitude is scaled by what its frames
         keep of an event's peak (:func:`calibrate_frame_peaks`).
-        ``'tissue'``: a size is the instantaneous peak at the footprint's
+        'tissue': a size is the instantaneous peak at the footprint's
         centre, before frames are formed.
     calibration_s : float
         Length of the trial stretch used to calibrate frame peaks.
     frame_traces : bool
-        Also give each source's noiseless trace in ``analyze_hz`` frames at
+        Also give each source's noiseless trace in analyze_hz frames at
         its peak pixel (formed as SILo forms frames; a render of every
         trial): of the whole injection (``trace_frames``, with close
         neighbours' events) and of the source's events alone
@@ -207,11 +212,11 @@ class InjectionSettings:
         render per class beyond the first, none when no source does.
     device : str
         Where frames are formed for calibration and frame traces
-        (``'auto'``: CUDA when available).
+        ('auto': CUDA when available).
     """
 
-    size_classes: Tuple[float, ...] = SIZE_CLASSES
-    class_weights: Optional[Tuple[float, ...]] = None
+    size_classes: tuple[float, ...] = SIZE_CLASSES
+    class_weights: tuple[float, ...] | None = None
     rate_hz: float = 1.0
     min_interval_s: float = 0.1
     sync_share: float = 0.0
@@ -222,7 +227,7 @@ class InjectionSettings:
     radius_sigmas: float = 4.0
     photon_scale: float = PHOTON_SCALE
     channel: int = 0
-    raw_per_photon: Optional[float] = None
+    raw_per_photon: float | None = None
     analyze_hz: float = 200.0
     seed: int = 0
     size_reference: str = "frames"
@@ -230,8 +235,16 @@ class InjectionSettings:
     frame_traces: bool = True
     device: str = "auto"
 
-    def __post_init__(self):
-        """Reject settings that cannot describe events."""
+    def __post_init__(self) -> None:
+        """Reject settings that cannot describe events.
+
+        Raises
+        ------
+        ValueError
+            If a size class, class weight, rate, interval, edge, sync share, time constant, width,
+            radius, photon scale, analysis rate, calibration time, raw units per photon, channel
+            or size reference is out of its valid range.
+        """
         w = self.class_weights
         rules = [
             (
@@ -239,12 +252,7 @@ class InjectionSettings:
                 "size_classes must be non-negative sizes",
             ),
             (
-                w is not None
-                and (
-                    len(w) != len(self.size_classes)
-                    or min(w) < 0
-                    or sum(w) <= 0
-                ),
+                w is not None and (len(w) != len(self.size_classes) or min(w) < 0 or sum(w) <= 0),
                 "class_weights must match size_classes",
             ),
             (
@@ -268,15 +276,14 @@ class InjectionSettings:
                     self.calibration_s,
                 )
                 <= 0,
-                "sigma_px, radius_sigmas, photon_scale, analyze_hz and "
-                "calibration_s must be positive",
+                (
+                    "sigma_px, radius_sigmas, photon_scale, analyze_hz and "
+                    "calibration_s must be positive"
+                ),
             ),
             (
                 self.raw_per_photon is not None
-                and not (
-                    math.isfinite(self.raw_per_photon)
-                    and self.raw_per_photon > 0
-                ),
+                and not (math.isfinite(self.raw_per_photon) and self.raw_per_photon > 0),
                 "raw_per_photon must be positive and finite",
             ),
             (self.channel < 0, "channel must be a zero-based channel index"),
@@ -314,7 +321,7 @@ class PlacementSettings:
         a sensor session).
     label_factor : float
         Labeled pixels: the 3 x 3 median of the mean image above this
-        factor times its 25th percentile (SILo's ``loadTrial`` uses 3).
+        factor times its 25th percentile (SILo's loadTrial uses 3).
     """
 
     min_separation_px: float = 6.0
@@ -327,26 +334,32 @@ class PlacementSettings:
 
 
 def peak_delay_s(tau_s: float, rise_s: float = 0.0) -> float:
-    """Time from onset to the peak of the time course."""
+    """Time from onset to the peak of the time course.
+
+    Returns
+    -------
+    float
+        The delay in seconds; 0 for an instant rise.
+    """
     if rise_s <= 0:
         return 0.0
     return tau_s * rise_s / (tau_s - rise_s) * math.log(tau_s / rise_s)
 
 
-def time_course(t_s, tau_s: float, rise_s: float = 0.0) -> np.ndarray:
-    """The indicator's response to an event at time 0, with a peak of 1.
+def time_course(t_s: ArrayLike, tau_s: float, rise_s: float = 0.0) -> np.ndarray:
+    """Compute the indicator's response to an event at time 0, with a peak of 1.
 
     Parameters
     ----------
     t_s : array_like
         Times after onset (negative: before the event).
     tau_s, rise_s : float
-        Decay and rise time constants (``rise_s`` 0: instant rise).
+        Decay and rise time constants (rise_s 0: instant rise).
 
     Returns
     -------
     ndarray
-        0 before onset; ``exp(-t / tau_s)``, or the difference of
+        0 before onset; exp(-t / tau_s), or the difference of
         exponentials scaled to a peak of 1.
     """
     t = np.asarray(t_s, dtype=np.float64)
@@ -362,10 +375,14 @@ def time_course(t_s, tau_s: float, rise_s: float = 0.0) -> np.ndarray:
 
 
 def kernel_extent_s(settings: InjectionSettings) -> float:
-    """Time after onset beyond which the time course is below 1e-6."""
-    return peak_delay_s(settings.tau_s, settings.rise_s) + settings.tau_s * (
-        6 * math.log(10)
-    )
+    """Time after onset beyond which the time course is below 1e-6.
+
+    Returns
+    -------
+    float
+        The time in seconds.
+    """
+    return peak_delay_s(settings.tau_s, settings.rise_s) + settings.tau_s * (6 * math.log(10))
 
 
 @dataclass
@@ -379,10 +396,10 @@ class Events:
     trial : ndarray of int
         One-based trial (column of the original trial table).
     onset_line : ndarray of float
-        Onset as a one-based line coordinate (line ``l`` is acquired at
-        ``(l - 1) * line_period_s`` after the recording's first line).
+        Onset as a one-based line coordinate (line l is acquired at
+        (l - 1) * line_period_s after the recording's first line).
     size_class : ndarray of int
-        Index into ``size_classes``.
+        Index into size_classes.
     size : ndarray of float
         Size (see :class:`InjectionSettings`).
     """
@@ -394,37 +411,57 @@ class Events:
     size: np.ndarray
 
     @classmethod
-    def empty(cls) -> "Events":
-        """No events."""
+    def empty(cls) -> Events:
+        """No events.
+
+        Returns
+        -------
+        Events
+            An instance without events.
+        """
         z = np.zeros(0)
-        return cls(
-            z.astype(np.int64), z.astype(np.int64), z, z.astype(np.int64), z
-        )
+        return cls(z.astype(np.int64), z.astype(np.int64), z, z.astype(np.int64), z)
 
     @classmethod
-    def concat(cls, parts: Sequence["Events"]) -> "Events":
-        """Events of several parts, in order."""
+    def concat(cls, parts: Sequence[Events]) -> Events:
+        """Events of several parts, in order.
+
+        Returns
+        -------
+        Events
+            The parts' events concatenated; none if parts is empty.
+        """
         if not parts:
             return cls.empty()
-        return cls(
-            *[
-                np.concatenate([getattr(p, k) for p in parts])
-                for k in (
-                    "source",
-                    "trial",
-                    "onset_line",
-                    "size_class",
-                    "size",
-                )
-            ]
-        )
+        return cls(*[
+            np.concatenate([getattr(p, k) for p in parts])
+            for k in (
+                "source",
+                "trial",
+                "onset_line",
+                "size_class",
+                "size",
+            )
+        ])
 
     def __len__(self) -> int:
-        """Number of events."""
+        """Return the number of events.
+
+        Returns
+        -------
+        int
+            The number of events.
+        """
         return int(self.source.size)
 
-    def select(self, mask) -> "Events":
-        """The events where ``mask`` is true."""
+    def select(self, mask: np.ndarray) -> Events:
+        """Select the events where mask is true.
+
+        Returns
+        -------
+        Events
+            The selected events.
+        """
         return Events(
             self.source[mask],
             self.trial[mask],
@@ -446,13 +483,13 @@ def draw_events(
     """Random events of each source in one trial.
 
     Each source's onsets form a renewal process: the first falls an
-    exponential interval (mean ``1 / rate_hz``) after the trial's first line
-    plus ``edge_s``, each next one ``min_interval_s`` plus an exponential
+    exponential interval (mean 1 / rate_hz) after the trial's first line
+    plus edge_s, each next one min_interval_s plus an exponential
     interval after the previous; onsets later than the last line minus
-    ``edge_s`` are dropped. Sizes are drawn independently from the size
+    edge_s are dropped. Sizes are drawn independently from the size
     classes.
 
-    With ``sync_share`` above 0 one such train, at that share of the rate,
+    With sync_share above 0 one such train, at that share of the rate,
     is drawn first and given to every source (the same onsets, each
     source's sizes its own); the sources' own trains have the rest of the
     rate, and an own onset within the dead time of a common one is dropped.
@@ -487,8 +524,16 @@ def draw_events(
     span = hi - lo
     n_draw = int(span / (mean_gap + dead) * 1.5) + 20
 
-    def train(mean, n):
-        """Onsets of one renewal train and the draw size it needed."""
+    def train(mean: float, n: int) -> tuple[np.ndarray, int]:
+        """Onsets of one renewal train and the draw size it needed.
+
+        Returns
+        -------
+        onsets : np.ndarray
+            Onset lines of the train, within the trial's usable range.
+        n : int
+            The number of gaps that had to be drawn to cover the range.
+        """
         while True:
             gaps = rng.exponential(mean, n) + dead
             gaps[0] -= dead
@@ -514,9 +559,7 @@ def draw_events(
                 before = np.abs(t - common[np.maximum(k - 1, 0)])
                 t = t[np.minimum(after, before) >= dead]
             t = np.sort(np.concatenate([t, common]))
-        cls = rng.choice(
-            len(settings.size_classes), t.size, p=settings.weights
-        )
+        cls = rng.choice(len(settings.size_classes), t.size, p=settings.weights)
         parts.append(
             Events(
                 np.full(t.size, j, dtype=np.int64),
@@ -532,7 +575,7 @@ def draw_events(
 def event_traces(
     events: Events,
     n_sources: int,
-    lines: Tuple[int, int],
+    lines: tuple[int, int],
     line_period_s: float,
     settings: InjectionSettings,
 ) -> np.ndarray:
@@ -554,21 +597,19 @@ def event_traces(
     Returns
     -------
     ndarray of float64
-        ``(sources, lines)``: sum of size times time course of each
+        (sources, lines): sum of size times time course of each
         source's events, in size units.
     """
     lo, hi = int(lines[0]), int(lines[1])
     out = np.zeros((n_sources, hi - lo + 1))
     extent = kernel_extent_s(settings) / line_period_s
     for j, t0, a in zip(events.source, events.onset_line, events.size):
-        l0 = max(lo, int(math.ceil(t0)))
-        l1 = min(hi, int(math.floor(t0 + extent)))
+        l0 = max(lo, math.ceil(t0))
+        l1 = min(hi, math.floor(t0 + extent))
         if l1 < l0:
             continue
         u = (np.arange(l0, l1 + 1) - t0) * line_period_s
-        out[j, l0 - lo : l1 - lo + 1] += a * time_course(
-            u, settings.tau_s, settings.rise_s
-        )
+        out[j, l0 - lo : l1 - lo + 1] += a * time_course(u, settings.tau_s, settings.rise_s)
     return out
 
 
@@ -579,7 +620,7 @@ class GaussianFootprint:
     """A Gaussian footprint with a peak of 1 at the source position.
 
     Footprints are callables of row and column offsets from the source with
-    a ``radius`` (zero beyond it) and a ``peak_offset`` (where their maximum
+    a radius (zero beyond it) and a peak_offset (where their maximum
     is, relative to the source).
 
     Parameters
@@ -598,23 +639,35 @@ class GaussianFootprint:
         self,
         sigma_px: float = 1.33,
         radius_sigmas: float = 4.0,
-        sigma_c_px: Optional[float] = None,
-    ):
+        sigma_c_px: float | None = None,
+    ) -> None:
         """Store the widths and the support radius."""
         sc = sigma_px if sigma_c_px is None else sigma_c_px
         self.sigma = (float(sigma_px), float(sc))
         self.radius = float(radius_sigmas) * max(self.sigma)
         self.peak_offset = (0.0, 0.0)
 
-    def __call__(self, dr, dc) -> np.ndarray:
-        """Value at row and column offsets from the source."""
+    def __call__(self, dr: ArrayLike, dc: ArrayLike) -> np.ndarray:
+        """Value at row and column offsets from the source.
+
+        Returns
+        -------
+        np.ndarray
+            The footprint values, 0 beyond radius.
+        """
         dr = np.asarray(dr, dtype=np.float64)
         dc = np.asarray(dc, dtype=np.float64)
         q = (dr / self.sigma[0]) ** 2 + (dc / self.sigma[1]) ** 2
         return np.where(dr**2 + dc**2 > self.radius**2, 0.0, np.exp(-0.5 * q))
 
     def describe(self) -> dict:
-        """Parameters, as stored in the truth file."""
+        """Parameters, as stored in the truth file.
+
+        Returns
+        -------
+        dict
+            kind, sigma_rc and radius_px.
+        """
         return {
             "kind": self.kind,
             "sigma_rc": list(self.sigma),
@@ -630,14 +683,20 @@ class ImageFootprint:
     image : array_like
         Non-negative weights on a pixel grid; scaled to a maximum of 1.
     center : (float, float), optional
-        Zero-based ``(row, col)`` of the image that sits on the source
+        Zero-based (row, col) of the image that sits on the source
         position (default: the image's centre).
     """
 
     kind = "image"
 
-    def __init__(self, image, center: Optional[Sequence[float]] = None):
-        """Normalize the image and find its support radius."""
+    def __init__(self, image: ArrayLike, center: Sequence[float] | None = None) -> None:
+        """Normalize the image and find its support radius.
+
+        Raises
+        ------
+        ValueError
+            If the image is not 2-D, has negative values, or is all 0.
+        """
         img = np.asarray(image, dtype=np.float64)
         if img.ndim != 2 or np.nanmin(img) < 0 or np.nanmax(img) <= 0:
             raise ValueError("a footprint image must be 2-D, >= 0, not all 0")
@@ -647,27 +706,35 @@ class ImageFootprint:
             center = ((h - 1) / 2.0, (w - 1) / 2.0)
         self.center = (float(center[0]), float(center[1]))
         corners = np.array([[0, 0], [0, w - 1], [h - 1, 0], [h - 1, w - 1]])
-        self.radius = float(
-            np.max(np.hypot(*(corners - np.array(self.center)).T))
-        )
+        self.radius = float(np.max(np.hypot(*(corners - np.array(self.center)).T)))
         top = np.unravel_index(np.argmax(self.image), self.image.shape)
         self.peak_offset = (
             float(top[0] - self.center[0]),
             float(top[1] - self.center[1]),
         )
 
-    def __call__(self, dr, dc) -> np.ndarray:
-        """Value at row and column offsets from the source (0 outside)."""
+    def __call__(self, dr: ArrayLike, dc: ArrayLike) -> np.ndarray:
+        """Value at row and column offsets from the source (0 outside).
+
+        Returns
+        -------
+        np.ndarray
+            The interpolated footprint values, in the shape of the offsets.
+        """
         dr = np.asarray(dr, dtype=np.float64)
         dc = np.asarray(dc, dtype=np.float64)
         coords = [self.center[0] + dr.ravel(), self.center[1] + dc.ravel()]
-        out = ndimage.map_coordinates(
-            self.image, coords, order=1, mode="constant", cval=0.0
-        )
+        out = ndimage.map_coordinates(self.image, coords, order=1, mode="constant", cval=0.0)
         return out.reshape(dr.shape)
 
     def describe(self) -> dict:
-        """Parameters, as stored in the truth file."""
+        """Parameters, as stored in the truth file.
+
+        Returns
+        -------
+        dict
+            kind, center_rc and radius_px.
+        """
         return {
             "kind": self.kind,
             "center_rc": list(self.center),
@@ -681,7 +748,7 @@ def peak_pixels(positions: np.ndarray, footprints: Sequence) -> np.ndarray:
     Returns
     -------
     ndarray of int
-        ``(sources, 2)`` zero-based ``(row, col)``.
+        (sources, 2) zero-based (row, col).
     """
     pos = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
     off = np.array(
@@ -691,15 +758,19 @@ def peak_pixels(positions: np.ndarray, footprints: Sequence) -> np.ndarray:
     return np.rint(pos + off).astype(np.int64)
 
 
-def footprint_patch(footprint, position, half: int) -> Tuple[np.ndarray, list]:
-    """A footprint on the integer pixels around a position.
+def footprint_patch(
+    footprint: Callable[[ArrayLike, ArrayLike], np.ndarray],
+    position: Sequence[float] | np.ndarray,
+    half: int,
+) -> tuple[np.ndarray, list]:
+    """Sample a footprint on the integer pixels around a position.
 
     Returns
     -------
     patch : ndarray
-        ``(2 half + 1, 2 half + 1)`` values at pixels ``origin + (i, j)``.
+        (2 half + 1, 2 half + 1) values at pixels origin + (i, j).
     origin : list of int
-        Zero-based ``(row, col)`` of the patch's first pixel.
+        Zero-based (row, col) of the patch's first pixel.
     """
     r0 = int(round(position[0])) - half
     c0 = int(round(position[1])) - half
@@ -726,7 +797,7 @@ class PhotonGain:
         quarter of slots over their photons, counted from each slot's share
         of empty samples (Poisson).
     n_slots : int
-        Slots pooled for ``raw_per_photon``.
+        Slots pooled for raw_per_photon.
     cycles : (int, int)
         Zero-based cycle range used.
     channel : int
@@ -736,11 +807,17 @@ class PhotonGain:
     raw_per_photon: float
     mean_pulse: float
     n_slots: int
-    cycles: Tuple[int, int]
+    cycles: tuple[int, int]
     channel: int
 
     def describe(self) -> dict:
-        """Fields, as stored in the truth file."""
+        """Fields, as stored in the truth file.
+
+        Returns
+        -------
+        dict
+            The dataclass fields, with cycles as a list, plus a method description.
+        """
         out = asdict(self)
         out["cycles"] = list(self.cycles)
         out["method"] = (
@@ -753,7 +830,7 @@ class PhotonGain:
 def measure_raw_per_photon(
     layout: RasterLayout,
     channel: int = 0,
-    cycles: Optional[Tuple[int, int]] = None,
+    cycles: tuple[int, int] | None = None,
     max_cycles: int = 1000,
     slots_per_read: int = 8192,
 ) -> PhotonGain:
@@ -766,7 +843,7 @@ def measure_raw_per_photon(
     channel : int
         Zero-based channel.
     cycles : (int, int), optional
-        Zero-based cycle range (default: the first ``max_cycles``).
+        Zero-based cycle range (default: the first max_cycles).
     max_cycles : int
         Cycles used by default.
     slots_per_read : int
@@ -775,6 +852,11 @@ def measure_raw_per_photon(
     Returns
     -------
     PhotonGain
+
+    Raises
+    ------
+    ValueError
+        If the cycle range holds fewer than 3 cycles, or if no slot has photons.
     """
     if cycles is None:
         cycles = (0, min(layout.num_cycles, max_cycles))
@@ -829,10 +911,15 @@ def measure_raw_per_photon(
 
 
 def labeled_pixels(mean_im: np.ndarray, factor: float = 3.0) -> np.ndarray:
-    """Labeled (dendrite) pixels of a mean image, as SILo's ``loadTrial``.
+    """Labeled (dendrite) pixels of a mean image, as SILo's loadTrial.
 
     The 3 x 3 median of the image (pixels without data read as 0) above
-    ``factor`` times its 25th percentile over pixels with data.
+    factor times its 25th percentile over pixels with data.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean array of the image's shape, true at the labeled pixels.
     """
     m = np.asarray(mean_im, dtype=np.float64)
     data = np.isfinite(m)
@@ -847,16 +934,16 @@ def place_sources(
     n_sources: int,
     rng: np.random.Generator,
     settings: PlacementSettings = PlacementSettings(),
-    valid: Optional[np.ndarray] = None,
-    exclude_rc: Optional[np.ndarray] = None,
-    keep_apart_rc: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, int]:
+    valid: np.ndarray | None = None,
+    exclude_rc: np.ndarray | None = None,
+    keep_apart_rc: np.ndarray | None = None,
+) -> tuple[np.ndarray, int]:
     """Random source positions on labeled pixels, apart from each other.
 
     Parameters
     ----------
     mean_im : ndarray
-        ``(rows, cols)`` mean image of the injected channel in the path
+        (rows, cols) mean image of the injected channel in the path
         frame (NaN without data).
     n_sources : int
         Sources wanted; fewer are returned if the candidates run out.
@@ -865,20 +952,20 @@ def place_sources(
     settings : PlacementSettings
         Distances and labeling.
     valid : ndarray of bool, optional
-        Pixels with data in every trial (default: finite ``mean_im``).
+        Pixels with data in every trial (default: finite mean_im).
     exclude_rc : ndarray, optional
-        ``(n, 2)`` existing source positions to keep away from
-        (``exclude_px``).
+        (n, 2) existing source positions to keep away from
+        (exclude_px).
     keep_apart_rc : ndarray, optional
-        ``(n, 2)`` positions of sources of this placement that are placed
-        already: the new ones keep ``min_separation_px`` from them, as they
+        (n, 2) positions of sources of this placement that are placed
+        already: the new ones keep min_separation_px from them, as they
         do from each other. Candidates too near are dropped before any is
         chosen, so they cannot stand in a free candidate's way.
 
     Returns
     -------
     positions : ndarray of float
-        ``(k, 2)`` zero-based ``(row, col)``, integers, ``k <= n_sources``.
+        (k, 2) zero-based (row, col), integers, k <= n_sources.
     n_candidates : int
         Pixels that met the labeling, edge and exclusion rules.
     """
@@ -897,35 +984,48 @@ def place_sources(
         d, _ = cKDTree(np.asarray(keep_apart_rc, np.float64)).query(rc)
         rc = rc[d >= settings.min_separation_px]
     n_cand = int(rc.shape[0])
-    chosen: List[np.ndarray] = []
+    chosen: list[np.ndarray] = []
     tree_pts = np.zeros((0, 2))
     for i in rng.permutation(n_cand):
         if len(chosen) >= n_sources:
             break
         p = rc[i]
-        if (
-            tree_pts.size
-            and np.min(np.hypot(*(tree_pts - p).T))
-            < settings.min_separation_px
-        ):
+        if tree_pts.size and np.min(np.hypot(*(tree_pts - p).T)) < settings.min_separation_px:
             continue
         chosen.append(p)
         tree_pts = np.vstack([tree_pts, p])
     return np.array(chosen).reshape(-1, 2), n_cand
 
 
-def _highpass(x: np.ndarray, sigma: float) -> Tuple[np.ndarray, np.ndarray]:
-    """An image minus its Gaussian background (0 without data), and its
-    data mask."""
+def _highpass(x: np.ndarray, sigma: float) -> tuple[np.ndarray, np.ndarray]:
+    """Subtract an image's Gaussian background (0 without data).
+
+    Also returns its data mask.
+
+    Returns
+    -------
+    filtered : np.ndarray
+        The image minus its Gaussian background, 0 where it has no data.
+    ok : np.ndarray
+        Boolean mask of the pixels with data.
+    """
     x = np.asarray(x, dtype=np.float64)
     ok = np.isfinite(x)
     fill = np.where(ok, x, np.nanmean(x) if ok.any() else 0.0)
     return np.where(ok, fill - ndimage.gaussian_filter(fill, sigma), 0.0), ok
 
 
-def _ncc(a, va, b, vb, dr: int, dc: int) -> float:
-    """Normalized correlation of ``a(p)`` and ``b(p + (dr, dc))`` where both
-    have data (-inf if they share fewer than 100 pixels)."""
+def _ncc(a: np.ndarray, va: np.ndarray, b: np.ndarray, vb: np.ndarray, dr: int, dc: int) -> float:
+    """Compute the normalized correlation of a(p) and b(p + (dr, dc)).
+
+    Only where both have data (-inf if they share fewer than 100 pixels).
+
+    Returns
+    -------
+    float
+        The correlation, or -inf if the images share fewer than 100 pixels with data or have
+        no variance there.
+    """
     h, w = a.shape
     ra = slice(max(0, -dr), min(h, h - dr))
     ca = slice(max(0, -dc), min(w, w - dc))
@@ -941,16 +1041,30 @@ def _ncc(a, va, b, vb, dr: int, dc: int) -> float:
 
 
 def _vertex(c_m: float, c_0: float, c_p: float) -> float:
-    """Offset of a parabola's vertex through three equally spaced values."""
+    """Offset of a parabola's vertex through three equally spaced values.
+
+    Returns
+    -------
+    float
+        The vertex offset from the middle point, clipped to -0.5 to 0.5; 0 if the parabola
+        has no maximum.
+    """
     den = c_m - 2 * c_0 + c_p
     if not np.isfinite(den) or den >= 0:
         return 0.0
     return float(np.clip(0.5 * (c_m - c_p) / den, -0.5, 0.5))
 
 
-def fit_shape(image: np.ndarray, shape) -> np.ndarray:
-    """An image cropped or NaN-padded at its bottom and right to ``shape``
-    (registered grids share their top-left corner, as in SILo)."""
+def fit_shape(image: np.ndarray, shape: Sequence[int]) -> np.ndarray:
+    """Crop or NaN-pad an image at its bottom and right to shape.
+
+    Registered grids share their top-left corner, as in SILo.
+
+    Returns
+    -------
+    np.ndarray
+        The image cropped or NaN-padded to shape.
+    """
     out = np.full(shape, np.nan)
     h, w = min(shape[0], image.shape[0]), min(shape[1], image.shape[1])
     out[:h, :w] = image[:h, :w]
@@ -968,7 +1082,7 @@ def align_images(
     Parameters
     ----------
     reference, image : ndarray
-        ``(rows, cols)``, NaN without data; ``image`` is cropped or padded to
+        (rows, cols), NaN without data; image is cropped or padded to
         the reference's shape.
     max_shift : int
         Largest integer shift searched.
@@ -978,9 +1092,14 @@ def align_images(
     Returns
     -------
     ndarray of float
-        ``s = (dr, dc)`` such that ``image(p + s)`` matches
-        ``reference(p)``, refined to subpixel by parabolas through the
+        s = (dr, dc) such that image(p + s) matches
+        reference(p), refined to subpixel by parabolas through the
         correlation peak.
+
+    Raises
+    ------
+    ValueError
+        If the images do not overlap.
     """
     a, va = _highpass(reference, highpass_px)
     b, vb = _highpass(fit_shape(image, a.shape), highpass_px)
@@ -995,20 +1114,27 @@ def align_images(
     return np.array([i - max_shift + di, j - max_shift + dj])
 
 
-def shift_image(image: np.ndarray, shift, shape=None) -> np.ndarray:
-    """``out(p) = image(p + shift)`` (bilinear; NaN where undefined).
+def shift_image(
+    image: np.ndarray,
+    shift: Sequence[float] | np.ndarray,
+    shape: Sequence[int] | None = None,
+) -> np.ndarray:
+    """out(p) = image(p + shift) (bilinear; NaN where undefined).
 
-    ``shape`` sets the output grid (default: the image's); the whole image
+    shape sets the output grid (default: the image's); the whole image
     is sampled, whatever its size.
+
+    Returns
+    -------
+    np.ndarray
+        The shifted image on the output grid, NaN where undefined.
     """
     img = np.asarray(image, dtype=np.float64)
     ok = np.isfinite(img).astype(np.float64)
     shape = img.shape if shape is None else tuple(shape)
     rr, cc = np.mgrid[0 : shape[0], 0 : shape[1]].astype(np.float64)
     coords = [rr + shift[0], cc + shift[1]]
-    val = ndimage.map_coordinates(
-        np.where(ok > 0, img, 0.0), coords, order=1, cval=0.0
-    )
+    val = ndimage.map_coordinates(np.where(ok > 0, img, 0.0), coords, order=1, cval=0.0)
     wt = ndimage.map_coordinates(ok, coords, order=1, cval=0.0)
     out = np.full(shape, np.nan)
     good = wt > 0.999
@@ -1030,16 +1156,16 @@ class Alignment:
     ds_frames : ndarray of float
         Line times of the registered (DS) frames.
     motion_r, motion_c : ndarray of float
-        ``motionDSr``, ``motionDSc`` (NaN for missing frames).
+        motionDSr, motionDSc (NaN for missing frames).
     trim_r0, trim_c0 : int
         One-based first DMD row and column of the registration window.
     margin : int
-        ``maxshift``: padding of the registered grid.
+        maxshift: padding of the registered grid.
     compensation : dict or None
-        ``refOffset``, ``frameRefX``, ``frameRefY``, ``mapping`` and
-        ``yLead`` when the registration undid the online correction.
+        refOffset, frameRefX, frameRefY, mapping and
+        yLead when the registration undid the online correction.
     mean_im : ndarray of float
-        ``(channels, rows, cols)`` mean registered image.
+        (channels, rows, cols) mean registered image.
     """
 
     path: str
@@ -1049,23 +1175,40 @@ class Alignment:
     trim_r0: int
     trim_c0: int
     margin: int
-    compensation: Optional[dict]
+    compensation: dict | None
     mean_im: np.ndarray
 
     @property
-    def shape(self) -> Tuple[int, int]:
-        """Registered frame ``(rows, cols)``."""
+    def shape(self) -> tuple[int, int]:
+        """Registered frame (rows, cols).
+
+        Returns
+        -------
+        tuple[int, int]
+            The number of rows and columns of the registered frame.
+        """
         return self.mean_im.shape[1], self.mean_im.shape[2]
 
 
-def read_alignment(path: Union[str, Path]) -> Alignment:
+def read_alignment(path: str | Path) -> Alignment:
     """Read the fields injection needs from an alignment file.
 
     Works for MATLAB- and Python-written files (both column-major).
+
+    Returns
+    -------
+    Alignment
+        The fields injection uses from the file.
     """
 
-    def vec(ds):
-        """A dataset as a flat float vector."""
+    def vec(ds: h5py.Dataset) -> np.ndarray:
+        """Read a dataset as a flat float vector.
+
+        Returns
+        -------
+        np.ndarray
+            The dataset's values as a flat float64 vector.
+        """
         return np.asarray(ds[()], dtype=np.float64).ravel()
 
     with h5py.File(path, "r") as f:
@@ -1095,10 +1238,15 @@ def read_alignment(path: Union[str, Path]) -> Alignment:
 
 
 def _continuous(alignment: Alignment) -> np.ndarray:
-    """``(2, frames)`` continuous motion of every DS frame (NaN if missing).
+    """(2, frames) continuous motion of every DS frame (NaN if missing).
 
-    With compensation, the recorded motion plus ``mapping @ (frameRef -
-    refOffset)``: the motion relative to the frame of ``refOffset``.
+    With compensation, the recorded motion plus mapping @ (frameRef -
+    refOffset): the motion relative to the frame of refOffset.
+
+    Returns
+    -------
+    np.ndarray
+        The (2, frames) motion (rows, then columns) of every DS frame.
     """
     move = np.stack([alignment.motion_r, alignment.motion_c])
     comp = alignment.compensation
@@ -1108,14 +1256,19 @@ def _continuous(alignment: Alignment) -> np.ndarray:
     return move
 
 
-def continuous_motion(alignment: Alignment):
-    """DS frame times and the motion to interpolate (``onlineCompensation``).
+def continuous_motion(alignment: Alignment) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """DS frame times and the motion to interpolate (onlineCompensation).
 
     Returns
     -------
     times, motion_r, motion_c : ndarray
         Frames with finite motion only. With compensation, the motion is
-        relative to the frame of ``refOffset`` (as SILo's ``loadTrial``).
+        relative to the frame of refOffset (as SILo's loadTrial).
+
+    Raises
+    ------
+    ValueError
+        If no frame has motion.
     """
     t = alignment.ds_frames
     mr, mc = _continuous(alignment)
@@ -1125,38 +1278,34 @@ def continuous_motion(alignment: Alignment):
     return t[ok], mr[ok], mc[ok]
 
 
-def motion_at(alignment: Alignment, lines) -> np.ndarray:
-    """Continuous motion at line times (``pchip``, extrapolated).
+def motion_at(alignment: Alignment, lines: ArrayLike) -> np.ndarray:
+    """Continuous motion at line times (pchip, extrapolated).
 
     Returns
     -------
     ndarray
-        ``(2, n)`` rows and columns.
+        (2, n) rows and columns.
     """
     t, mr, mc = continuous_motion(alignment)
     lines = np.asarray(lines, dtype=np.float64)
     if t.size == 1:
-        return np.stack(
-            [np.full(lines.shape, mr[0]), np.full(lines.shape, mc[0])]
-        )
-    return np.stack(
-        [PchipInterpolator(t, m, extrapolate=True)(lines) for m in (mr, mc)]
-    )
+        return np.stack([np.full(lines.shape, mr[0]), np.full(lines.shape, mc[0])])
+    return np.stack([PchipInterpolator(t, m, extrapolate=True)(lines) for m in (mr, mc)])
 
 
 @dataclass
 class TrialGeometry:
     """Registered position of the samples of every line of a trial.
 
-    A sample of DMD pixel ``(r, c)`` (zero-based) on line ``l`` lies at
-    ``(r, c) + shift[l - first_line]`` in the trial's registered frame.
+    A sample of DMD pixel (r, c) (zero-based) on line l lies at
+    (r, c) + shift[l - first_line] in the trial's registered frame.
 
     Attributes
     ----------
     first_line : int
-        One-based line of ``shift[0]``.
+        One-based line of shift[0].
     shift : ndarray of float
-        ``(lines, 2)`` row and column displacement.
+        (lines, 2) row and column displacement.
     compensated : bool
         Whether the registration undid the online correction.
     """
@@ -1172,7 +1321,7 @@ class TrialGeometry:
 
 
 def trial_geometry(
-    layout: RasterLayout, alignment: Alignment, lines: Tuple[int, int]
+    layout: RasterLayout, alignment: Alignment, lines: tuple[int, int]
 ) -> TrialGeometry:
     """Where each line's samples lie in the trial's registered frame.
 
@@ -1205,10 +1354,21 @@ def trial_geometry(
     return TrialGeometry(lo, np.ascontiguousarray(shift.T), comp is not None)
 
 
-def trial_lines(layout: RasterLayout, first, last) -> Tuple[int, int]:
-    """Whole lines of a trial's (possibly fractional) line range."""
-    lo = max(1, int(math.ceil(float(first))))
-    hi = min(layout.total_lines, int(math.floor(float(last))))
+def trial_lines(layout: RasterLayout, first: float, last: float) -> tuple[int, int]:
+    """Whole lines of a trial's (possibly fractional) line range.
+
+    Returns
+    -------
+    tuple[int, int]
+        The first and last whole one-based line of the range.
+
+    Raises
+    ------
+    ValueError
+        If the line range holds no whole line.
+    """
+    lo = max(1, math.ceil(float(first)))
+    hi = min(layout.total_lines, math.floor(float(last)))
     if hi < lo:
         raise ValueError(f"trial lines {first}..{last} hold no whole line")
     return lo, hi
@@ -1227,13 +1387,13 @@ class SampleModel:
     geometry : TrialGeometry
         Registered position of each line's samples.
     positions : ndarray
-        ``(sources, 2)`` source positions in the trial's registered frame.
+        (sources, 2) source positions in the trial's registered frame.
     footprints : sequence
         One footprint per source (callables of row and column offsets with
-        a ``radius``).
+        a radius).
     traces : ndarray
-        ``(sources, lines)`` amplitude of each source at each line of
-        ``geometry`` (size units).
+        (sources, lines) amplitude of each source at each line of
+        geometry (size units).
     photon_scale : float
         Raw counts per size unit.
 
@@ -1252,8 +1412,15 @@ class SampleModel:
         footprints: Sequence,
         traces: np.ndarray,
         photon_scale: float = PHOTON_SCALE,
-    ):
-        """Find the (slot, source) pairs within reach."""
+    ) -> None:
+        """Find the (slot, source) pairs within reach.
+
+        Raises
+        ------
+        ValueError
+            If the positions, footprints and traces do not agree in the number of sources or
+            lines.
+        """
         self.layout = layout
         self.geometry = geometry
         self.positions = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
@@ -1287,18 +1454,24 @@ class SampleModel:
         self.pair_src = np.concatenate(pj) if pj else np.zeros(0, np.int64)
         self.slots, self.pair_k = np.unique(pair_slot, return_inverse=True)
         self._r0, self._c0 = r0[self.slots], c0[self.slots]
-        groups: Dict[int, list] = {}
+        groups: dict[int, list] = {}
         for g, j in enumerate(self.pair_src):
             groups.setdefault(id(self.footprints[j]), []).append(g)
         self._groups = [np.array(v) for v in groups.values()]
 
     def lines(self, cycles: np.ndarray) -> np.ndarray:
-        """One-based line of each (cycle, slot) of :attr:`slots`."""
+        """One-based line of each (cycle, slot) of :attr:`slots`.
+
+        Returns
+        -------
+        np.ndarray
+            (cycles, slots) one-based line numbers.
+        """
         p = self.layout.lines_per_cycle
         return cycles[:, None] * p + self.layout.slot_line[self.slots][None, :]
 
-    def expected(self, cycles) -> np.ndarray:
-        """Expected extra raw counts of the reachable slots.
+    def expected(self, cycles: ArrayLike) -> np.ndarray:
+        """Compute the expected extra raw counts of the reachable slots.
 
         Parameters
         ----------
@@ -1308,7 +1481,7 @@ class SampleModel:
         Returns
         -------
         ndarray of float64
-            ``(cycles, slots)``; 0 on lines outside the geometry.
+            (cycles, slots); 0 on lines outside the geometry.
         """
         cycles = np.asarray(cycles, dtype=np.int64).ravel()
         n_c, n_k = cycles.size, self.slots.size
@@ -1329,9 +1502,7 @@ class SampleModel:
             dc = self._c0[k][None, :] + sh_c[:, k] - self.positions[j, 1]
             v = fp(dr, dc) * self.traces[j[None, :], li[:, k]]
             v[~inside[:, k]] = 0.0
-            out += np.bincount(
-                (rows + k[None, :]).ravel(), v.ravel(), minlength=n_c * n_k
-            )
+            out += np.bincount((rows + k[None, :]).ravel(), v.ravel(), minlength=n_c * n_k)
         return out.reshape(n_c, n_k) * self.photon_scale
 
 
@@ -1383,8 +1554,20 @@ class InjectionStats:
     own_reach_px: float = float("nan")
 
 
-def _file_spans(layout: RasterLayout, c0: int, c1: int):
-    """Yield (file index, first local cycle, count, first global cycle)."""
+def _file_spans(layout: RasterLayout, c0: int, c1: int) -> Iterator[tuple[int, int, int, int]]:
+    """Yield (file index, first local cycle, count, first global cycle).
+
+    Yields
+    ------
+    file : int
+        Index of the file.
+    first : int
+        First cycle to use, local to the file.
+    count : int
+        Number of cycles to use from the file.
+    start : int
+        The first of those cycles, counted over all the files.
+    """
     ends = np.cumsum(layout.file_cycles)
     starts = ends - layout.file_cycles
     for f, (s, e) in enumerate(zip(starts, ends)):
@@ -1406,23 +1589,28 @@ def inject_samples(
     Parameters
     ----------
     layout : RasterLayout
-        The recording to change (its ``files`` are opened read-write).
+        The recording to change (its files are opened read-write).
     model : SampleModel
         Expected extra raw counts.
     raw_per_photon : float
-        Raw units per photon ``g``.
+        Raw units per photon g.
     channel : int
         Zero-based channel changed.
     seed_key : sequence of int
-        ``(seed, path, trial)``: each cycle's draws come from their own
+        (seed, path, trial): each cycle's draws come from their own
         generator keyed by it and the cycle, so they do not depend on
-        ``chunk_cycles``.
+        chunk_cycles.
     chunk_cycles : int
         Cycles evaluated at a time.
 
     Returns
     -------
     InjectionStats
+
+    Raises
+    ------
+    ValueError
+        If chunk_cycles is below 1, or if channel is not recorded.
     """
     if int(chunk_cycles) < 1:
         raise ValueError("chunk_cycles must be at least 1")
@@ -1439,11 +1627,7 @@ def inject_samples(
     c_lo = (geo.first_line - 1) // p
     c_hi = (geo.last_line - 1) // p + 1
     li = layout.slot_line[model.slots] - 1
-    word = (
-        layout.row_base[li]
-        + channel * layout.n_per_channel[li]
-        + layout.slot_pos[model.slots]
-    )
+    word = layout.row_base[li] + channel * layout.n_per_channel[li] + layout.slot_pos[model.slots]
     seed, *key = (int(k) for k in seed_key)
     for f, local, count, first in _file_spans(layout, c_lo, c_hi):
         mm = np.memmap(
@@ -1468,9 +1652,7 @@ def inject_samples(
                 stats.expected_photons_invalid += float(lam[i][bad].sum())
                 if nz.size == 0:
                     continue
-                inc = np.floor(n[nz] * g + rng.random(nz.size)).astype(
-                    np.int64
-                )
+                inc = np.floor(n[nz] * g + rng.random(nz.size)).astype(np.int64)
                 ok = ~bad[nz]
                 nz, inc = nz[ok], inc[ok]
                 new = np.minimum(old[nz] + inc, SAMPLE_MAX)
@@ -1490,8 +1672,19 @@ def inject_samples(
 # ------------------------------------------------------------ session level
 
 
-def meta_path(dat: Union[str, Path]) -> Path:
-    """The ``.meta`` file of a ``.dat`` file (as GIAnT's ``loadMetadata``)."""
+def meta_path(dat: str | Path) -> Path:
+    """Return the .meta file of a .dat file (as GIAnT's loadMetadata).
+
+    Returns
+    -------
+    Path
+        The .meta file next to dat, named after the file's DMD.
+
+    Raises
+    ------
+    ValueError
+        If the file name does not name its DMD.
+    """
     dat = Path(dat)
     m = re.search(r"DMD\d", dat.stem)
     if m is None:
@@ -1500,7 +1693,7 @@ def meta_path(dat: Union[str, Path]) -> Path:
 
 
 def _copy_recording(layout: RasterLayout, dest: Path, done: set) -> None:
-    """Copy a recording's data files (and ``.meta``) once into ``dest``."""
+    """Copy a recording's data files (and .meta) once into dest."""
     dest.mkdir(parents=True, exist_ok=True)
     for src in [Path(p) for p in layout.files]:
         if src.name not in done:
@@ -1517,18 +1710,20 @@ def _copy_recording(layout: RasterLayout, dest: Path, done: set) -> None:
             log.warning("%s has no %s; not copied", src.name, meta.name)
 
 
-def _recording_files(names, keep, paths, data_dir: Path) -> dict:
+def _recording_files(
+    names: np.ndarray, keep: np.ndarray, paths: Sequence[int], data_dir: Path
+) -> dict:
     """Each injected cell's data files; reject copies that would collide.
 
     Returns
     -------
     dict
-        ``{zero-based path: {zero-based trial: tuple of resolved files}}``.
+        {zero-based path: {zero-based trial: tuple of resolved files}}.
 
     Raises
     ------
     ValueError
-        If two different originals (data or ``.meta`` files) would be
+        If two different originals (data or .meta files) would be
         copied to the same name in the copy's flat folder.
     """
     out, origin = {}, {}
@@ -1552,21 +1747,31 @@ def _recording_files(names, keep, paths, data_dir: Path) -> dict:
                 for src in [f] + extra:
                     name = Path(src).name
                     if origin.setdefault(name, src) != src:
-                        raise ValueError(
-                            f"{origin[name]} and {src} would both be copied "
-                            f"as {name}"
-                        )
+                        raise ValueError(f"{origin[name]} and {src} would both be copied as {name}")
     return out
 
 
 def _relocated(layout: RasterLayout, dest: Path) -> RasterLayout:
-    """The same layout with its files in ``dest``."""
+    """Return the same layout with its files in dest.
+
+    Returns
+    -------
+    RasterLayout
+        A copy of layout whose files are the same names in dest.
+    """
     files = tuple(str(dest / Path(p).name) for p in layout.files)
     return replace(layout, files=files)
 
 
-def _cols(value, keep: np.ndarray, n: int):
-    """Columns ``keep`` of a per-trial value (others unchanged)."""
+def _cols(value: object, keep: np.ndarray, n: int) -> object:
+    """Columns keep of a per-trial value (others unchanged).
+
+    Returns
+    -------
+    object
+        The columns keep of value if it is a 2-D array with n columns, else
+        value unchanged.
+    """
     arr = np.asarray(value)
     if arr.ndim == 2 and arr.shape[1] == n:
         return arr[:, keep]
@@ -1578,15 +1783,20 @@ def write_copy_table(
     keep: np.ndarray,
     data_dir: Path,
     save_dir: Path,
-    paths: Optional[Sequence[int]] = None,
+    paths: Sequence[int] | None = None,
 ) -> Path:
-    """The trial table of the injected copy (``save_dir/trial_table.h5``).
+    """Write the trial table of the injected copy (save_dir/trial_table.h5).
 
-    The original's table with only the trials ``keep`` (zero-based columns),
-    ``datadr`` and ``savedr`` pointing to the copy (absolute), no
+    The original's table with only the trials keep (zero-based columns),
+    datadr and savedr pointing to the copy (absolute), no
     registration or extraction results, filenames reduced to the copies'
-    names in ``data_dir``, and empty filenames for paths not in ``paths``
+    names in data_dir, and empty filenames for paths not in paths
     (one-based DMDs; default all), whose files are not copied.
+
+    Returns
+    -------
+    Path
+        The written trial table, save_dir/trial_table.h5.
     """
     n = np.atleast_2d(np.asarray(table["filename"], dtype=object)).shape[1]
     out = {}
@@ -1614,18 +1824,29 @@ def write_copy_table(
     return path
 
 
-def _grid(value, n_paths: int, n: int) -> np.ndarray:
-    """A per-path, per-trial value as a ``(paths, trials)`` array."""
+def _grid(value: ArrayLike, n_paths: int, n: int) -> np.ndarray:
+    """Shape a per-path, per-trial value as a (paths, trials) array.
+
+    Returns
+    -------
+    np.ndarray
+        value reshaped to (n_paths, n).
+    """
     return np.asarray(value).reshape(n_paths, n)
 
 
-def _frame_lines(first, last, line_hz: float, hz: float) -> np.ndarray:
-    """``ceil(first:dt:last)`` (SILo's 200 Hz frame lines)."""
+def _frame_lines(first: float, last: float, line_hz: float, hz: float) -> np.ndarray:
+    """ceil(first:dt:last) (SILo's 200 Hz frame lines).
+
+    Returns
+    -------
+    np.ndarray
+        The frame lines as int64, the ceiling of the MATLAB range from first to last
+        in steps of line_hz / hz.
+    """
     from ..registration.multiroi import matlab_colon
 
-    return np.ceil(
-        matlab_colon(float(first), line_hz / hz, float(last))
-    ).astype(np.int64)
+    return np.ceil(matlab_colon(float(first), line_hz / hz, float(last))).astype(np.int64)
 
 
 @dataclass
@@ -1635,11 +1856,11 @@ class PathPlan:
     Attributes
     ----------
     positions : ndarray
-        ``(sources, 2)`` in the path frame.
+        (sources, 2) in the path frame.
     footprints : list
         One footprint per source.
     trial_shift : ndarray
-        ``(trials, 2)``: trial frame = path frame + shift.
+        (trials, 2): trial frame = path frame + shift.
     mean_image : ndarray
         Mean image of the injected channel in the path frame.
     valid : ndarray of bool
@@ -1662,10 +1883,10 @@ def plan_path(
     settings: InjectionSettings,
     placement: PlacementSettings,
     rng: np.random.Generator,
-    positions: Optional[np.ndarray] = None,
-    exclude_rc: Optional[np.ndarray] = None,
-    trial_shift: Optional[np.ndarray] = None,
-    footprints: Optional[Sequence] = None,
+    positions: np.ndarray | None = None,
+    exclude_rc: np.ndarray | None = None,
+    trial_shift: np.ndarray | None = None,
+    footprints: Sequence | None = None,
     max_shift: int = 8,
 ) -> PathPlan:
     """Align a path's trials and place its sources.
@@ -1673,29 +1894,31 @@ def plan_path(
     The path frame is the first alignment's registered frame. Trial shifts
     are estimated from the mean images unless given; the path's mean image
     is the mean of the trials' mean images moved into the path frame.
+
+    Returns
+    -------
+    PathPlan
+        The sources' positions and footprints, the trial shifts, the path's mean image and
+        valid-pixel mask, and the number of placement candidates.
+
+    Raises
+    ------
+    ValueError
+        If there is not one trial shift per trial, or not one footprint per source.
     """
     ch = settings.channel
     ref = alignments[0].mean_im[ch]
     if trial_shift is None:
-        trial_shift = np.array(
-            [
-                (
-                    np.zeros(2)
-                    if k == 0
-                    else align_images(ref, a.mean_im[ch], max_shift)
-                )
-                for k, a in enumerate(alignments)
-            ]
-        )
+        trial_shift = np.array([
+            (np.zeros(2) if k == 0 else align_images(ref, a.mean_im[ch], max_shift))
+            for k, a in enumerate(alignments)
+        ])
     trial_shift = np.asarray(trial_shift, dtype=np.float64).reshape(-1, 2)
     if trial_shift.shape[0] != len(alignments):
         raise ValueError("one trial shift per trial is needed")
-    moved = np.stack(
-        [
-            shift_image(a.mean_im[ch], s, ref.shape)
-            for a, s in zip(alignments, trial_shift)
-        ]
-    )
+    moved = np.stack([
+        shift_image(a.mean_im[ch], s, ref.shape) for a, s in zip(alignments, trial_shift)
+    ])
     valid = np.all(np.isfinite(moved), axis=0)
     with np.errstate(invalid="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN pixels
@@ -1727,7 +1950,13 @@ def plan_path(
 
 
 def _render_device(device: str) -> str:
-    """``'auto'``: CUDA when available, else the CPU."""
+    """'auto': CUDA when available, else the CPU.
+
+    Returns
+    -------
+    str
+        The resolved device name.
+    """
     from ..registration.multiroi import resolve_device
 
     return str(resolve_device(device))
@@ -1739,20 +1968,20 @@ def expected_frames(
     model: SampleModel,
     frame_lines: np.ndarray,
     pixels_rc: np.ndarray,
-    shift_rc,
+    shift_rc: Sequence[float] | np.ndarray,
     hz: float,
     channel: int = 0,
     device: str = "cpu",
 ) -> np.ndarray:
     """Noiseless registered frames of a sample model, at given pixels.
 
-    The model's expected counts are formed into frames at ``frame_lines``
-    as SILo's extraction forms them at ``hz`` (kernel ``ceil(line rate /
-    hz)`` lines, the samples exactly at its reach and the recording's
+    The model's expected counts are formed into frames at frame_lines
+    as SILo's extraction forms them at hz (kernel ceil(line rate /
+    hz) lines, the samples exactly at its reach and the recording's
     invalid samples, and those behind the DMD curtain, left out) and
     resampled with the
     registration's motion into the path frame (the trial frame moved by
-    ``shift_rc``; see :func:`~giant_python.simulation.render.
+    shift_rc; see :func:`~giant_python.simulation.render.
     iter_registered_frames`).
 
     Parameters
@@ -1762,7 +1991,7 @@ def expected_frames(
     frame_lines : ndarray of int
         One-based frame times.
     pixels_rc : ndarray of int
-        ``(n, 2)`` zero-based pixels of the path frame; a pixel is NaN where
+        (n, 2) zero-based pixels of the path frame; a pixel is NaN where
         its position in the trial's registered frame has no data.
     shift_rc : (float, float)
         Trial frame = path frame + shift.
@@ -1778,7 +2007,53 @@ def expected_frames(
     Returns
     -------
     ndarray of float
-        ``(n, frames)`` in raw counts (NaN where a pixel has no data).
+        (n, frames) in raw counts (NaN where a pixel has no data).
+    """
+    return expected_frames_of(
+        layout,
+        alignment,
+        [model],
+        frame_lines,
+        [pixels_rc],
+        shift_rc,
+        hz,
+        channel,
+        device,
+    )[0]
+
+
+def expected_frames_of(
+    layout: RasterLayout,
+    alignment: Alignment,
+    models: Sequence[SampleModel],
+    frame_lines: np.ndarray,
+    pixels_rc: Sequence[np.ndarray],
+    shift_rc,
+    hz: float,
+    channel: int = 0,
+    device: str = "cpu",
+) -> List[np.ndarray]:
+    """:func:`expected_frames` of several models in one pass.
+
+    Each model is formed into frames as its own channel, with the same
+    invalid samples and channel 0's freshness, so a model's frames do not
+    depend on the others rendered with it; the recording is read and the
+    frame tables are built once.
+
+    Parameters
+    ----------
+    models : sequence of SampleModel
+        What is injected, one model per channel.
+    pixels_rc : sequence of ndarray of int
+        Per model, the ``(n, 2)`` path-frame pixels to return.
+    layout, alignment, frame_lines, shift_rc, hz, channel, device
+        As for :func:`expected_frames`.
+
+    Returns
+    -------
+    list of ndarray
+        Per model, ``(n, frames)`` in raw counts (NaN where a pixel has no
+        data).
     """
     return expected_frames_of(
         layout,
@@ -1832,7 +2107,7 @@ def expected_frames_of(
         raise ValueError("one pixel list per model is needed")
     frame_lines = np.asarray(frame_lines, dtype=np.int64)
     p = layout.lines_per_cycle
-    dt = int(math.ceil((1.0 / layout.line_period_s) / hz))
+    dt = math.ceil((1.0 / layout.line_period_s) / hz)
     reach = max(3 * dt, p)
     c0 = max(0, (int(frame_lines.min()) - reach - 1) // p)
     c1 = min(layout.num_cycles, (int(frame_lines.max()) + reach - 1) // p + 1)
@@ -1906,7 +2181,7 @@ def _colour(near: np.ndarray) -> np.ndarray:
 def overlap_classes(positions: np.ndarray, footprints: Sequence) -> np.ndarray:
     """Classes of sources whose footprints do not overlap (greedy colouring).
 
-    Sources ``i`` and ``j`` overlap when they are closer than the sum of
+    Sources i and j overlap when they are closer than the sum of
     their footprints' radii.
 
     Returns
@@ -2036,7 +2311,7 @@ def source_frames(
     model: SampleModel,
     frame_lines: np.ndarray,
     pixels_rc: np.ndarray,
-    shift_rc,
+    shift_rc: Sequence[float] | np.ndarray,
     hz: float,
     channel: int = 0,
     device: str = "cpu",
@@ -2152,7 +2427,7 @@ def calibrate_frame_peaks(
     alignment: Alignment,
     geometry: TrialGeometry,
     positions: np.ndarray,
-    shift_rc,
+    shift_rc: Sequence[float] | np.ndarray,
     footprints: Sequence,
     settings: InjectionSettings,
     rng: np.random.Generator,
@@ -2162,16 +2437,11 @@ def calibrate_frame_peaks(
     """How much of an event's peak each source's frames keep.
 
     Isolated unit events (tissue units) of every source are placed in a
-    ``calibration_s`` stretch of the trial, at random phases of the frame
-    grid; their noiseless frames at ``analyze_hz`` are formed as SILo forms
+    calibration_s stretch of the trial, at random phases of the frame
+    grid; their noiseless frames at analyze_hz are formed as SILo forms
     them (:func:`expected_frames`), in the path frame. Sources whose
     footprints overlap take turns (:func:`overlap_classes`), so that each
     event is alone at its source's peak pixel.
-
-    Raises
-    ------
-    ValueError
-        If a source has no data at its peak pixel (``strict``).
 
     Returns
     -------
@@ -2179,12 +2449,17 @@ def calibrate_frame_peaks(
         Per source: the mean, over its events, of the event's largest frame
         value at the source's peak pixel (the path-frame pixel nearest its
         footprint's maximum, :func:`peak_pixels`), in units of
-        ``photon_scale``. With ``strict=False`` a source without data at
+        photon_scale. With strict=False a source without data at
         its peak pixel gets NaN instead of an error.
+
+    Raises
+    ------
+    ValueError
+        If a source has no data at its peak pixel (strict).
     """
     period = layout.line_period_s
     n_src = positions.shape[0]
-    dt = int(math.ceil((1.0 / period) / settings.analyze_hz))
+    dt = math.ceil((1.0 / period) / settings.analyze_hz)
     reach = max(3 * dt, layout.lines_per_cycle)
     tail = peak_delay_s(settings.tau_s, settings.rise_s) + 6 * settings.tau_s
     gap = tail / period + 2 * reach
@@ -2226,9 +2501,7 @@ def calibrate_frame_peaks(
         settings.photon_scale,
     )
     step = (1.0 / period) / settings.analyze_hz
-    fl = np.unique(np.ceil(np.arange(a - reach, b + gap, step))).astype(
-        np.int64
-    )
+    fl = np.unique(np.ceil(np.arange(a - reach, b + gap, step))).astype(np.int64)
     vals = expected_frames(
         layout,
         alignment,
@@ -2247,12 +2520,9 @@ def calibrate_frame_peaks(
             sel = (fl >= t0 - reach) & (fl <= t0 + tail / period)
             if sel.any():
                 peaks[e] = np.nanmax(vals[j, sel])
-        gain = np.array(
-            [
-                np.nanmean(peaks[src == j]) if np.any(src == j) else np.nan
-                for j in range(n_src)
-            ]
-        )
+        gain = np.array([
+            np.nanmean(peaks[src == j]) if np.any(src == j) else np.nan for j in range(n_src)
+        ])
     gain = gain / settings.photon_scale
     bad = np.flatnonzero(~(gain > 0))
     if bad.size and strict:
@@ -2265,8 +2535,18 @@ def calibrate_frame_peaks(
     return gain
 
 
-def _inject_trial(ctx: dict, k: int, t: int) -> Tuple[dict, Events]:
-    """Inject one trial-path (see :func:`inject_session`)."""
+def _inject_trial(ctx: dict, k: int, t: int) -> tuple[dict, Events]:
+    """Inject one trial-path (see :func:`inject_session`).
+
+    Returns
+    -------
+    detail : dict
+        The trial's record for the truth file: its numbers, lines, positions, frame lines,
+        injected trace, shift range, injection stats and, with frame_traces, the frame
+        traces.
+    events : Events
+        The events drawn for the trial (before scaling to the size reference).
+    """
     s, plan, dmd = ctx["settings"], ctx["plan"], ctx["dmd"]
     layout = raster_layout(ctx["data_dir"] / str(ctx["names"][t]))
     _copy_recording(layout, ctx["raw_dir"], ctx["copied"])
@@ -2344,7 +2624,7 @@ def _inject_trial(ctx: dict, k: int, t: int) -> Tuple[dict, Events]:
             ctx["device"],
         )
         reach = max(
-            3 * int(math.ceil((1.0 / period) / s.analyze_hz)),
+            3 * math.ceil((1.0 / period) / s.analyze_hz),
             layout.lines_per_cycle,
         )
         for a, b in ctx["neighbours"](t):
@@ -2370,23 +2650,40 @@ def _inject_trial(ctx: dict, k: int, t: int) -> Tuple[dict, Events]:
     return detail, ev
 
 
-def _path_gain(settings: InjectionSettings, layout: RasterLayout):
-    """Raw units per photon: given, or measured on the reference trial."""
+def _path_gain(settings: InjectionSettings, layout: RasterLayout) -> PhotonGain:
+    """Raw units per photon: given, or measured on the reference trial.
+
+    Returns
+    -------
+    PhotonGain
+        The given raw_per_photon (other fields unset), or the gain measured on layout.
+    """
     if settings.raw_per_photon is not None:
-        return PhotonGain(
-            settings.raw_per_photon, float("nan"), 0, (0, 0), settings.channel
-        )
+        return PhotonGain(settings.raw_per_photon, float("nan"), 0, (0, 0), settings.channel)
     return measure_raw_per_photon(layout, settings.channel)
 
 
-def _neighbours(ctx: dict, cells: list):
-    """For trial ``t``: line ranges of the other injected trials of the
-    same recording (trials whose recordings share a data file, which may be
-    named by different files of a CYCLE-split recording)."""
+def _neighbours(ctx: dict, cells: list) -> Callable[[int], list[tuple[float, float]]]:
+    """For trial t: line ranges of the other injected trials of the same recording.
+
+    Those are trials whose recordings share a data file, which may be named by
+    different files of a CYCLE-split recording.
+
+    Returns
+    -------
+    Callable[[int], list[tuple[float, float]]]
+        A function that gives, for a trial, the (first, last) lines of those trials.
+    """
     files = {t: set(ctx["files"][t]) for t in cells}
 
-    def ranges(t):
-        """``(first, last)`` lines of the other trials of ``t``'s recording."""
+    def ranges(t: int) -> list[tuple[float, float]]:
+        """(first, last) lines of the other trials of t's recording.
+
+        Returns
+        -------
+        list[tuple[float, float]]
+            The (first, last) line range of each of those trials.
+        """
         out = []
         for u in cells:
             if u != t and files[u] & files[t]:
@@ -2396,20 +2693,36 @@ def _neighbours(ctx: dict, cells: list):
     return ranges
 
 
-def _replace_sources(ctx, plan, bad, attempt, calibrate) -> np.ndarray:
-    """Place the sources ``bad`` anew and calibrate them there.
+def _replace_sources(
+    ctx: dict,
+    plan: PathPlan,
+    bad: np.ndarray,
+    attempt: int,
+    calibrate: Callable[[np.ndarray, int], np.ndarray],
+) -> np.ndarray:
+    """Place the sources bad anew and calibrate them there.
 
     A source can be placed on a pixel that has data in every trial's mean
     image and yet none in the stretch its frame peaks are calibrated on
     (with online compensation the raster covers such a pixel only part of
     the time). It is moved to a free candidate pixel that keeps the
-    placement's distances: ``min_separation_px`` from the sources that
+    placement's distances: min_separation_px from the sources that
     stay, from the other moved ones and from every place tried before
-    (this round's and earlier rounds' unusable ones), and ``exclude_px``
+    (this round's and earlier rounds' unusable ones), and exclude_px
     from the sources to keep away from. The places are drawn from a stream
-    of their own (the seed, the path and ``attempt``): a path whose sources
+    of their own (the seed, the path and attempt): a path whose sources
     all calibrate keeps its draws. Returns the moved sources' frame peaks,
-    NaN for those that still have no data; ``plan.positions`` is updated.
+    NaN for those that still have no data; plan.positions is updated.
+
+    Returns
+    -------
+    np.ndarray
+        The moved sources' frame peaks, NaN for those that still have no data.
+
+    Raises
+    ------
+    ValueError
+        If fewer free places are left than there are sources to move.
     """
     s, dmd = ctx["settings"], ctx["dmd"]
     tried = ctx.setdefault("tried", {}).setdefault(dmd, [])
@@ -2431,8 +2744,7 @@ def _replace_sources(ctx, plan, bad, attempt, calibrate) -> np.ndarray:
             "sources or size_reference='tissue'"
         )
     log.info(
-        "path %d: %d source(s) without data at their peak pixel placed "
-        "anew (round %d)",
+        "path %d: %d source(s) without data at their peak pixel placed anew (round %d)",
         dmd,
         bad.size,
         attempt,
@@ -2442,12 +2754,24 @@ def _replace_sources(ctx, plan, bad, attempt, calibrate) -> np.ndarray:
 
 
 def _inject_path(ctx: dict, cells: list, options: dict) -> dict:
-    """Plan, calibrate and inject one path (see :func:`inject_session`)."""
+    """Plan, calibrate and inject one path (see :func:`inject_session`).
+
+    Returns
+    -------
+    dict
+        plan (the :class:`PathPlan`), gain (the :class:`PhotonGain`), frame_peak
+        (per-source frame peaks), events (all of the path's events) and trials (one
+        record per trial).
+
+    Raises
+    ------
+    ValueError
+        If some sources still have no data at their peak pixel after the replacement rounds, so
+        their frame peaks cannot be calibrated.
+    """
     s, dmd = ctx["settings"], ctx["dmd"]
     ctx["neighbours"] = _neighbours(ctx, cells)
-    ctx["aligns"] = [
-        read_alignment(ctx["moco_dir"] / str(ctx["adata"][t])) for t in cells
-    ]
+    ctx["aligns"] = [read_alignment(ctx["moco_dir"] / str(ctx["adata"][t])) for t in cells]
     plan = plan_path(
         ctx["aligns"],
         options["n_sources"],
@@ -2462,9 +2786,7 @@ def _inject_path(ctx: dict, cells: list, options: dict) -> dict:
     ctx["plan"] = plan
     ctx["exclude"] = options["exclude"]
     n_src = plan.positions.shape[0]
-    log.info(
-        "path %d: %d sources (%d candidates)", dmd, n_src, plan.n_candidates
-    )
+    log.info("path %d: %d sources (%d candidates)", dmd, n_src, plan.n_candidates)
     ref = raster_layout(ctx["data_dir"] / str(ctx["names"][cells[0]]))
     ctx["gain"] = _path_gain(s, ref)
     log.info(
@@ -2475,16 +2797,20 @@ def _inject_path(ctx: dict, cells: list, options: dict) -> dict:
     )
     peaks = np.ones(n_src)
     if s.size_reference == "frames" and n_src and s.rate_hz > 0:
-        lo, hi = trial_lines(
-            ref, ctx["first"][cells[0]], ctx["last"][cells[0]]
-        )
+        lo, hi = trial_lines(ref, ctx["first"][cells[0]], ctx["last"][cells[0]])
         geometry = trial_geometry(ref, ctx["aligns"][0], (lo, hi))
         # positions that were given stay where they are, and one without
         # data is an error; a source the tool placed is moved instead
         placed = options["positions"] is None
 
-        def calibrate(index, *key):
-            """Frame peaks of the sources ``index`` where they are now."""
+        def calibrate(index: np.ndarray, *key: int) -> np.ndarray:
+            """Frame peaks of the sources index where they are now.
+
+            Returns
+            -------
+            np.ndarray
+                The frame peaks of those sources, as from :func:`calibrate_frame_peaks`.
+            """
             return calibrate_frame_peaks(
                 ref,
                 ctx["aligns"][0],
@@ -2513,8 +2839,7 @@ def _inject_path(ctx: dict, cells: list, options: dict) -> dict:
                 "size_reference='tissue'"
             )
         log.info(
-            "path %d: frames keep %.2f of an event's peak (median; "
-            "%.2f-%.2f)",
+            "path %d: frames keep %.2f of an event's peak (median; %.2f-%.2f)",
             dmd,
             np.median(peaks),
             peaks.min(),
@@ -2536,20 +2861,20 @@ def _inject_path(ctx: dict, cells: list, options: dict) -> dict:
 
 
 def inject_session(
-    trial_table: Union[str, Path],
-    out_dir: Union[str, Path],
+    trial_table: str | Path,
+    out_dir: str | Path,
     *,
-    trials: Optional[Sequence[int]] = None,
+    trials: Sequence[int] | None = None,
     paths: Sequence[int] = (1, 2),
     n_sources: int = 50,
-    settings: Optional[InjectionSettings] = None,
-    placement: Optional[PlacementSettings] = None,
-    positions: Optional[Dict[int, np.ndarray]] = None,
-    exclude: Optional[Dict[int, np.ndarray]] = None,
-    trial_shifts: Optional[Dict[int, np.ndarray]] = None,
-    footprints: Optional[Dict[int, Sequence]] = None,
-    data_dir: Optional[Union[str, Path]] = None,
-    moco_dir: Optional[Union[str, Path]] = None,
+    settings: InjectionSettings | None = None,
+    placement: PlacementSettings | None = None,
+    positions: dict[int, np.ndarray] | None = None,
+    exclude: dict[int, np.ndarray] | None = None,
+    trial_shifts: dict[int, np.ndarray] | None = None,
+    footprints: dict[int, Sequence] | None = None,
+    data_dir: str | Path | None = None,
+    moco_dir: str | Path | None = None,
     chunk_cycles: int = 64,
 ) -> dict:
     """Make an injected copy of a registered SLAP2 session and its truth.
@@ -2557,19 +2882,19 @@ def inject_session(
     Parameters
     ----------
     trial_table : str or Path
-        The original session's ``trial_table.h5``, registered (its
-        ``motion_correction/fn_adata`` names the alignment files).
+        The original session's trial_table.h5, registered (its
+        motion_correction/fn_adata names the alignment files).
     out_dir : str or Path
-        Output folder: the copy's data files and ``.meta`` files go to
-        ``raw/``, its trial table (only the injected trials, nothing
-        registered) to ``trial_table.h5`` and the truth to
-        ``injection_truth.h5``.
+        Output folder: the copy's data files and .meta files go to
+        raw/, its trial table (only the injected trials, nothing
+        registered) to trial_table.h5 and the truth to
+        injection_truth.h5.
     trials : sequence of int, optional
         One-based trials (columns of the table) to inject (default: all).
     paths : sequence of int
         DMDs to inject.
     n_sources : int
-        Sources placed per path (when ``positions`` does not give them).
+        Sources placed per path (when positions does not give them).
     settings, placement : optional
         What is injected and where sources may go.
     positions, exclude, trial_shifts, footprints : dict, optional
@@ -2579,7 +2904,7 @@ def inject_session(
         footprints (one per source).
     data_dir, moco_dir : str or Path, optional
         Where the raw data and the registration are (default: the table's
-        ``datadr`` and ``savedr/motion_correction``).
+        datadr and savedr/motion_correction).
     chunk_cycles : int
         Cycles evaluated at a time.
 
@@ -2588,6 +2913,14 @@ def inject_session(
     dict
         Summary: the output files, per path the sources, gain and
         statistics.
+
+    Raises
+    ------
+    ValueError
+        If trials is empty or holds a trial outside the table, if trials or paths
+        repeat a value, if chunk_cycles is below 1, if the copy's raw folder is the
+        original's data folder, if out_dir already holds output, or if a path is not in the
+        trial table.
     """
     settings = settings or InjectionSettings()
     out_dir = Path(out_dir).absolute()
@@ -2604,18 +2937,13 @@ def inject_session(
         raise ValueError("trials and paths must not repeat")
     keep = np.array(trials) - 1
     data_dir = Path(data_dir or table["datadr"]).absolute()
-    moco_dir = Path(
-        moco_dir or Path(table["savedr"]) / "motion_correction"
-    ).absolute()
-    adata = np.atleast_2d(
-        np.asarray(table["motion_correction"]["fn_adata"], dtype=object)
-    )
+    moco_dir = Path(moco_dir or Path(table["savedr"]) / "motion_correction").absolute()
+    adata = np.atleast_2d(np.asarray(table["motion_correction"]["fn_adata"], dtype=object))
     if int(chunk_cycles) < 1:
         raise ValueError("chunk_cycles must be at least 1")
     if (out_dir / "raw").resolve() == data_dir.resolve():
         raise ValueError(
-            f"{out_dir / 'raw'} is the original's data folder; the copy "
-            "must go elsewhere"
+            f"{out_dir / 'raw'} is the original's data folder; the copy must go elsewhere"
         )
     found = [
         name
@@ -2623,10 +2951,7 @@ def inject_session(
         if (out_dir / name).exists()
     ]
     if found:
-        raise ValueError(
-            f"{out_dir} already holds {', '.join(found)}; inject into a new "
-            "folder"
-        )
+        raise ValueError(f"{out_dir} already holds {', '.join(found)}; inject into a new folder")
     base = {
         "settings": settings,
         "placement": placement or PlacementSettings(),
@@ -2678,19 +3003,12 @@ def inject_session(
             "raw_per_photon": p["gain"].raw_per_photon,
             "mean_pulse": p["gain"].mean_pulse,
             "frame_peak_median": (
-                float(np.median(p["frame_peak"]))
-                if p["frame_peak"].size
-                else None
+                float(np.median(p["frame_peak"])) if p["frame_peak"].size else None
             ),
             "n_events": len(p["events"]),
-            "trials": [
-                {"trial": q["trial"], **asdict(q["stats"])}
-                for q in p["trials"]
-            ],
+            "trials": [{"trial": q["trial"], **asdict(q["stats"])} for q in p["trials"]],
         }
-    copy_table = write_copy_table(
-        table, keep, base["raw_dir"], out_dir, sorted(truth_paths)
-    )
+    copy_table = write_copy_table(table, keep, base["raw_dir"], out_dir, sorted(truth_paths))
     origin = {
         "trial_table": str(Path(trial_table).absolute()),
         "data_dir": str(data_dir),
@@ -2699,9 +3017,7 @@ def inject_session(
         "copy_trial_table": str(copy_table),
         "trials": trials,
     }
-    write_truth(
-        out_dir / TRUTH_NAME, truth_paths, settings, base["placement"], origin
-    )
+    write_truth(out_dir / TRUTH_NAME, truth_paths, settings, base["placement"], origin)
     summary.update(
         out_dir=str(out_dir),
         raw_dir=str(base["raw_dir"]),
@@ -2715,14 +3031,20 @@ def inject_session(
 
 
 def _code_version() -> str:
-    """The package version."""
+    """Return the package version.
+
+    Returns
+    -------
+    str
+        giant_python followed by the package version.
+    """
     from .. import __version__
 
     return f"giant_python {__version__}"
 
 
 def write_truth(
-    path: Union[str, Path],
+    path: str | Path,
     paths: dict,
     settings: InjectionSettings,
     placement: PlacementSettings,
@@ -2773,20 +3095,14 @@ def write_truth(
             )
             g.create_dataset("positions_rc", data=plan.positions)
             g.create_dataset("trial_shift_rc", data=plan.trial_shift)
-            g.create_dataset(
-                "trials", data=np.array([t["trial"] for t in p["trials"]])
-            )
+            g.create_dataset("trials", data=np.array([t["trial"] for t in p["trials"]]))
             g.create_dataset(
                 "mean_image",
                 data=plan.mean_image.astype(np.float32),
                 compression="gzip",
             )
             g.create_dataset("valid", data=plan.valid, compression="gzip")
-            half = int(
-                math.ceil(
-                    max((fp.radius for fp in plan.footprints), default=0)
-                )
-            )
+            half = math.ceil(max((fp.radius for fp in plan.footprints), default=0))
             patches, origins = [], []
             for pos, fp in zip(plan.positions, plan.footprints):
                 patch, o = footprint_patch(fp, pos, half)
@@ -2795,16 +3111,10 @@ def write_truth(
             fg = g.create_group("footprint")
             fg.create_dataset(
                 "patch",
-                data=np.array(patches, dtype=np.float32).reshape(
-                    -1, 2 * half + 1, 2 * half + 1
-                ),
+                data=np.array(patches, dtype=np.float32).reshape(-1, 2 * half + 1, 2 * half + 1),
             )
-            fg.create_dataset(
-                "patch_origin_rc", data=np.array(origins).reshape(-1, 2)
-            )
-            fg.attrs["params"] = json.dumps(
-                [fp.describe() for fp in plan.footprints]
-            )
+            fg.create_dataset("patch_origin_rc", data=np.array(origins).reshape(-1, 2))
+            fg.attrs["params"] = json.dumps([fp.describe() for fp in plan.footprints])
             eg = g.create_group("events")
             line_period = {t["trial"]: t["line_period_s"] for t in p["trials"]}
             first = {t["trial"]: t["first_line"] for t in p["trials"]}
@@ -2849,30 +3159,35 @@ def write_truth(
                 h.create_dataset("shift_range", data=t["shift_range"])
 
 
-def read_truth(path: Union[str, Path]) -> dict:
+def read_truth(path: str | Path) -> dict:
     """Read a truth file.
 
     Returns
     -------
     dict
-        ``settings``, ``placement``, ``origin`` (dicts), ``seed``,
-        ``frame`` and ``units`` (descriptions), and per DMD ``paths[k]``:
-        ``positions_rc`` (sources x 2, path frame), ``trial_shift_rc``
-        (trials x 2), ``trials`` (one-based original trial numbers),
-        ``raw_per_photon``, ``gain``, ``frame_peak`` (share of an event's
-        peak each source's frames keep), ``peak_pixel_rc``, ``mean_image``,
-        ``valid``,
-        ``footprint`` (``patch``, ``patch_origin_rc``, ``params``),
-        ``events`` (``source``, ``trial``, ``onset_line``, ``onset_s``,
-        ``peak_line``, ``size``, ``size_class``) and ``trials_detail[t]``
-        (``positions_rc`` in the trial's registered frame, ``frame_lines``
-        at ``analyze_hz``, ``trace`` and ``trace_frames`` sources x frames
-        (``trace_frames`` NaN where a frame's kernel reads another injected
+        settings, placement, origin (dicts), seed,
+        frame and units (descriptions), and per DMD paths[k]:
+        positions_rc (sources x 2, path frame), trial_shift_rc
+        (trials x 2), trials (one-based original trial numbers),
+        raw_per_photon, gain, frame_peak (share of an event's
+        peak each source's frames keep), peak_pixel_rc, mean_image,
+        valid,
+        footprint (patch, patch_origin_rc, params),
+        events (source, trial, onset_line, onset_s,
+        peak_line, size, size_class) and trials_detail[t]
+        (positions_rc in the trial's registered frame, frame_lines
+        at analyze_hz, trace and trace_frames sources x frames
+        (trace_frames NaN where a frame's kernel reads another injected
         trial of the same file), in newer files also ``trace_frames_own``
         (each source's frames without the other sources' events, same NaN;
-        older files lack it), ``stats`` and the trial's lines; after
-        :func:`record_copy_registration` also ``copy_shift_rc`` and
-        ``positions_copy_rc``).
+        older files lack it), stats and the trial's lines; after
+        :func:`record_copy_registration` also copy_shift_rc and
+        positions_copy_rc).
+
+    Raises
+    ------
+    ValueError
+        If the file is not a truth file.
     """
     out = {"paths": {}}
     with h5py.File(path, "r") as f:
@@ -2882,7 +3197,7 @@ def read_truth(path: Union[str, Path]) -> dict:
             out[key] = json.loads(f.attrs[key])
         for key in ("seed", "frame", "units", "code", "created"):
             out[key] = f.attrs[key]
-        for name, g in f.items():
+        for g in f.values():
             p = {k: g[k][()] for k in g if isinstance(g[k], h5py.Dataset)}
             p.update({k: g.attrs[k] for k in g.attrs})
             p["gain"] = json.loads(p["gain"])
@@ -2891,7 +3206,7 @@ def read_truth(path: Union[str, Path]) -> dict:
             p["footprint"]["params"] = json.loads(fg.attrs["params"])
             p["events"] = {k: g["events"][k][()] for k in g["events"]}
             detail = {}
-            for tname, h in g["trials_detail"].items():
+            for h in g["trials_detail"].values():
                 d = {k: h[k][()] for k in h}
                 d.update({k: h.attrs[k] for k in h.attrs})
                 d["stats"] = json.loads(d["stats"])
@@ -2905,11 +3220,16 @@ def read_truth(path: Union[str, Path]) -> dict:
 
 
 def _grid_origin(alignment: Alignment) -> np.ndarray:
-    """What a registration adds to a sample's DMD position besides motion.
+    """Compute what a registration adds to a sample's DMD position besides motion.
 
-    ``shift(l) = o(l) - (trim - 1) + maxshift - M(l)`` (see
-    :func:`trial_geometry`); the constant part is ``maxshift - (trim - 1)``
-    less ``mapping @ refOffset`` when compensated.
+    shift(l) = o(l) - (trim - 1) + maxshift - M(l) (see
+    :func:`trial_geometry`); the constant part is maxshift - (trim - 1)
+    less mapping @ refOffset when compensated.
+
+    Returns
+    -------
+    np.ndarray
+        The constant (row, col) part of the shift.
     """
     trim = np.array([alignment.trim_r0, alignment.trim_c0], np.float64)
     origin = alignment.margin - (trim - 1)
@@ -2920,32 +3240,30 @@ def _grid_origin(alignment: Alignment) -> np.ndarray:
 
 
 def registration_offset(original: Alignment, copy: Alignment) -> dict:
-    """Where a copy's registration puts what the original's put at ``p``.
+    """Where a copy's registration puts what the original's put at p.
 
     Two registrations of the same lines can differ by a constant: a grid is
     anchored on its initial template, and its window, padding and online
-    reference offset may differ. A tissue point at ``p`` in the original's
-    registered frame is at ``p + shift_rc`` in the copy's.
+    reference offset may differ. A tissue point at p in the original's
+    registered frame is at p + shift_rc in the copy's.
+
+    Returns
+    -------
+    dict
+        shift_rc; motion_offset_rc: median of the copy's minus the
+        original's continuous motion; rms_px and max_px: length of
+        the motion difference after removing that median; n_frames.
 
     Raises
     ------
     ValueError
         For registrations of different frames, or when only one of them
         undid the online correction (they then differ line by line).
-
-    Returns
-    -------
-    dict
-        ``shift_rc``; ``motion_offset_rc``: median of the copy's minus the
-        original's continuous motion; ``rms_px`` and ``max_px``: length of
-        the motion difference after removing that median; ``n_frames``.
     """
     if not np.array_equal(original.ds_frames, copy.ds_frames):
         raise ValueError("the registrations are of different frames")
     if (original.compensation is None) != (copy.compensation is None):
-        raise ValueError(
-            "only one registration undid the online motion correction"
-        )
+        raise ValueError("only one registration undid the online motion correction")
     d = (_continuous(copy) - _continuous(original)).T
     d = d[np.all(np.isfinite(d), axis=1)]
     if d.shape[0] == 0:
@@ -2961,28 +3279,31 @@ def registration_offset(original: Alignment, copy: Alignment) -> dict:
     }
 
 
-def record_copy_registration(out_dir: Union[str, Path]) -> dict:
+def record_copy_registration(out_dir: str | Path) -> dict:
     """Compare the copy's registration with the original's; record it.
 
-    ``out_dir`` is an :func:`inject_session` output whose ``trial_table.h5``
-    has been registered (``giant register``). For each injected trial-path
-    the truth file gains ``copy_shift_rc`` and ``positions_copy_rc`` (the
-    sources in the copy's registered frame: ``positions_rc + copy_shift_rc``)
-    and the attributes ``copy_alignment``, ``copy_motion_rms_px`` and
-    ``copy_motion_max_px``.
+    out_dir is an :func:`inject_session` output whose trial_table.h5
+    has been registered (giant register). For each injected trial-path
+    the truth file gains copy_shift_rc and positions_copy_rc (the
+    sources in the copy's registered frame: positions_rc + copy_shift_rc)
+    and the attributes copy_alignment, copy_motion_rms_px and
+    copy_motion_max_px.
 
     Returns
     -------
     dict
-        ``{dmd: {trial: registration_offset(...)}}``.
+        {dmd: {trial: registration_offset(...)}}.
+
+    Raises
+    ------
+    ValueError
+        If the copy's trial table is not registered.
     """
     out_dir = Path(out_dir)
     table = load_struct_h5(out_dir / "trial_table.h5")
     if "motion_correction" not in table:
         raise ValueError(f"{out_dir / 'trial_table.h5'} is not registered")
-    adata = np.atleast_2d(
-        np.asarray(table["motion_correction"]["fn_adata"], dtype=object)
-    )
+    adata = np.atleast_2d(np.asarray(table["motion_correction"]["fn_adata"], dtype=object))
     moco = Path(table["savedr"]) / "motion_correction"
     result = {}
     with h5py.File(out_dir / TRUTH_NAME, "r+") as f:
@@ -2999,9 +3320,7 @@ def record_copy_registration(out_dir: Union[str, Path]) -> dict:
                     if key in h:
                         del h[key]
                 h["copy_shift_rc"] = cmp["shift_rc"]
-                h["positions_copy_rc"] = (
-                    h["positions_rc"][()] + cmp["shift_rc"]
-                )
+                h["positions_copy_rc"] = h["positions_rc"][()] + cmp["shift_rc"]
                 h.attrs["copy_alignment"] = str(path)
                 h.attrs["copy_motion_rms_px"] = cmp["rms_px"]
                 h.attrs["copy_motion_max_px"] = cmp["max_px"]
@@ -3012,8 +3331,14 @@ def record_copy_registration(out_dir: Union[str, Path]) -> dict:
 # --------------------------------------------------------------------- CLI
 
 
-def _read_per_path(path: Optional[str]) -> dict:
-    """``{dmd: array}`` from an HDF5 file with datasets ``path1``, ..."""
+def _read_per_path(path: str | None) -> dict:
+    """{dmd: array} from an HDF5 file with datasets path1, ...
+
+    Returns
+    -------
+    dict
+        One float64 array per DMD number found in the file; empty if path is empty.
+    """
     if not path:
         return {}
     out = {}
@@ -3026,13 +3351,11 @@ def _read_per_path(path: Optional[str]) -> dict:
 
 
 def _add_inject_args(ap: argparse.ArgumentParser) -> None:
-    """Options of ``inject``."""
+    """Options of inject."""
     d = InjectionSettings()
     pl = PlacementSettings()
     ap.add_argument("trial_table", help="the original's trial_table.h5")
-    ap.add_argument(
-        "out_dir", help=f"output folder (raw/, trial_table.h5, {TRUTH_NAME})"
-    )
+    ap.add_argument("out_dir", help=f"output folder (raw/, trial_table.h5, {TRUTH_NAME})")
     ap.add_argument(
         "--trials",
         type=int,
@@ -3050,9 +3373,7 @@ def _add_inject_args(ap: argparse.ArgumentParser) -> None:
         help="share of the events at onsets common to all sources (0-1)",
     )
     ap.add_argument("--edge-s", type=float, default=d.edge_s)
-    ap.add_argument(
-        "--sizes", type=float, nargs="+", default=list(d.size_classes)
-    )
+    ap.add_argument("--sizes", type=float, nargs="+", default=list(d.size_classes))
     ap.add_argument("--class-weights", type=float, nargs="+")
     ap.add_argument("--tau-s", type=float, default=d.tau_s)
     ap.add_argument("--rise-s", type=float, default=d.rise_s)
@@ -3084,25 +3405,20 @@ def _add_inject_args(ap: argparse.ArgumentParser) -> None:
         help="do not render each source's noiseless frame trace",
     )
     ap.add_argument("--device", default=d.device)
-    ap.add_argument(
-        "--min-separation-px", type=float, default=pl.min_separation_px
-    )
+    ap.add_argument("--min-separation-px", type=float, default=pl.min_separation_px)
     ap.add_argument("--edge-px", type=float, default=pl.edge_px)
     ap.add_argument("--exclude-px", type=float, default=pl.exclude_px)
     ap.add_argument(
         "--exclude",
-        help="HDF5 with datasets pathK: existing sources (n x 2, zero-based "
-        "row/col, path frame)",
+        help="HDF5 with datasets pathK: existing sources (n x 2, zero-based row/col, path frame)",
     )
     ap.add_argument(
         "--positions",
-        help="HDF5 with datasets pathK: source positions (path frame) "
-        "instead of placing them",
+        help="HDF5 with datasets pathK: source positions (path frame) instead of placing them",
     )
     ap.add_argument(
         "--trial-shifts",
-        help="HDF5 with datasets pathK: one (row, col) shift per injected "
-        "trial",
+        help="HDF5 with datasets pathK: one (row, col) shift per injected trial",
     )
     ap.add_argument("--data-dir", help="raw data folder (default: datadr)")
     ap.add_argument(
@@ -3112,7 +3428,13 @@ def _add_inject_args(ap: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Command-line options of the ``python -m`` entry point."""
+    """Command-line options of the python -m entry point.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        The parser with the inject and compare subcommands.
+    """
     ap = argparse.ArgumentParser(
         prog="python -m giant_python.simulation.injection",
         description="Inject synthetic events into a copy of a registered "
@@ -3120,9 +3442,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("-v", "--verbose", action="store_true")
     sub = ap.add_subparsers(dest="command", required=True)
-    _add_inject_args(
-        sub.add_parser("inject", help="make the injected copy and its truth")
-    )
+    _add_inject_args(sub.add_parser("inject", help="make the injected copy and its truth"))
     cmp = sub.add_parser(
         "compare",
         help="after registering OUT_DIR/trial_table.h5: record the copy's "
@@ -3132,13 +3452,19 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _settings_from_args(args) -> Tuple[InjectionSettings, PlacementSettings]:
-    """Settings of ``inject``."""
+def _settings_from_args(args: argparse.Namespace) -> tuple[InjectionSettings, PlacementSettings]:
+    """Build the settings of inject.
+
+    Returns
+    -------
+    settings : InjectionSettings
+        What is injected, from the command-line arguments.
+    placement : PlacementSettings
+        Where sources may go, from the command-line arguments.
+    """
     settings = InjectionSettings(
         size_classes=tuple(args.sizes),
-        class_weights=(
-            tuple(args.class_weights) if args.class_weights else None
-        ),
+        class_weights=(tuple(args.class_weights) if args.class_weights else None),
         rate_hz=args.rate_hz,
         min_interval_s=args.min_interval_s,
         sync_share=args.sync_share,
@@ -3164,15 +3490,27 @@ def _settings_from_args(args) -> Tuple[InjectionSettings, PlacementSettings]:
     return settings, placement
 
 
-def _json_default(x):
-    """Arrays as lists, anything else as text."""
+def _json_default(x: object) -> list | str:
+    """Arrays as lists, anything else as text.
+
+    Returns
+    -------
+    list or str
+        x as a list if it is an array, else its text.
+    """
     if isinstance(x, np.ndarray):
         return x.tolist()
     return str(x)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Run ``inject`` or ``compare``; print a JSON summary."""
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run inject or compare; print a JSON summary.
+
+    Returns
+    -------
+    int
+        The process exit status, 0.
+    """
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,

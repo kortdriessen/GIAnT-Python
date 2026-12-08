@@ -37,9 +37,12 @@ SUBPROBLEM = Path(__file__).parent / "data" / "matlab_solver_subproblem.h5"
 PARAMS = SolverParams(valid_kernel=3)
 
 
-def test_find_events():
-    """Peaks above 2% of the largest, at least the lag after the previous
-    peak (kept or not), away from the trial's ends."""
+def test_find_events() -> None:
+    """Peaks above 2% of the largest are events.
+
+    They are at least the lag after the previous peak (kept or not), away from
+    the trial's ends.
+    """
     x = np.zeros(60)
     x[[2, 10, 14, 17, 30, 31, 44, 55]] = [5, 4, 3, 6, 0.05, 2, 1, 9]
     # frame 2 is within 5 of the start; 14 and 17 follow a peak within the
@@ -54,8 +57,15 @@ def test_find_events():
     assert find_events(y, 5).tolist() == [21]
 
 
-def _truth(x, h=None):
-    """A truth with the given activity, flat baseline and F0."""
+def _truth(x: np.ndarray, h: np.ndarray | None = None) -> RefitTruth:
+    """Build a truth with the given activity, flat baseline and F0.
+
+    Returns
+    -------
+    RefitTruth
+        The truth with activity x, the weights h (a default if None), a flat baseline of
+        2, a flat F0 of 4 and zero data.
+    """
     n_src, n_t = x.shape
     if h is None:
         h = np.array([[0.5], [0.3], [0.2]])[:, :n_src]
@@ -68,9 +78,11 @@ def _truth(x, h=None):
     )
 
 
-def test_score_refit_of_a_perfect_and_a_scaled_refit():
-    """A refit equal to the truth recovers everything; a refit at half the
-    size and with one event missing is scored as such."""
+def test_score_refit_of_a_perfect_and_a_scaled_refit() -> None:
+    """A refit equal to the truth recovers everything.
+
+    A refit at half the size and with one event missing is scored as such.
+    """
     k = np.exp(-np.arange(12) / 4.8)
     x = np.zeros((1, 120))
     for t, a in ((20, 2.0), (60, 8.0), (95, 1.0)):
@@ -108,7 +120,7 @@ def test_score_refit_of_a_perfect_and_a_scaled_refit():
     assert 0.3 < summary["pooled"] < 0.5
 
 
-def test_score_refit_of_a_silent_source():
+def test_score_refit_of_a_silent_source() -> None:
     """A source without true activity has no events and NaN recovery."""
     truth = _truth(np.zeros((1, 50)))
     src, ev = score_refit(truth, np.zeros((1, 50)), truth.f0, truth.x, 4.8)
@@ -117,10 +129,12 @@ def test_score_refit_of_a_silent_source():
     assert np.isnan(summarize(src, ev)["pooled"])
 
 
-def test_refit_test_on_a_real_subproblem():
-    """The refit of data redrawn from a real subproblem's fit (a dim one,
-    5 s long, most events below one unit) recovers the events it finds;
-    the same seed gives the same data."""
+def test_refit_test_on_a_real_subproblem() -> None:
+    """The refit of data redrawn from a real subproblem's fit recovers the events it finds.
+
+    The subproblem is a dim one, 5 s long, most events below one unit; the same
+    seed gives the same data.
+    """
     with h5py.File(SUBPROBLEM, "r") as f:
         sub = Subproblem(
             y=f["in/y"][()].astype(np.float64),
@@ -153,8 +167,16 @@ def test_refit_test_on_a_real_subproblem():
         draw_refit_data(sub, fit, PARAMS, np.random.default_rng(0))
 
 
-def _crop_truth(n_t=40):
-    """A truth on a 4 x 5 crop with a baseline that varies over pixels."""
+def _crop_truth(n_t: int = 40) -> tuple[Subproblem, RefitTruth]:
+    """Build a truth on a 4 x 5 crop with a baseline that varies over pixels.
+
+    Returns
+    -------
+    sub : Subproblem
+        The crop's subproblem, with one source.
+    truth : RefitTruth
+        The truth, with a baseline that varies over pixels.
+    """
     sel = np.ones((4, 5), bool)
     sub = Subproblem(
         y=np.ones((1, 20, n_t)),
@@ -173,7 +195,7 @@ def _crop_truth(n_t=40):
     return sub, truth
 
 
-def test_baseline_errors():
+def test_baseline_errors() -> None:
     """Scale, drift, trial-edge and blur errors of the true baseline."""
     sub, truth = _crop_truth()
     rng = np.random.default_rng(0)
@@ -196,9 +218,11 @@ def test_baseline_errors():
     np.testing.assert_allclose(blurred.mean(), b.mean(), rtol=0.05)
 
 
-def test_shared_component():
-    """A shared fast change of the given root mean square, the same for
-    every pixel, reproducible from its generator."""
+def test_shared_component() -> None:
+    """A shared fast change of the given root mean square.
+
+    It is the same for every pixel, reproducible from its generator.
+    """
     sub, truth = _crop_truth(n_t=4000)
     change = shared_component(0.02)
     b1 = change(truth.b, sub, np.random.default_rng(5))
@@ -211,10 +235,12 @@ def test_shared_component():
     np.testing.assert_array_equal(b1, b2)
 
 
-def test_refit_test_with_a_given_baseline():
-    """The refit can get the true baseline, or one with an error; the
-    truth's baseline can carry a shared change that the given one lacks;
-    the truth fits can be passed in."""
+def test_refit_test_with_a_given_baseline() -> None:
+    """The refit can get the true baseline, or one with an error.
+
+    The truth's baseline can carry a shared change that the given one lacks;
+    the truth fits can be passed in.
+    """
     with h5py.File(SUBPROBLEM, "r") as f:
         sub = Subproblem(
             y=f["in/y"][()][:1].astype(np.float64),
@@ -267,16 +293,18 @@ def test_refit_test_with_a_given_baseline():
         refit_test([sub], PARAMS, opt, fits=[fit, fit])
 
 
-def test_edge_error_scales_overlapping_ends_once():
+def test_edge_error_scales_overlapping_ends_once() -> None:
     """In a trial shorter than both windows, every frame is scaled once."""
     sub, truth = _crop_truth(n_t=10)
     b = edge_error(0.1, 6)(truth, sub, np.random.default_rng(0))
     np.testing.assert_allclose(b, 1.1 * truth.b)
 
 
-def test_refit_keeps_the_subproblems_own_baseline():
-    """Without a given_baseline the refit keeps each subproblem's own
-    external baseline, so network modes can be refitted."""
+def test_refit_keeps_the_subproblems_own_baseline() -> None:
+    """Without a given_baseline the refit keeps each subproblem's own baseline.
+
+    It keeps the external baseline, so network modes can be refitted.
+    """
     with h5py.File(SUBPROBLEM, "r") as f:
         sub = Subproblem(
             y=f["in/y"][()][:1].astype(np.float64),
@@ -294,7 +322,7 @@ def test_refit_keeps_the_subproblems_own_baseline():
         refit_test([sub], gain, opt, seed=1)
 
 
-def test_truth_baseline_gets_a_copy():
+def test_truth_baseline_gets_a_copy() -> None:
     """An in-place change of the true baseline leaves the fit unchanged."""
     with h5py.File(SUBPROBLEM, "r") as f:
         sub = Subproblem(
@@ -306,14 +334,18 @@ def test_truth_baseline_gets_a_copy():
     fit = solve_subproblem(sub, PARAMS, SolverOptions(keep_baseline=True))
     before = fit.baseline.copy()
 
-    def in_place(b, sub, rng):
-        """Scale the given array itself."""
+    def in_place(b: np.ndarray, sub: Subproblem, rng: np.random.Generator) -> np.ndarray:
+        """Scale the given array itself.
+
+        Returns
+        -------
+        np.ndarray
+            The same array b, scaled by 1.5 in place.
+        """
         b *= 1.5
         return b
 
-    tr = draw_refit_data(
-        sub, fit, PARAMS, np.random.default_rng(0), truth_baseline=in_place
-    )
+    tr = draw_refit_data(sub, fit, PARAMS, np.random.default_rng(0), truth_baseline=in_place)
     np.testing.assert_array_equal(fit.baseline, before)
     np.testing.assert_array_equal(tr.b_fit, before[0])
     np.testing.assert_allclose(tr.b, 1.5 * before[0])

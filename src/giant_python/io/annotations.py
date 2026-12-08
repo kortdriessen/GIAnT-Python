@@ -1,7 +1,6 @@
 """Raw ROI records, masks and provenance IO without band geometry or UI."""
 
 from pathlib import Path
-from typing import Optional, Union
 
 import h5py
 import numpy as np
@@ -10,7 +9,13 @@ from .hdf5 import load_struct_h5
 
 
 def _h5_scalar_str(ds: h5py.Dataset) -> str:
-    """Read a scalar string, including legacy one-element string arrays."""
+    """Read a scalar string, including legacy one-element string arrays.
+
+    Returns
+    -------
+    str
+        The string, decoded as UTF-8 (with replacement) when stored as bytes.
+    """
     value = ds[()]
     if isinstance(value, np.ndarray):
         value = value.reshape(-1)[0]
@@ -19,12 +24,18 @@ def _h5_scalar_str(ds: h5py.Dataset) -> str:
     return str(value)
 
 
-def read_annotations_h5(path: Union[str, Path]) -> dict:
+def read_annotations_h5(path: str | Path) -> dict:
     """Read raw Path groups including n_rois, masks, records and provenance.
 
     No geometry validation or superpixel mapping occurs here. Missing and
     unreadable files raise OSError; annotation orchestration decides policy.
     The shared decoder honors row_major and leaves coordinate indexes alone.
+
+    Returns
+    -------
+    dict
+        The file's raw contents as decoded by load_struct_h5: the Path groups with
+        n_rois, masks, records and provenance.
     """
     return load_struct_h5(path)
 
@@ -34,13 +45,18 @@ def save_annotations_h5(
     roi_records_by_dmd: dict,
     user_roi_masks: dict,
     n_dmds: int,
-    ref_files: Optional[dict] = None,
+    ref_files: dict | None = None,
 ) -> str:
     """Write dr/annotations.h5 and return its path, preserving the band schema.
 
     Rectangles are polygon records with zero-based [y,x] vertices. Masks are
     (fast-Z,Y,X), may overlap, and are stored as compressed uint8. The caller
     owns directory creation and the decision to replace an existing file.
+
+    Returns
+    -------
+    str
+        The path of the written annotations.h5.
     """
     path = str(Path(dr) / "annotations.h5")
     str_dt = h5py.string_dtype(encoding="utf-8")
@@ -70,14 +86,12 @@ def save_annotations_h5(
     return path
 
 
-def _write_roi_group(grp, i: int, rec: dict, mask_list: list, str_dt) -> None:
+def _write_roi_group(grp: h5py.Group, i: int, rec: dict, mask_list: list, str_dt: np.dtype) -> None:
     """Write one roi_### group with the established optional-field policy."""
     group = grp.create_group(f"roi_{i:03d}")
     roi_type = rec.get("type", "polygon")
     group.create_dataset("type", data=roi_type, dtype=str_dt)
-    group.create_dataset(
-        "label", data=rec.get("label", f"ROI{i + 1}"), dtype=str_dt
-    )
+    group.create_dataset("label", data=rec.get("label", f"ROI{i + 1}"), dtype=str_dt)
     if i < len(mask_list):
         group.create_dataset(
             "mask",
@@ -86,6 +100,4 @@ def _write_roi_group(grp, i: int, rec: dict, mask_list: list, str_dt) -> None:
             shuffle=True,
         )
     if roi_type == "polygon" and "position" in rec:
-        group.create_dataset(
-            "position", data=np.asarray(rec["position"], dtype=np.float64)
-        )
+        group.create_dataset("position", data=np.asarray(rec["position"], dtype=np.float64))

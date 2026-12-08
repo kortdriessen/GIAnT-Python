@@ -2,35 +2,35 @@
 
 A raw sample is the summed height of the photon pulses that arrived during
 it. Pulse heights vary (a single photon gives about 1 to 250 raw units), so a
-sample with mean ``mu`` has, under photon noise alone, variance
-``g2 * mu`` and third cumulant ``g3 * mu`` (compound Poisson), where
-``g2 = E[A^2] / E[A]`` and ``g3 = E[A^3] / E[A]`` for pulse height ``A``. On
-SLAP2 both depend on brightness (``g2`` is about 110 in the dimmest slots and
+sample with mean mu has, under photon noise alone, variance
+g2 * mu and third cumulant g3 * mu (compound Poisson), where
+g2 = E[A^2] / E[A] and g3 = E[A^3] / E[A] for pulse height A. On
+SLAP2 both depend on brightness (g2 is about 110 in the dimmest slots and
 130-140 in bright ones), so each is measured per channel as a curve over the
 slots' mean.
 
 The curve comes from the trial's own raw samples: for every slot and every
-three successive cycles ``x0, x1, x2`` with valid samples, the second
-difference ``d = 2 x1 - x0 - x2`` has ``E[d^2] = 6 kappa2`` and
-``E[d^3] = 6 kappa3`` and is insensitive to linear drift. Slots are sorted by
+three successive cycles x0, x1, x2 with valid samples, the second
+difference d = 2 x1 - x0 - x2 has E[d^2] = 6 kappa2 and
+E[d^3] = 6 kappa3 and is insensitive to linear drift. Slots are sorted by
 their mean and split into :data:`N_BINS` groups of equal size; per group
-``g2 = sum(d^2) / (6 sum(x1))`` and ``g3 = sum(d^3) / (6 sum(x1))``. All
+g2 = sum(d^2) / (6 sum(x1)) and g3 = sum(d^3) / (6 sum(x1)). All
 sums are exact integers, so the curve does not depend on the device.
 
 The share of exact zeros gives the rate of non-zero samples per sample,
-``nu = -log(zero share)``, stored per unit mean (``nu / mu``); it gives the
-photon-noise share of zeros of a frame (see ``accumulate``).
+nu = -log(zero share), stored per unit mean (nu / mu); it gives the
+photon-noise share of zeros of a frame (see accumulate).
 
 Consecutive samples on a line share photons: a pulse that falls on the
 boundary between two samples is split between them, so the sample and the
 next one (usually the neighbouring pixel) are correlated (about 0.13-0.25 on
-SLAP2). For every pair of consecutive samples ``(s, n)`` the same second
-differences give ``E[d_s d_n] = 6 cov``, ``E[d_s^2 d_n] = 6 kappa(s, s, n)``
-and ``E[d_s d_n^2] = 6 kappa(s, n, n)``; pairs are grouped by their mean like
-slots, and each is stored per unit mean (``c2``, ``c3a``, ``c3b``). The
+SLAP2). For every pair of consecutive samples (s, n) the same second
+differences give E[d_s d_n] = 6 cov, E[d_s^2 d_n] = 6 kappa(s, s, n)
+and E[d_s d_n^2] = 6 kappa(s, n, n); pairs are grouped by their mean like
+slots, and each is stored per unit mean (c2, c3a, c3b). The
 excess of exact zeros in both samples over independence gives the rate of
-shared non-zero events, ``nu_s = log(P(both 0) / (P(s 0) P(n 0)))``, stored
-relative to the samples' own rate (``zero_shared = nu_s / nu``).
+shared non-zero events, nu_s = log(P(both 0) / (P(s 0) P(n 0))), stored
+relative to the samples' own rate (zero_shared = nu_s / nu).
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 
 from ...io.slap2_raster import INVALID_SAMPLE
 
@@ -52,7 +53,13 @@ the pass size does not change them."""
 
 
 def _pass_size(device: torch.device) -> int:
-    """:data:`SLOTS_PER_PASS` of a device."""
+    """:data:`SLOTS_PER_PASS` of a device.
+
+    Returns
+    -------
+    int
+        Number of slots to sum per pass on the device type (CPU size for unknown types).
+    """
     return SLOTS_PER_PASS.get(device.type, SLOTS_PER_PASS["cpu"])
 
 
@@ -63,15 +70,15 @@ class GainCurve:
     Attributes
     ----------
     mu : ndarray of float64
-        ``(K,)`` mean raw value per sample of each brightness group
+        (K,) mean raw value per sample of each brightness group
         (increasing).
     g2, g3 : ndarray of float64
-        ``(K,)`` variance and third cumulant per unit mean.
+        (K,) variance and third cumulant per unit mean.
     nu_per_mu : ndarray of float64
-        ``(K,)`` rate of non-zero samples per unit mean (NaN for a group
+        (K,) rate of non-zero samples per unit mean (NaN for a group
         without zeros).
     n_slots : ndarray of int64
-        ``(K,)`` slots in each group.
+        (K,) slots in each group.
     """
 
     mu: np.ndarray
@@ -86,19 +93,19 @@ class GainCurve:
     zero_shared: np.ndarray = field(default_factory=lambda: np.zeros(0))
     n_pairs: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
 
-    def at(self, mean) -> dict:
-        """Gains at per-sample means ``mean`` (any shape).
+    def at(self, mean: ArrayLike) -> dict:
+        """Gains at per-sample means mean (any shape).
 
-        Linear in ``log(mean)`` between the groups' means and constant
+        Linear in log(mean) between the groups' means and constant
         beyond the first and last group (0 for the pair terms of a curve
         without pairs). The non-zero rate uses the groups that have zeros
         (NaN if none has).
 
         Returns
         -------
-        dict of ndarray (float64, the shape of ``mean``)
-            ``g2``, ``g3``, ``nu`` (non-zero rate per sample), and the pair
-            terms ``c2``, ``c3a``, ``c3b`` (per unit mean).
+        dict of ndarray (float64, the shape of mean)
+            g2, g3, nu (non-zero rate per sample), and the pair
+            terms c2, c3a, c3b (per unit mean).
         """
         mean = np.asarray(mean, dtype=np.float64)
         x = np.log(np.maximum(mean, 1e-12))
@@ -120,16 +127,32 @@ class GainCurve:
         return {k: np.where(bad, np.nan, v) for k, v in out.items()}
 
     def shared_zero_fraction(self) -> float:
-        """The pairs' rate of shared non-zero events relative to their own
-        rate, over the dimmer half of the pair groups (where zeros are
-        frequent; 0 without pairs)."""
+        """Compute the pairs' rate of shared non-zero events relative to their own rate.
+
+        Over the dimmer half of the pair groups (where zeros are frequent; 0
+        without pairs).
+
+        Returns
+        -------
+        float
+            Median shared-zero rate over the dimmer half of the pair groups;
+            0.0 when there are no finite values.
+        """
         z = self.zero_shared[np.isfinite(self.zero_shared)]
         if z.size == 0:
             return 0.0
         return float(np.median(z[: max(1, (z.size + 1) // 2)]))
 
     def describe(self) -> dict:
-        """The curve as arrays (for the statistics file)."""
+        """Return the curve as arrays (for the statistics file).
+
+        Returns
+        -------
+        dict
+            The curve arrays by field name: mu, g2, g3, nu_per_mu,
+            n_slots, mu_pair, c2, c3a, c3b, zero_shared
+            and n_pairs.
+        """
         return {
             k: getattr(self, k)
             for k in (
@@ -144,29 +167,43 @@ INT64_SAFE = 2**62
 
 
 def _sums(columns: list, bound: float, n: int) -> np.ndarray:
-    """Per-slot sums of ``columns`` ``(slots, n)`` each: exact int64 when
-    ``n`` terms of magnitude at most ``bound`` cannot overflow it, float64
-    otherwise (long trials of extreme samples; second differences reach
-    ``4 * 32767``, so cubes over more than about 2000 cycles could)."""
+    """Per-slot sums of columns (slots, n) each.
+
+    Exact int64 when n terms of magnitude at most bound cannot
+    overflow it, float64 otherwise (long trials of extreme samples; second
+    differences reach 4 * 32767, so cubes over more than about 2000
+    cycles could).
+
+    Returns
+    -------
+    np.ndarray
+        (slots, len(columns)) sums, int64 or float64 as described above.
+    """
     if bound * max(n, 1) < INT64_SAFE:
         return torch.stack([c.sum(1) for c in columns], 1).cpu().numpy()
     return torch.stack([c.double().sum(1) for c in columns], 1).cpu().numpy()
 
 
 def _cube_bound(*xs: torch.Tensor) -> float:
-    """Worst-case magnitude of a product of three second differences."""
+    """Worst-case magnitude of a product of three second differences.
+
+    Returns
+    -------
+    float
+        ``(4 * max|x|) ** 3``, with the maximum taken over all given tensors.
+    """
     big = max((int(x.abs().max()) if x.numel() else 0) for x in xs)
     return float(4 * big) ** 3
 
 
 def _slot_sums(x: torch.Tensor) -> np.ndarray:
-    """Exact per-slot sums of one channel's samples ``(slots, cycles)``.
+    """Exact per-slot sums of one channel's samples (slots, cycles).
 
     Returns
     -------
     ndarray of int64 (float64 where int64 could overflow, see :func:`_sums`)
-        ``(slots, 7)``: valid samples, their sum, zeros, triples, and the
-        sums of ``x1``, ``d^2`` and ``d^3`` over triples.
+        (slots, 7): valid samples, their sum, zeros, triples, and the
+        sums of x1, d^2 and d^3 over triples.
     """
     x = x.to(torch.int64)
     valid = x != INVALID_SAMPLE
@@ -180,40 +217,41 @@ def _slot_sums(x: torch.Tensor) -> np.ndarray:
 
 
 def slot_sums(samples: torch.Tensor, channel: int) -> np.ndarray:
-    """:func:`_slot_sums` of every slot, in passes of
-    :data:`SLOTS_PER_PASS`.
+    """:func:`_slot_sums` of every slot, in passes of :data:`SLOTS_PER_PASS`.
 
     Parameters
     ----------
     samples : torch.Tensor of int16
-        ``(channels, slots, cycles)`` raw samples (as a frame former holds
+        (channels, slots, cycles) raw samples (as a frame former holds
         them).
     channel : int
         Zero-based channel.
+
+    Returns
+    -------
+    np.ndarray
+        (slots, 7) sums as in :func:`_slot_sums`, concatenated over the passes.
     """
     n = samples.shape[1]
     if samples.shape[2] < 3:
         return np.zeros((n, 7), dtype=np.int64)
     step = _pass_size(samples.device)
-    parts = [
-        _slot_sums(samples[channel, a : a + step]) for a in range(0, n, step)
-    ]
+    parts = [_slot_sums(samples[channel, a : a + step]) for a in range(0, n, step)]
     return np.concatenate(parts) if parts else np.zeros((0, 7), np.int64)
 
 
 def validity_mismatch(samples: torch.Tensor) -> list:
-    """Per channel, the samples whose validity differs from the first
-    channel's.
+    """Per channel, the samples whose validity differs from the first channel's.
 
     Frames are formed from each channel's own valid samples, but
-    registration's freshness and ``varFacDS``, and so the photon-noise
+    registration's freshness and varFacDS, and so the photon-noise
     model, follow the first channel's; where another channel's invalid
     samples differ, its expectations assume the first channel's samples.
 
     Parameters
     ----------
     samples : torch.Tensor of int16
-        ``(channels, slots, cycles)`` raw samples.
+        (channels, slots, cycles) raw samples.
 
     Returns
     -------
@@ -231,7 +269,14 @@ def validity_mismatch(samples: torch.Tensor) -> list:
 
 
 def next_slots(slot_line: np.ndarray, slot_pos: np.ndarray) -> np.ndarray:
-    """The slot sampled right after each slot on its line (-1 for none)."""
+    """Find the slot sampled right after each slot on its line (-1 for none).
+
+    Returns
+    -------
+    np.ndarray
+        int64 array, one entry per slot: index of the next slot on the same line,
+        or -1 when there is none.
+    """
     order = np.lexsort((slot_pos, slot_line))
     nxt = np.full(slot_line.size, -1, dtype=np.int64)
     a, b = order[:-1], order[1:]
@@ -241,23 +286,29 @@ def next_slots(slot_line: np.ndarray, slot_pos: np.ndarray) -> np.ndarray:
 
 
 def _pair_sums(xa: torch.Tensor, xb: torch.Tensor) -> np.ndarray:
-    """Exact sums over cycles of consecutive-sample pairs ``(slots,
-    cycles)`` each.
+    """Exact sums over cycles of consecutive-sample pairs (slots, cycles) each.
 
     Returns
     -------
     ndarray of int64 (float64 where int64 could overflow)
-        ``(pairs, 9)``: triples valid in both, ``sum(x1_a + x1_b)``,
-        ``sum(d_a d_b)``, ``sum(d_a^2 d_b)``, ``sum(d_a d_b^2)``; cycles
-        valid in both, and of them the zeros of ``a``, of ``b`` and of
+        (pairs, 9): triples valid in both, sum(x1_a + x1_b),
+        sum(d_a d_b), sum(d_a^2 d_b), sum(d_a d_b^2); cycles
+        valid in both, and of them the zeros of a, of b and of
         both.
     """
     xa, xb = xa.to(torch.int64), xb.to(torch.int64)
     va, vb = xa != INVALID_SAMPLE, xb != INVALID_SAMPLE
     a0, b0 = torch.where(va, xa, 0), torch.where(vb, xb, 0)
 
-    def second(x0, v):
-        """Second differences and where they are defined."""
+    def second(x0: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Second differences and where they are defined.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor]
+            The second differences 2 x1 - x0 - x2 and a boolean mask of the
+            cycle triples whose three samples are all valid.
+        """
         ok = v[:, :-2] & v[:, 1:-1] & v[:, 2:]
         return 2 * x0[:, 1:-1] - x0[:, :-2] - x0[:, 2:], ok
 
@@ -273,8 +324,15 @@ def _pair_sums(xa: torch.Tensor, xb: torch.Tensor) -> np.ndarray:
     return _sums(cols, _cube_bound(a0, b0), xa.shape[1])
 
 
-def pair_sums(samples: torch.Tensor, channel: int, nxt: np.ndarray):
-    """:func:`_pair_sums` of every slot with a next slot, in passes."""
+def pair_sums(samples: torch.Tensor, channel: int, nxt: np.ndarray) -> np.ndarray:
+    """:func:`_pair_sums` of every slot with a next slot, in passes.
+
+    Returns
+    -------
+    np.ndarray
+        (pairs, 9) sums as in :func:`_pair_sums`, one row per slot with a next
+        slot; shape (0, 9) when there are no pairs.
+    """
     first = np.flatnonzero(nxt >= 0)
     if samples.shape[2] < 3 or first.size == 0:
         return np.zeros((0, 9), dtype=np.int64)
@@ -292,12 +350,16 @@ def pair_curve(sums: np.ndarray, n_bins: int = N_BINS) -> dict:
     """Pair terms of :class:`GainCurve` from :func:`pair_sums`.
 
     Pairs with at least 3 triples and a positive mean are sorted by their
-    mean and split into ``n_bins`` groups of equal size.
+    mean and split into n_bins groups of equal size.
+
+    Returns
+    -------
+    dict
+        Arrays of the pair groups: mu_pair, c2, c3a, c3b,
+        zero_shared (float64) and n_pairs (int64).
     """
     # group sums in float64: exact below 2^53, no int64 overflow
-    n_trip, s_mid, s2, s3a, s3b, n_both, za, zb, zab = np.asarray(
-        sums, dtype=np.float64
-    ).T
+    n_trip, s_mid, s2, s3a, s3b, n_both, za, zb, zab = np.asarray(sums, dtype=np.float64).T
     use = np.flatnonzero((n_trip >= 3) & (s_mid > 0))
     order = use[np.argsort(s_mid[use] / n_trip[use], kind="stable")]
     rows = []
@@ -312,11 +374,7 @@ def pair_curve(sums: np.ndarray, n_bins: int = N_BINS) -> dict:
             zb[grp].sum() / nb,
             zab[grp].sum() / nb,
         )
-        nu = (
-            -0.5 * (np.log(pa) + np.log(pb))
-            if 0 < pa < 1 and 0 < pb < 1
-            else np.nan
-        )
+        nu = -0.5 * (np.log(pa) + np.log(pb)) if 0 < pa < 1 and 0 < pb < 1 else np.nan
         shared = np.log(pab / (pa * pb)) / nu if pab > 0 and nu > 0 else np.nan
         rows.append(
             (mid / n_trip[grp].sum(), s2[grp].sum() / den,
@@ -335,17 +393,21 @@ def pair_curve(sums: np.ndarray, n_bins: int = N_BINS) -> dict:
 
 
 def curve_from_sums(sums: np.ndarray, n_bins: int = N_BINS) -> GainCurve:
-    """The gain curve of per-slot sums (:func:`slot_sums`).
+    """Compute the gain curve of per-slot sums (:func:`slot_sums`).
 
     Slots with at least 3 triples and a positive mean are sorted by mean
-    (ties by slot) and split into ``n_bins`` groups of equal size (sizes
+    (ties by slot) and split into n_bins groups of equal size (sizes
     differ by at most one); groups without photons are dropped. A group
     without zeros keeps its gains; its non-zero rate is NaN.
+
+    Returns
+    -------
+    GainCurve
+        The single-sample gain curve (mu, g2, g3, nu_per_mu,
+        n_slots) with one entry per brightness group.
     """
     # group sums in float64: exact below 2^53, no int64 overflow
-    n_valid, total, zeros, n_trip, s1, s2, s3 = np.asarray(
-        sums, dtype=np.float64
-    ).T
+    n_valid, total, zeros, n_trip, s1, s2, s3 = np.asarray(sums, dtype=np.float64).T
     use = np.flatnonzero((n_trip >= 3) & (total > 0))
     mean = total[use] / n_valid[use]
     order = use[np.argsort(mean, kind="stable")]
@@ -357,9 +419,7 @@ def curve_from_sums(sums: np.ndarray, n_bins: int = N_BINS) -> GainCurve:
         zero = zeros[grp].sum() / n_valid[grp].sum()
         nu = -np.log(zero) if 0 < zero < 1 else np.nan
         den = 6.0 * float(s1[grp].sum())
-        rows.append(
-            (mu, s2[grp].sum() / den, s3[grp].sum() / den, nu / mu, grp.size)
-        )
+        rows.append((mu, s2[grp].sum() / den, s3[grp].sum() / den, nu / mu, grp.size))
     arr = np.array(rows, dtype=np.float64).reshape(-1, 5)
     keep = np.isfinite(arr[:, :3]).all(1)
     arr = arr[keep]
@@ -373,14 +433,14 @@ def curve_from_sums(sums: np.ndarray, n_bins: int = N_BINS) -> GainCurve:
 
 
 def measure_gain_curves(
-    samples: torch.Tensor, nxt=None, n_bins: int = N_BINS
+    samples: torch.Tensor, nxt: np.ndarray | None = None, n_bins: int = N_BINS
 ) -> list:
     """Every channel's :class:`GainCurve` from a trial's raw samples.
 
     Parameters
     ----------
     samples : torch.Tensor of int16
-        ``(channels, slots, cycles)``, e.g. ``FrameFormer._samples``.
+        (channels, slots, cycles), e.g. FrameFormer._samples.
     nxt : ndarray of int, optional
         :func:`next_slots` of the layout (without, no pair terms).
     n_bins : int
@@ -395,9 +455,7 @@ def measure_gain_curves(
     for ch in range(samples.shape[0]):
         curve = curve_from_sums(slot_sums(samples, ch), n_bins)
         if nxt is not None:
-            for k, v in pair_curve(
-                pair_sums(samples, ch, nxt), n_bins
-            ).items():
+            for k, v in pair_curve(pair_sums(samples, ch, nxt), n_bins).items():
                 setattr(curve, k, v)
         out.append(curve)
     return out

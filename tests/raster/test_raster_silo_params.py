@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import h5py
@@ -45,16 +46,16 @@ from giant_python.pipeline.silo import _plan_hash, check_plan_seeding
 # size and class. Values of the scalars are checked below.
 # the settings that make SiloParams MATLAB's algorithm (the defaults differ
 # from it in the footprint fit and the seed fit)
-MATLAB_ALGORITHM = dict(
-    footprint_variance="model",
-    seed_fit="matlab",
-    seed_merge_px=0.0,
-    valid_kernel=3,
-    f0_im_trim_s=None,
-    variance_mode="freshness",
-    snr_mode="diagonal",
-    warp_interp="linear",
-)
+MATLAB_ALGORITHM = {
+    "footprint_variance": "model",
+    "seed_fit": "matlab",
+    "seed_merge_px": 0.0,
+    "valid_kernel": 3,
+    "f0_im_trim_s": None,
+    "variance_mode": "freshness",
+    "snr_mode": "diagonal",
+    "warp_interp": "linear",
+}
 
 MATLAB_FIELDS = {
     "Bfilter": ((25, 25, 3), np.float64),
@@ -132,16 +133,16 @@ MATLAB_VALUES = {
 }
 
 
-def test_defaults_are_matlabs_slap2_silo():
-    """The derived stage parameters keep each stage's MATLAB defaults aside
-    from SiloParams' explicit SLAP2 Python defaults."""
+def test_defaults_are_matlabs_slap2_silo() -> None:
+    """Check that derived stage parameters keep each stage's MATLAB defaults.
+
+    The defaults hold aside from SiloParams' explicit SLAP2 Python defaults.
+    """
     from dataclasses import replace
 
     p = SiloParams()
     assert replace(p.plan_params(), warp_interp="linear") == PlanParams()
-    assert replace(p.load_params(), variance_mode="freshness") == (
-        TrialLoadParams()
-    )
+    assert replace(p.load_params(), variance_mode="freshness") == (TrialLoadParams())
     assert replace(p.solver_params(), snr_mode="diagonal") == SolverParams()
     loc = p.localization_params(80.0)
     # peakth is 3 for SLAP2 in every stage (RasterLocalizationParams' own
@@ -151,7 +152,7 @@ def test_defaults_are_matlabs_slap2_silo():
     assert p.sel_radius == 6
 
 
-def test_footprint_default_is_the_solvers(monkeypatch):
+def test_footprint_default_is_the_solvers(monkeypatch: pytest.MonkeyPatch) -> None:
     """The footprint fit's default comes from the solver, not from here."""
     from dataclasses import fields
 
@@ -159,21 +160,15 @@ def test_footprint_default_is_the_solvers(monkeypatch):
 
     assert SiloParams().footprint_variance == SolverParams.footprint_variance
     default = next(
-        f.default
-        for f in fields(solver_setup.SolverParams)
-        if f.name == "footprint_variance"
+        f.default for f in fields(solver_setup.SolverParams) if f.name == "footprint_variance"
     )
     assert SiloParams().solver_params().footprint_variance == default
-    monkeypatch.setattr(
-        solver_setup.SolverParams, "footprint_variance", "model"
-    )
+    monkeypatch.setattr(solver_setup.SolverParams, "footprint_variance", "model")
     assert SiloParams().footprint_variance == "model"
-    assert SiloParams(footprint_variance="fixed").footprint_variance == (
-        "fixed"
-    )
+    assert SiloParams(footprint_variance="fixed").footprint_variance == ("fixed")
 
 
-def test_one_setting_reaches_every_stage():
+def test_one_setting_reaches_every_stage() -> None:
     """A shared setting is passed to each stage that uses it."""
     p = SiloParams(sigma_px=1.5, nan_thresh=0.2, peak_th=4.0)
     assert p.plan_params().sigma_px == 1.5
@@ -183,20 +178,17 @@ def test_one_setting_reaches_every_stage():
     assert p.load_params().nan_thresh == 0.2
     assert p.localization_params(80).nan_thresh == 0.2
     assert p.localization_params(80).peak_th == 4.0
-    assert (
-        SiloParams(localization_peak_th=8.0).localization_params(80).peak_th
-        == 8.0
-    )
+    assert SiloParams(localization_peak_th=8.0).localization_params(80).peak_th == 8.0
     assert p.localization_params(123.0).align_hz == 123.0
-    net = SiloParams(
-        localization_baseline="network", localization_variance_floor=False
-    )
+    net = SiloParams(localization_baseline="network", localization_variance_floor=False)
     assert net.localization_params(80).variance_floor is False
 
 
-def test_to_matlab_has_matlabs_fields_types_and_values(tmp_path):
-    """Written as saveStructToH5 would, the struct of MATLAB's algorithm
-    has MATLAB's schema."""
+def test_to_matlab_has_matlabs_fields_types_and_values(tmp_path: Path) -> None:
+    """Check that the struct of MATLAB's algorithm has MATLAB's schema.
+
+    The struct is written as saveStructToH5 would.
+    """
     m = SiloParams(**MATLAB_ALGORITHM).to_matlab(2, 80.0, 12, "a", "b")
     assert set(m) == set(MATLAB_FIELDS)
     path = tmp_path / "p.h5"
@@ -223,13 +215,14 @@ def test_to_matlab_has_matlabs_fields_types_and_values(tmp_path):
     np.testing.assert_array_equal(m["Bfilter"][:, :, 2], sp.bfilter[2])
 
 
-def test_python_only_settings_are_recorded_when_not_matlabs():
-    """MATLAB's algorithm has MATLAB's fields only; other settings add one
+def test_python_only_settings_are_recorded_when_not_matlabs() -> None:
+    """MATLAB's algorithm has MATLAB's fields only.
+
+    Other settings add one
     each, the defaults (fixed-variance footprint fit, local seed fit with
-    merging, F0 images) too."""
-    assert set(SiloParams(**MATLAB_ALGORITHM).to_matlab(2, 80.0)) == set(
-        MATLAB_FIELDS
-    )
+    merging, F0 images) too.
+    """
+    assert set(SiloParams(**MATLAB_ALGORITHM).to_matlab(2, 80.0)) == set(MATLAB_FIELDS)
     assert set(SiloParams().to_matlab(2, 80.0)) - set(MATLAB_FIELDS) == {
         "footprintVariance",
         "seedFit",
@@ -297,13 +290,13 @@ def test_python_only_settings_are_recorded_when_not_matlabs():
         {"valid_kernel": True},
     ],
 )
-def test_invalid_values_are_rejected(kwargs):
+def test_invalid_values_are_rejected(kwargs: dict) -> None:
     """Values no stage can run with raise ValueError."""
     with pytest.raises(ValueError):
         SiloParams(**kwargs)
 
 
-def test_wmf_thresholds_and_evidence():
+def test_wmf_thresholds_and_evidence() -> None:
     """WMF thresholds reach the plan and evidence judges every WMF seed."""
     p = SiloParams(
         peak_method="wmf",
@@ -319,14 +312,25 @@ def test_wmf_thresholds_and_evidence():
     assert replace(p, peak_method="getactimpeaks").evidence_judge_below == 5
 
 
-def test_wmf_hash_only_depends_on_active_seed_settings():
+def test_wmf_hash_only_depends_on_active_seed_settings() -> None:
     """The original plan hash survives and every WMF threshold affects WMF."""
     session = SimpleNamespace(n_trials=0)
     default = SiloParams()
     wmf = replace(default, peak_method="wmf")
 
-    def plan_hash(params):
-        """Hash a plan without any input file identities."""
+    def plan_hash(params: SiloParams) -> str:
+        """Hash a plan without any input file identities.
+
+        Parameters
+        ----------
+        params : SiloParams
+            The settings to hash.
+
+        Returns
+        -------
+        str
+            The plan's settings hash.
+        """
         return _plan_hash(session, params, 0, None, None)
 
     old = "c8097bb03c1ece9987cd0a5904b474785926cde36403f8b886cb65e862939996"
@@ -338,7 +342,7 @@ def test_wmf_hash_only_depends_on_active_seed_settings():
         assert plan_hash(replace(wmf, **changed)) != plan_hash(wmf)
 
 
-def test_collect_checks_wmf_settings_against_the_saved_plan():
+def test_collect_checks_wmf_settings_against_the_saved_plan() -> None:
     """Collection uses the same method and active thresholds as the plan."""
     p = SiloParams(peak_method="wmf")
     plan = SimpleNamespace(params=p.plan_params())
@@ -350,7 +354,7 @@ def test_collect_checks_wmf_settings_against_the_saved_plan():
             check_plan_seeding("plan", plan, replace(p, **{name: 10.0}))
 
 
-def test_collect_suggests_parseable_infinite_wmf_threshold():
+def test_collect_suggests_parseable_infinite_wmf_threshold() -> None:
     """The collection recovery setting parses when deblending was off."""
     p = SiloParams(peak_method="wmf", wmf_deblend_th=np.inf)
     plan = SimpleNamespace(params=p.plan_params())
@@ -361,11 +365,13 @@ def test_collect_suggests_parseable_infinite_wmf_threshold():
     check_plan_seeding("plan", plan, recovered)
 
 
-def test_alignment_modes():
-    """The three across-trial alignments are accepted and reach the plan
-    stage; others are rejected. The patch size counts in the plan's
+def test_alignment_modes() -> None:
+    """The three across-trial alignments are accepted and reach the plan stage.
+
+    Others are rejected. The patch size counts in the plan's
     settings only when it is not the default (plans made before it was a
-    field stay current)."""
+    field stay current).
+    """
     for mode in ("rigid", "affine", "patchwise"):
         p = SiloParams(inter_trial_alignment=mode, align_patch_px=1200)
         assert p.plan_params().inter_trial_alignment == mode
@@ -373,46 +379,39 @@ def test_alignment_modes():
     with pytest.raises(ValueError, match="inter_trial_alignment"):
         SiloParams(inter_trial_alignment="elastic")
     assert "align_patch_px" not in SiloParams().stage_settings("plan")
-    assert (
-        SiloParams(align_patch_px=1000).stage_settings("plan")[
-            "align_patch_px"
-        ]
-        == 1000
-    )
+    assert SiloParams(align_patch_px=1000).stage_settings("plan")["align_patch_px"] == 1000
     assert SiloParams().stage_settings("localize") == SiloParams(
         inter_trial_alignment="patchwise"
     ).stage_settings("localize")
 
 
-def test_stage_settings_change_only_with_their_fields():
+def test_stage_settings_change_only_with_their_fields() -> None:
     """A solver setting changes the solve stage's settings only."""
     a, b = SiloParams(), SiloParams(lam=0.5)
     for stage in ("localize", "plan", "prepare", "collect"):
         assert a.stage_settings(stage) == b.stage_settings(stage)
     assert a.stage_settings("solve") != b.stage_settings("solve")
-    assert a.stage_settings("plan") != SiloParams(peak_th=4.0).stage_settings(
-        "plan"
-    )
+    assert a.stage_settings("plan") != SiloParams(peak_th=4.0).stage_settings("plan")
     # the frames a trial keeps reach the prepare stage through solver_sd
     # alone (its average of the network's variance over the kept frames)
     for sd in (False, True):
         p_net = SiloParams(baseline_mode="fit_from", solver_sd=sd)
         for change in ({"motion_thresh": 3.0}, {"discard_initial_s": 0.5}):
             other = replace(p_net, **change)
-            same = p_net.stage_settings("prepare") == other.stage_settings(
-                "prepare"
-            )
+            same = p_net.stage_settings("prepare") == other.stage_settings("prepare")
             assert same is not sd
     with pytest.raises(ValueError):
         a.stage_settings("other")
 
 
-def test_seed_fit_settings_reach_the_plan_and_keep_old_hashes():
-    """The seed fit's defaults (local fits, merging within 1.5 px) are the
-    plan stage's; they reach the plan and the per-trial peaks' stage and
+def test_seed_fit_settings_reach_the_plan_and_keep_old_hashes() -> None:
+    """The seed fit's defaults (local fits, merging within 1.5 px) are the plan stage's.
+
+    They reach the plan and the per-trial peaks' stage and
     are in those stages' settings, so outputs made with MATLAB's fit (the
     behaviour before the options existed) are not current. Asking for
-    MATLAB's fit leaves those stages' settings as they were then."""
+    MATLAB's fit leaves those stages' settings as they were then.
+    """
     a = SiloParams()
     assert (
         (a.seed_fit, a.seed_merge_px)
@@ -439,13 +438,15 @@ def test_seed_fit_settings_reach_the_plan_and_keep_old_hashes():
     assert "seedFit" not in matlab.to_matlab(2, 80.0)
 
 
-def test_valid_kernel_is_one_setting_for_plan_and_solver():
-    """The footprint support reaches the plan's zones and the solver
-    together (default 5 x 5, one default for the three types); 3 (MATLAB's)
+def test_valid_kernel_is_one_setting_for_plan_and_solver() -> None:
+    """The footprint support reaches the plan's zones and the solver together.
+
+    The default is 5 x 5, one default for the three types; 3 (MATLAB's)
     leaves every stage's settings as before the setting existed, so outputs
     made then stay current with it; another value changes the plan's and
     the solve's only; the saved params struct records validKernel at its
-    size."""
+    size.
+    """
     a, b = SiloParams(valid_kernel=3), SiloParams()
     assert b.valid_kernel == PlanParams.valid_kernel == 5
     assert b.valid_kernel == SolverParams.valid_kernel
@@ -468,12 +469,10 @@ def test_valid_kernel_is_one_setting_for_plan_and_solver():
     np.testing.assert_array_equal(mb["validKernel"], np.ones((5, 5), bool))
 
 
-def test_execution_options():
+def test_execution_options() -> None:
     """Execution options validate and give the solver's options."""
     e = SiloExecution(device="cuda", dtype="float32", batch_bytes=1e8)
-    assert e.solver_options() == SolverOptions(
-        device="cuda", dtype="float32", batch_bytes=1e8
-    )
+    assert e.solver_options() == SolverOptions(device="cuda", dtype="float32", batch_bytes=1e8)
     for bad in (
         {"solver_threads": 0},
         {"device": "gpu"},
@@ -494,8 +493,23 @@ def test_execution_options():
         resolve_silo_options({"nWorkers": 2})
 
 
-def _trial(sel, n_frames=30, seed=0):
-    """A trial with random data at the selected pixels of ``sel``."""
+def _trial(sel: np.ndarray, n_frames: int = 30, seed: int = 0) -> TrialData:
+    """Build a trial with random data at the selected pixels of sel.
+
+    Parameters
+    ----------
+    sel : np.ndarray
+        Boolean mask of the selected pixels, (rows, cols).
+    n_frames : int
+        Number of frames.
+    seed : int
+        Seed of the random generator.
+
+    Returns
+    -------
+    TrialData
+        The trial, with random data at the selected pixels.
+    """
     rng = np.random.default_rng(seed)
     cols, rows = np.nonzero(sel.T)
     rc = np.stack([rows, cols], 1)
@@ -515,7 +529,7 @@ def _trial(sel, n_frames=30, seed=0):
     )
 
 
-def test_plan_groups_container_and_solver_share_one_type(tmp_path):
+def test_plan_groups_container_and_solver_share_one_type(tmp_path: Path) -> None:
     """A plan group's subproblem equals the container's: the solver's type."""
     shape = (20, 24)
     rows, cols = np.array([5, 6, 14]), np.array([5, 8, 17])
@@ -541,16 +555,17 @@ def test_plan_groups_container_and_solver_share_one_type(tmp_path):
         for got in (container.subproblem(k), read_subproblem(path, k)):
             assert isinstance(got, Subproblem)
             for name in ("y", "finv", "sel", "sources_rc", "pixels"):
-                np.testing.assert_array_equal(
-                    getattr(got, name), getattr(sub, name)
-                )
+                np.testing.assert_array_equal(getattr(got, name), getattr(sub, name))
             np.testing.assert_array_equal(got.sources, sub.sources)
             assert (got.row0, got.col0) == (sub.row0, sub.col0)
 
 
-def test_loader_warp():
-    """A shift reaches the loader as a RigidShift, an affine map as a
-    function of zero-based coordinates; an unaligned trial raises."""
+def test_loader_warp() -> None:
+    """A shift reaches the loader as a RigidShift.
+
+    An affine map reaches it as a
+    function of zero-based coordinates; an unaligned trial raises.
+    """
     warp = TrialWarp.from_shifts(np.array([[1.5, -2.0], [np.nan, np.nan]]))
     w = loader_warp(warp, 0)
     assert w == RigidShift(1.5, -2.0)

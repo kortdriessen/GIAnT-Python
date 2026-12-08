@@ -1,38 +1,39 @@
 # Contributing
 
-### Development setup
+We welcome contributions! We have documented our development practices and guidelines at (Software Practices) [https://docs.allenneuraldynamics.org/en/latest/policies_practices/software_practices.html].
 
-From the repository root, install the package and development tools with pip 25.1 or later:
+In general, we use uv, pytest, ruff, and interrogate for out local development.
 
+### Installation
+
+To install the dependencies needed for local development:
 ```bash
-pip install -e . --group dev
+uv sync --group dev
 ```
 
-Alternatively, use `uv sync`. Interactive ROI work also requires tkinter in the Python installation.
+To install the dependencies to build the documentation locally:
+```bash
+uv sync --group docs
+```
 
-### Code quality
+### Linters and testing
 
-Use the following tools to check documentation and maintain code style.
+- Please test your changes using the **pytest** library, which will run the tests and log a coverage report:
+
+```bash
+uv run pytest .
+```
 
 - Use **interrogate** to check that modules, methods, etc. have been documented thoroughly:
 
 ```bash
-interrogate .
+uv run interrogate .
 ```
 
-- Use **flake8** to check that code is up to standards (no unused imports, etc.):
+- Use **ruff** to check that code is up to standards and auto-format:
 ```bash
-flake8 .
-```
-
-- Use **black** to automatically format the code into PEP standards:
-```bash
-black .
-```
-
-- Use **isort** to automatically sort import statements:
-```bash
-isort .
+uv run ruff check --fix
+uv run ruff format
 ```
 
 ### Pull requests
@@ -44,13 +45,14 @@ For internal members, please create a branch. For external members, please fork 
 
 where scope (optional) describes the packages affected by the code changes and type (mandatory) is one of:
 
-- **build**: Changes that affect build tools or external dependencies (example scopes: pyproject.toml, setup.py)
+- **build**: Changes that affect build tools or external dependencies (example scopes: pyproject.toml)
 - **ci**: Changes to our CI configuration files and scripts (examples: .github/workflows/ci.yml)
 - **docs**: Documentation only changes
 - **feat**: A new feature
 - **fix**: A bugfix
 - **perf**: A code change that improves performance
 - **refactor**: A code change that neither fixes a bug nor adds a feature
+- **test**: Adding missing tests or correcting existing tests
 
 ### Semantic Release
 
@@ -63,55 +65,13 @@ The table below, from [semantic release](https://github.com/semantic-release/sem
 | `perf(pencil): remove graphiteWidth option`<br><br>`BREAKING CHANGE: The graphiteWidth option has been removed.`<br>`The default graphite width of 10mm is always used for performance reasons.` | ~~Major~~ Breaking Release <br /> (Note that the `BREAKING CHANGE: ` token must be in the footer of the commit and need to be all caps as shown) |
 
 ### Documentation
-
-The maintained Sphinx pages include a curated public API reference; do not regenerate them with `sphinx-apidoc`.
-Build the documentation and treat warnings as errors:
-
+To generate the rst files source files for documentation, run
 ```bash
-sphinx-build -b html -n -W --keep-going docs/source/ docs/build/html
+uv run sphinx-apidoc -o docs/source/ src
 ```
-
-External API links use Python, NumPy, and h5py inventories downloaded by Sphinx; a clean build requires network access to those documentation sites.
-
-Keep the README focused on running BandSILo. Put option and staging details in [API and data conventions](docs/source/migration.rst), scientific details in [trace estimation](docs/source/traces.rst), schemas in [file formats](docs/source/file_formats.rst), and ownership decisions in [architecture](docs/source/architecture.rst).
-
-### Read the Docs Deployment
-Note: Private repositories require **Read the Docs for Business** account. The following instructions are for a public repo.
-
-The following are required to import and build documentations on *Read the Docs*:
-- A *Read the Docs* user account connected to Github. See [here](https://docs.readthedocs.com/platform/stable/guides/connecting-git-account.html) for more details.
-- *Read the Docs* needs elevated permissions to perform certain operations that ensure that the workflow is as smooth as possible, like installing webhooks. If you are not the owner of the repo, you may have to request elevated permissions from the owner/admin.
-- A **.readthedocs.yaml** file in the root directory of the repo. Here is a basic template:
-```yaml
-# Read the Docs configuration file
-# See https://docs.readthedocs.io/en/stable/config-file/v2.html for details
-
-# Required
-version: 2
-
-# Set the OS, Python version, and other tools you might need
-build:
-  os: ubuntu-24.04
-  tools:
-    python: "3.13"
-
-# Path to a Sphinx configuration file.
-sphinx:
-  configuration: docs/source/conf.py
-
-# Declare the Python requirements required to build your documentation
-python:
-  install:
-    - method: pip
-      path: .
-      extra_requirements:
-        - dev
+Then to create the documentation HTML files, run
+```bash
+uv run sphinx-build -b html docs/source/ docs/build/html
 ```
+More info on sphinx installation can be found [here](https://www.sphinx-doc.org/en/master/usage/installation.html).
 
-Here are the steps for building docs in *Read the Docs*. See [here](https://docs.readthedocs.com/platform/stable/intro/add-project.html) for detailed instructions:
-- From *Read the Docs* dashboard, click on **Add project**.
-- For automatic configuration, select **Configure automatically** and type the name of the repo. A repo with public visibility should appear as you type.
-- Follow the subsequent steps.
-- For manual configuration, select **Configure manually** and follow the subsequent steps
-
-Once a project is created successfully, you will be able to configure/modify the project's settings; such as **Default version**, **Default branch** etc.

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Tuple
-
 import numpy as np
 import pandas as pd
+from numpy.typing import DTypeLike
 from scipy.interpolate import CubicSpline
 
 try:
@@ -15,13 +14,29 @@ except ImportError:
 
 
 def _collect_interp_columns(
-    cols, s_c, s_r, sel_idxs_by_col_all, sel_rows, r0, r1
-):
+    cols: np.ndarray,
+    s_c: np.ndarray,
+    s_r: np.ndarray,
+    sel_idxs_by_col_all: dict[int, np.ndarray],
+    sel_rows: np.ndarray,
+    r0: int,
+    r1: int,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], list[tuple[np.ndarray, int]]]:
     """Group a motion bin's reference pixels by column for interpolation.
 
-    Columns with a single reference pixel become ``single_points`` (copied
-    verbatim); columns with several become sorted ``(rows, source-index)``
+    Columns with a single reference pixel become single_points (copied
+    verbatim); columns with several become sorted (rows, source-index)
     entries for linear interpolation.
+
+    Returns
+    -------
+    rows_by_col : dict[int, np.ndarray]
+        For each multi-point column, its reference rows sorted ascending.
+    idxs_by_col : dict[int, np.ndarray]
+        For each multi-point column, the source indices matching rows_by_col.
+    single_points : list[tuple[np.ndarray, int]]
+        For each single-reference-pixel column, the selected-pixel indices at that
+        row paired with the source index of the reference pixel.
     """
     rows_by_col = {}
     idxs_by_col = {}
@@ -46,18 +61,18 @@ def _collect_interp_columns(
 
 
 # Preserve scientific parity with the reference interpolation branches.
-def _interp_columns(  # noqa: C901
-    out,
-    rows_by_col,
-    idxs_by_col,
-    sel_idxs_by_col_all,
-    sel_rows,
-    data,
-    frames,
-    dtype,
-    method="linear",
-    spline_weight_cache=None,
-):
+def _interp_columns(
+    out: np.ndarray,
+    rows_by_col: dict[int, np.ndarray],
+    idxs_by_col: dict[int, np.ndarray],
+    sel_idxs_by_col_all: dict[int, np.ndarray],
+    sel_rows: np.ndarray,
+    data: np.ndarray,
+    frames: np.ndarray,
+    dtype: DTypeLike,
+    method: str = "linear",
+    spline_weight_cache: dict[tuple, np.ndarray] | None = None,
+) -> None:
     """Interpolate each multi-point column onto its selected pixels.
 
     Selected rows that coincide with a reference row are copied exactly; those
@@ -67,12 +82,14 @@ def _interp_columns(  # noqa: C901
     to all complete frames in one matrix multiplication. Linear interpolation
     is retained for columns with fewer than three samples and frames containing
     missing source values.
+
+    Raises
+    ------
+    ValueError
+        If `method` is neither "linear" nor "cubic".
     """
     if method not in {"linear", "cubic"}:
-        raise ValueError(
-            "interpolation method must be 'linear' or 'cubic', "
-            f"got {method!r}"
-        )
+        raise ValueError(f"interpolation method must be 'linear' or 'cubic', got {method!r}")
     for c_int, rows in rows_by_col.items():
         col_sel_pix_idxs = sel_idxs_by_col_all[c_int]
         target_rows = sel_rows[col_sel_pix_idxs]
@@ -86,9 +103,7 @@ def _interp_columns(  # noqa: C901
         if np.any(exact):
             exact_rows = np.flatnonzero(exact)
             exact_src = src_idx[pos[exact]]
-            out[np.ix_(col_sel_pix_idxs[exact_rows], frames)] = data[
-                exact_src
-            ][:, frames]
+            out[np.ix_(col_sel_pix_idxs[exact_rows], frames)] = data[exact_src][:, frames]
 
         lo = pos - 1
         hi = pos
@@ -114,10 +129,7 @@ def _interp_columns(  # noqa: C901
         hi_v = hi_v[nonzero]
         row_lo = row_lo[nonzero]
         row_hi = row_hi[nonzero]
-        alpha = (
-            (target_rows[interp_rows].astype(dtype) - row_lo)
-            / (row_hi - row_lo)
-        )[:, None]
+        alpha = ((target_rows[interp_rows].astype(dtype) - row_lo) / (row_hi - row_lo))[:, None]
 
         target_indices = col_sel_pix_idxs[interp_rows]
         linear_frame_mask = np.ones(frames.size, dtype=bool)
@@ -127,9 +139,7 @@ def _interp_columns(  # noqa: C901
             complete_frames = np.all(np.isfinite(source_values), axis=0)
             if np.any(complete_frames):
                 source_rows = rows.astype(dtype, copy=False)
-                target_interp_rows = target_rows[interp_rows].astype(
-                    dtype, copy=False
-                )
+                target_interp_rows = target_rows[interp_rows].astype(dtype, copy=False)
                 origin = source_rows[0]
                 cache_key = (
                     tuple(source_rows - origin),
@@ -137,9 +147,7 @@ def _interp_columns(  # noqa: C901
                     np.dtype(dtype).str,
                 )
                 spline_weights = (
-                    spline_weight_cache.get(cache_key)
-                    if spline_weight_cache is not None
-                    else None
+                    spline_weight_cache.get(cache_key) if spline_weight_cache is not None else None
                 )
                 if spline_weights is None:
                     spline_weights = CubicSpline(
@@ -151,12 +159,8 @@ def _interp_columns(  # noqa: C901
                     )(target_interp_rows).astype(dtype, copy=False)
                     if spline_weight_cache is not None:
                         spline_weight_cache[cache_key] = spline_weights
-                cubic_values = (
-                    spline_weights @ source_values[:, complete_frames]
-                )
-                out[np.ix_(target_indices, frames[complete_frames])] = (
-                    cubic_values
-                )
+                cubic_values = spline_weights @ source_values[:, complete_frames]
+                out[np.ix_(target_indices, frames[complete_frames])] = cubic_values
                 linear_frame_mask = ~complete_frames
 
         if not np.any(linear_frame_mask):
@@ -177,9 +181,9 @@ def build_interp_data(
     mot_inds_yx: np.ndarray,
     height: int = 800,
     width: int = 1280,
-    dtype=np.float32,
+    dtype: DTypeLike = np.float32,
     method: str = "cubic",
-) -> Tuple[np.ndarray, Tuple[int, int], Tuple[int, int]]:
+) -> tuple[np.ndarray, tuple[int, int], tuple[int, int]]:
     """Interpolate reference-pixel traces onto the selected-pixel grid.
 
     For each kept motion bin, the reference pixels (shifted by the bin's
@@ -194,17 +198,17 @@ def build_interp_data(
     ref_r, ref_c : ndarray
         Reference-pixel row/column indices for this plane.
     sel_pixels_2d : ndarray of shape (n_sel, 2)
-        Selected-pixel ``[row, col]`` coordinates for this plane.
+        Selected-pixel [row, col] coordinates for this plane.
     unique_motion_to_keep_yx : ndarray of shape (n_yx_bins, 2)
         Kept 2-D motion vectors.
     mot_inds_yx : ndarray of shape (n_frames,)
-        Per-frame motion-bin index (``-1`` for dropped frames).
+        Per-frame motion-bin index (-1 for dropped frames).
     height, width : int
         Sensor row/column extents used to window valid shifts.
     dtype : numpy dtype
         Working/output dtype.
     method : {"linear", "cubic"}
-        Interpolation along each column (default ``"cubic"``). Cubic mode uses
+        Interpolation along each column (default "cubic"). Cubic mode uses
         a natural spline with precomputed geometry weights and falls back to
         linear for columns with fewer than three samples or frames with missing
         samples.
@@ -214,18 +218,20 @@ def build_interp_data(
     out : ndarray of shape (n_sel, n_frames)
         Interpolated background estimate (NaN where unsampled).
     row_bounds : tuple of int
-        ``(r0, r1)`` inclusive row window.
+        (r0, r1) inclusive row window.
     col_bounds : tuple of int
-        ``(c0, c1)`` inclusive column window.
+        (c0, c1) inclusive column window.
+
+    Raises
+    ------
+    ValueError
+        If `method` is neither "linear" nor "cubic".
     """
     ref_r = np.asarray(ref_r, dtype=np.int32)
     ref_c = np.asarray(ref_c, dtype=np.int32)
     data = np.asarray(data, dtype=dtype)
     if method not in {"linear", "cubic"}:
-        raise ValueError(
-            "interpolation method must be 'linear' or 'cubic', "
-            f"got {method!r}"
-        )
+        raise ValueError(f"interpolation method must be 'linear' or 'cubic', got {method!r}")
 
     r0 = int(max(0, ref_r.min()) + unique_motion_to_keep_yx[:, 0].min())
     r1 = int(min(height, ref_r.max()) + unique_motion_to_keep_yx[:, 0].max())
@@ -237,13 +243,10 @@ def build_interp_data(
     sel_cols = sel_pixels_2d[:, 1]
     sel_rows = sel_pixels_2d[:, 0]
     unique_sel_cols = np.unique(sel_cols)
-    sel_idxs_by_col_all = {
-        int(c): np.flatnonzero(sel_cols == c) for c in unique_sel_cols
-    }
+    sel_idxs_by_col_all = {int(c): np.flatnonzero(sel_cols == c) for c in unique_sel_cols}
 
     frames_by_motion = [
-        np.flatnonzero(mot_inds_yx == idx)
-        for idx in range(len(unique_motion_to_keep_yx))
+        np.flatnonzero(mot_inds_yx == idx) for idx in range(len(unique_motion_to_keep_yx))
     ]
     spline_weight_cache = {} if method == "cubic" else None
 
@@ -293,14 +296,12 @@ def baseline_window_frames(align_hz: float, baseline_window_s: float) -> int:
     Returns
     -------
     int
-        ``int(align_hz * baseline_window_s)``.
+        int(align_hz * baseline_window_s).
     """
     return int(align_hz * baseline_window_s)
 
 
-def compute_rolling_baseline(
-    interp_data: np.ndarray, baseline_window: int
-) -> np.ndarray:
+def compute_rolling_baseline(interp_data: np.ndarray, baseline_window: int) -> np.ndarray:
     """Compute a NaN-aware rolling-median baseline of the interpolated data.
 
     Each frame's baseline is the median of its centered window, ignoring NaNs,
@@ -311,8 +312,8 @@ def compute_rolling_baseline(
 
     The heavy lifting uses :func:`bottleneck.move_median` (a C sliding-window
     median whose cost is close to the moving mean) when available, falling back
-    to pandas' skip-list rolling median otherwise. ``bottleneck`` computes a
-    *trailing* window, so the data is right-padded with NaNs by ``window // 2``
+    to pandas' skip-list rolling median otherwise. bottleneck computes a
+    *trailing* window, so the data is right-padded with NaNs by window // 2
     and the result is sliced back to center each window on its frame.
 
     Parameters
@@ -353,7 +354,8 @@ def compute_rolling_baseline(
     # Fallback (no bottleneck): pandas rolls along the row axis, so transpose
     # to (n_frames, n_sel), roll each column, and transpose back.
     background = (
-        pd.DataFrame(interp_data.T)
+        pd
+        .DataFrame(interp_data.T)
         .rolling(window=window, center=True, min_periods=1)
         .median()
         .to_numpy()
@@ -378,7 +380,7 @@ def assemble_background(
     """Map the selected-pixel background back onto superpixels per motion bin.
 
     For each kept motion bin and its frames, each superpixel's motion-shifted
-    reference pixel is looked up in ``sel_pix_idxs`` and its background trace
+    reference pixel is looked up in sel_pix_idxs and its background trace
     is copied onto that superpixel.
 
     Parameters
@@ -388,7 +390,7 @@ def assemble_background(
     unique_motion_to_keep_yx : ndarray of shape (n_yx_bins, 2)
         Kept 2-D motion vectors.
     mot_inds_yx : ndarray of shape (n_frames,)
-        Per-frame motion-bin index (``-1`` for dropped frames).
+        Per-frame motion-bin index (-1 for dropped frames).
     sel_pix_idxs : ndarray of int
         Sorted flat selected-pixel indices.
     ref_d, ref_r, ref_c : ndarray
@@ -418,17 +420,13 @@ def assemble_background(
 
         bg_idxs = np.searchsorted(sel_pix_idxs, shifted_indices)
         idxs_mask = bg_idxs < sel_pix_idxs.size
-        idxs_mask[idxs_mask] &= (
-            sel_pix_idxs[bg_idxs[idxs_mask]] == shifted_indices[idxs_mask]
-        )
+        idxs_mask[idxs_mask] &= sel_pix_idxs[bg_idxs[idxs_mask]] == shifted_indices[idxs_mask]
 
         if np.any(idxs_mask):
             valid_rows = np.flatnonzero(idxs_mask)
-            background[np.ix_(valid_rows, motion_frames)] = (
-                interp_data_background[
-                    np.ix_(bg_idxs[valid_rows], motion_frames)
-                ]
-            )
+            background[np.ix_(valid_rows, motion_frames)] = interp_data_background[
+                np.ix_(bg_idxs[valid_rows], motion_frames)
+            ]
 
     return background
 
@@ -438,10 +436,10 @@ def fit_noise_variance_model(
     background: np.ndarray,
     v_im: np.ndarray,
     vif: float = 1.38,
-) -> Tuple[np.ndarray, float, float]:
+) -> tuple[np.ndarray, float, float]:
     """Calibrate an affine noise-variance model and return per-sample std.
 
-    Fits ``Var ~= Vk * (background * vIM) + Vb`` from the brightest pixels over
+    Fits Var ~= Vk * (background * vIM) + Vb from the brightest pixels over
     the first valid frames, then returns the predicted standard deviation for
     every sample.
 
@@ -452,7 +450,7 @@ def fit_noise_variance_model(
     background : ndarray of shape (n_superpixels, n_frames)
         Per-superpixel background estimate.
     v_im : ndarray of shape (n_superpixels, n_frames)
-        Inverse count image (``1 / lowResDataCt``).
+        Inverse count image (1 / lowResDataCt).
     vif : float
         Variance inflation factor.
 
@@ -465,18 +463,14 @@ def fit_noise_variance_model(
     v_b : float
         Fitted additive variance floor.
     """
-    first_valid_frames = np.flatnonzero(
-        np.any(~np.isnan(background[:, :1000]), axis=0)
-    )
+    first_valid_frames = np.flatnonzero(np.any(~np.isnan(background[:, :1000]), axis=0))
     var_im = np.nanvar(low_res_data_norm[:, first_valid_frames], axis=1)
     v_b = np.nanpercentile(var_im, 5) * vif
-    var_pred = np.nanmean(
-        background[:, first_valid_frames], axis=1
-    ) * np.nanmean(v_im[:, first_valid_frames], axis=1)
-    sel_bright = var_pred > np.nanpercentile(var_pred, 90)
-    v_k = np.nanpercentile(
-        (var_im[sel_bright] - (v_b / vif)) / var_pred[sel_bright], 10
+    var_pred = np.nanmean(background[:, first_valid_frames], axis=1) * np.nanmean(
+        v_im[:, first_valid_frames], axis=1
     )
+    sel_bright = var_pred > np.nanpercentile(var_pred, 90)
+    v_k = np.nanpercentile((var_im[sel_bright] - (v_b / vif)) / var_pred[sel_bright], 10)
     data_std = np.sqrt(np.clip(v_k * background * v_im, 0, None) + v_b)
     return data_std, v_k, v_b
 
@@ -500,6 +494,6 @@ def compute_residual(
     Returns
     -------
     ndarray
-        ``(low_res_data_norm - background) / data_std``.
+        (low_res_data_norm - background) / data_std.
     """
     return (low_res_data_norm - background) / data_std

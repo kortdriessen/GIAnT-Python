@@ -14,10 +14,10 @@ class TrialTraceResult(NamedTuple):
     Reference offsets and online shifts are (row, column, z) arrays, each
     with one value per frame. Only output assembly negates reference offsets
     into saved MATLAB displacement. Skipped trials have zero frames.
-    ``d_f`` is the LS result in production; ``d_f_denoised`` and ``events``
-    contain separate convolution outputs. ``f_residual`` is the source
-    backprojection of ``data - background - x @ d_f``, added with ``f0_ls`` to
-    ``d_f`` before the final F0 estimate. Optional defaults permit legacy
+    d_f is the LS result in production; d_f_denoised and events
+    contain separate convolution outputs. f_residual is the source
+    backprojection of data - background - x @ d_f, added with f0_ls to
+    d_f before the final F0 estimate. Optional defaults permit legacy
     eight-argument construction, but the record now has eleven fields.
     """
 

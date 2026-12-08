@@ -1,5 +1,9 @@
-"""Tests of the readout's quality columns and default image
-(:mod:`giant_python.spine.qc`)."""
+"""Tests of the readout's quality columns and default image.
+
+The module under test is :mod:`giant_python.spine.qc`.
+"""
+
+from collections.abc import Sequence
 
 import numpy as np
 import pytest
@@ -17,14 +21,21 @@ from giant_python.spine.trends import shared_mode, step_at
 from . import synthetic as syn
 
 
-def _shift_field(shifts, bump=None):
-    """A displacement field per trial: the shifts everywhere, plus
-    ``bump`` = (trial, row, col, amplitude): a Gaussian bump (sigma 2 px)
-    of extra row displacement."""
+def _shift_field(
+    shifts: Sequence[Sequence[float]], bump: tuple[int, int, int, float] | None = None
+) -> TrialMap:
+    """Build a displacement field per trial: the shifts everywhere, plus a bump.
+
+    bump = (trial, row, col, amplitude): a Gaussian bump (sigma 2 px) of
+    extra row displacement.
+
+    Returns
+    -------
+    TrialMap
+        Identity affines with the per-trial displacement fields.
+    """
     T = len(shifts)
-    disp = np.broadcast_to(
-        np.asarray(shifts, float)[:, :, None, None], (T, 2, syn.H, syn.W)
-    ).copy()
+    disp = np.broadcast_to(np.asarray(shifts, float)[:, :, None, None], (T, 2, syn.H, syn.W)).copy()
     if bump is not None:
         t, r0, c0, a = bump
         rr, cc = np.mgrid[0 : syn.H, 0 : syn.W]
@@ -34,29 +45,30 @@ def _shift_field(shifts, bump=None):
     return TrialMap(eye, disp)
 
 
-def test_primary_and_structural_images():
-    """The default image is f0_gain, then f0_net, then the run's own F0
-    and the mean of the activity channel; the structural image is the
-    first mean image of another channel."""
+def test_primary_and_structural_images() -> None:
+    """The default image and the structural image are chosen in order.
+
+    The default image is f0_gain, then f0_net, then the run's own F0 and the
+    mean of the activity channel; the structural image is the first mean image
+    of another channel.
+    """
     names = ["mean_ch1", "mean_ch2", "f0_net", "f0_gain", "f0_silo_ch1"]
     assert primary_image(names, 1) == "f0_gain"
     assert primary_image(names[:3], 1) == "f0_net"
-    assert primary_image(["mean_ch1", "mean_ch2", "f0_silo_ch2"], 2) == (
-        "f0_silo_ch2"
-    )
+    assert primary_image(["mean_ch1", "mean_ch2", "f0_silo_ch2"], 2) == ("f0_silo_ch2")
     assert primary_image(["mean_ch1", "mean_ch2"], 2) == "mean_ch2"
     assert primary_image(["f0_silo_ch1"], 2) is None
     assert structural_image(names, 1) == "mean_ch2"
     assert structural_image(names, 2) == "mean_ch1"
-    assert structural_image(["mean_ch3", "mean_ch2", "mean_ch1"], 1) == (
-        "mean_ch2"
-    )
+    assert structural_image(["mean_ch3", "mean_ch2", "mean_ch1"], 1) == ("mean_ch2")
     assert structural_image(["mean_ch1", "f0_net"], 1) is None
 
 
-def test_window_motion_is_zero_for_shifts_and_finds_a_local_warp():
-    """Shifts move every window alike (0); a local warp in one trial moves
-    the window it covers and hardly the others."""
+def test_window_motion_is_zero_for_shifts_and_finds_a_local_warp() -> None:
+    """Shifts move every window alike (0).
+
+    A local warp in one trial moves the window it covers and hardly the others.
+    """
     rs = sources_roiset(syn.footprints())
     valid = np.ones((syn.H, syn.W), bool)
     trials = np.arange(syn.N_TRIALS)
@@ -76,9 +88,11 @@ def test_window_motion_is_zero_for_shifts_and_finds_a_local_warp():
     assert m[0] == pytest.approx(np.std([0, 0, a, 0], ddof=1), rel=0.05)
 
 
-def test_window_motion_of_affine_maps_ignores_the_index_base():
-    """A rotation moves windows away from the centre; the index base only
-    moves the translation, which the column removes."""
+def test_window_motion_of_affine_maps_ignores_the_index_base() -> None:
+    """A rotation moves windows away from the centre.
+
+    The index base only moves the translation, which the column removes.
+    """
     rs = sources_roiset(syn.footprints())
     valid = np.ones((syn.H, syn.W), bool)
     T = 3
@@ -95,7 +109,7 @@ def test_window_motion_of_affine_maps_ignores_the_index_base():
     np.testing.assert_allclose(m, m1, atol=1e-9)
 
 
-def test_window_motion_without_trials_or_pixels_is_nan():
+def test_window_motion_without_trials_or_pixels_is_nan() -> None:
     """Fewer than two aligned trials, or no valid pixel, give NaN."""
     rs = sources_roiset(syn.footprints())
     valid = np.ones((syn.H, syn.W), bool)
@@ -110,9 +124,12 @@ def test_window_motion_without_trials_or_pixels_is_nan():
     np.testing.assert_allclose(m, 0, atol=1e-12)
 
 
-def test_structural_change_is_the_step_beyond_the_trend_at_the_split():
-    """The structural channel's change at given splits: its own shared
-    trend removed, the mean after minus the mean before."""
+def test_structural_change_is_the_step_beyond_the_trend_at_the_split() -> None:
+    """The structural channel's change at given splits.
+
+    With its own shared trend removed, it is the mean after minus the mean
+    before.
+    """
     rng = np.random.default_rng(5)
     T, n = 12, 20
     # a shared drift orthogonal to the planted step
@@ -139,9 +156,11 @@ def test_structural_change_is_the_step_beyond_the_trend_at_the_split():
     assert np.isnan(structural_change(L[:2], ok, np.ones(n, int))).all()
 
 
-def test_structural_change_centres_a_subset_of_trials():
-    """Over a subset of the trials the series are not centred; an offset
-    per source must not take the place of the shared trend."""
+def test_structural_change_centres_a_subset_of_trials() -> None:
+    """Over a subset of the trials the series are not centred.
+
+    An offset per source must not take the place of the shared trend.
+    """
     rng = np.random.default_rng(8)
     T, n = 12, 20
     step = (np.arange(T) >= 6) - 0.5

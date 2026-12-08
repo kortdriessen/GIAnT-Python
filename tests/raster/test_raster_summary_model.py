@@ -1,8 +1,12 @@
-"""``ExperimentSummary.from_h5`` / ``to_h5`` on raster SILo's experiment
-summary (column-major, GIAnT-MATLAB's layout) and on BandSILo's schema."""
+"""ExperimentSummary.from_h5 / to_h5 on raster SILo's and BandSILo's summaries.
+
+Raster SILo's experiment summary is column-major (GIAnT-MATLAB's layout);
+BandSILo's schema is also covered.
+"""
 
 import dataclasses
 import json
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -27,10 +31,10 @@ from giant_python.models.params import SiloParams
 from giant_python.pipeline.silo_spots import _write as write_spots
 
 from .test_raster_summary import (  # noqa: F401  (fixture)
-    C,
     FRAMES,
-    H,
     N_TRIALS,
+    C,
+    H,
     W,
     alignment,
     make_plan,
@@ -41,8 +45,14 @@ from .test_raster_summary import (  # noqa: F401  (fixture)
 TOTAL = sum(FRAMES.values())
 
 
-def _children(a, b, where):
-    """Pairs of the members of two containers (dataclass, dict, list)."""
+def _children(a: object, b: object, where: str) -> list[tuple[object, object, str]]:
+    """Pairs of the members of two containers (dataclass, dict, list).
+
+    Returns
+    -------
+    list[tuple[object, object, str]]
+        One (member of a, member of b, location) triple per member.
+    """
     if dataclasses.is_dataclass(a):
         assert type(a) is type(b), where
         return [
@@ -57,7 +67,7 @@ def _children(a, b, where):
     return [(x, y, f"{where}[{i}]") for i, (x, y) in enumerate(zip(a, b))]
 
 
-def _equal(a, b, where="summary"):
+def _equal(a: object, b: object, where: str = "summary") -> None:
     """Two models hold the same values (NaN equal to NaN)."""
     if dataclasses.is_dataclass(a) or isinstance(a, (dict, list, tuple)):
         for x, y, w in _children(a, b, where):
@@ -75,10 +85,13 @@ def _equal(a, b, where="summary"):
             assert np.array_equal(x, y), where
 
 
-def test_from_h5_reads_a_raster_summary(written):  # noqa: F811
-    """A raster summary loads with the dimension order of the README, its
-    values, its kinetics and rejected sources, and no offlineZshifts."""
-    exp, _, result = written
+def test_from_h5_reads_a_raster_summary(written: tuple[Path, Path, PathResult]) -> None:  # noqa: F811
+    """A raster summary loads with the dimension order of the README.
+
+    It loads with its values, its kinetics and rejected sources, and no
+    offlineZshifts.
+    """
+    exp, _, _result = written
     s = ExperimentSummary.from_h5(exp)
     raw = load_struct_h5(exp)["Path1"]
     assert [p.path_index for p in s.paths] == [0]  # Path2 was None
@@ -88,19 +101,13 @@ def test_from_h5_reads_a_raster_summary(written):  # noqa: F811
     assert src.profile.shape == (1, H, W)
     assert src.df_ls.shape == src.events.shape == (C, TOTAL)
     np.testing.assert_array_equal(src.f0, raw["sources"]["temporal"]["F0"][1])
-    np.testing.assert_array_equal(
-        [x.snr for x in p.sources], [1.5, np.nan, 6.0]
-    )
-    np.testing.assert_array_equal(
-        [x.kinetic_score for x in p.sources], [0.9, np.nan, 0.5]
-    )
+    np.testing.assert_array_equal([x.snr for x in p.sources], [1.5, np.nan, 6.0])
+    np.testing.assert_array_equal([x.kinetic_score for x in p.sources], [0.9, np.nan, 0.5])
     assert [x.kinetic_n_events for x in p.sources] == [10, 2, 6]
     assert all(x.spot_id is None for x in p.sources)
     assert p.frame_info.offlineZshifts is None
     assert p.frame_info.offlineXshifts.shape == (TOTAL, 1)
-    np.testing.assert_array_equal(
-        p.frame_info.trial_alignment_affine[2], [[1, 0, 1], [0, 1, -2]]
-    )
+    np.testing.assert_array_equal(p.frame_info.trial_alignment_affine[2], [[1, 0, 1], [0, 1, -2]])
     assert p.frame_info.trial_alignment_displacement is None
     np.testing.assert_array_equal(p.rejected["seed_coords"], [[0, 4, 5]])
     assert p.rejected["kinetic_score"].shape == (1, 1)
@@ -121,14 +128,22 @@ def test_from_h5_reads_a_raster_summary(written):  # noqa: F811
     assert s.attrs == {}
 
 
-def test_paths_without_sources_rois_or_depth(tmp_path):
-    """A path whose sources were all removed, without annotations and an
-    unknown depth, beside one with sources (in Path2)."""
+def test_paths_without_sources_rois_or_depth(tmp_path: Path) -> None:
+    """A path whose sources were all removed, without annotations and an unknown depth.
+
+    It sits beside one with sources (in Path2).
+    """
     plan = make_plan()
     n_px = plan.n_pixels
 
-    def result(keep):
-        """One path of the plan, with the kinetics' keep."""
+    def result(keep: list[bool]) -> PathResult:
+        """One path of the plan, with the kinetics' keep.
+
+        Returns
+        -------
+        PathResult
+            The path's result, with a kinetics test whose keep is keep.
+        """
         r = PathResult(
             plan=plan,
             trials=[None, outcome(1, n_px), outcome(2, n_px)],
@@ -174,9 +189,12 @@ def test_paths_without_sources_rois_or_depth(tmp_path):
     _equal(back.paths[1], some)
 
 
-def _annotated(exp):
-    """The written summary with a spot annotation, a baseline image, a
-    displacement field and root attributes, as raster SILo writes them."""
+def _annotated(exp: Path) -> None:
+    """Add raster extras to the written summary, as raster SILo writes them.
+
+    The extras are a spot annotation, a baseline image, a displacement field
+    and root attributes.
+    """
     lab = np.array([0, 1, 0])  # sources 1 and 3 form a spot
     out = [
         sp.SpotResult(
@@ -206,9 +224,12 @@ def _annotated(exp):
         f.attrs["network_baseline"] = json.dumps({"path1_trial0002": {}})
 
 
-def test_spot_annotation_and_raster_extras(written):  # noqa: F811
-    """The spot annotation with its attributes, each source's spot, the
-    baseline image, the displacement field and the root attributes."""
+def test_spot_annotation_and_raster_extras(written: tuple[Path, Path, PathResult]) -> None:  # noqa: F811
+    """The spot annotation with its attributes, and the summary's raster extras.
+
+    These are each source's spot, the baseline image, the displacement field
+    and the root attributes.
+    """
     exp, _, _ = written
     _annotated(exp)
     s = ExperimentSummary.from_h5(exp)
@@ -233,10 +254,15 @@ def test_spot_annotation_and_raster_extras(written):  # noqa: F811
     assert json.loads(s.attrs["network_baseline"]) == {"path1_trial0002": {}}
 
 
-def test_raster_round_trip(written, tmp_path):  # noqa: F811
-    """A raster model written with to_h5 (BandSILo's row-major schema plus
-    the raster fields) reads back as the same model; to_h5 refuses to add
-    paths to the column-major file."""
+def test_raster_round_trip(
+    written: tuple[Path, Path, PathResult],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """A raster model written with to_h5 reads back as the same model.
+
+    to_h5 writes BandSILo's row-major schema plus the raster fields, and
+    refuses to add paths to the column-major file.
+    """
     exp, _, _ = written
     _annotated(exp)
     s = ExperimentSummary.from_h5(exp)
@@ -251,8 +277,14 @@ def test_raster_round_trip(written, tmp_path):  # noqa: F811
         s.to_h5(exp)
 
 
-def _band_summary():
-    """A BandSILo-like model: every band field, no raster field."""
+def _band_summary() -> ExperimentSummary:
+    """Build a BandSILo-like model: every band field, no raster field.
+
+    Returns
+    -------
+    ExperimentSummary
+        A summary of one path with two sources and random values.
+    """
     rng = np.random.default_rng(9)
     n, frames, ch = 2, 12, 2
     sources = [
@@ -325,23 +357,19 @@ BAND_DATASETS = {
 }
 
 
-def test_band_schema_unchanged(tmp_path):
-    """A BandSILo model writes exactly the band datasets (no raster field,
-    no root attribute) and reads back unchanged."""
+def test_band_schema_unchanged(tmp_path: Path) -> None:
+    """A BandSILo model writes exactly the band datasets and reads back unchanged.
+
+    It writes no raster field and no root attribute.
+    """
     s = _band_summary()
     out = tmp_path / "band.h5"
     s.to_h5(out)
     names = set()
     with h5py.File(out, "r") as f:
-        f.visititems(
-            lambda name, obj: (
-                names.add(name) if isinstance(obj, h5py.Dataset) else None
-            )
-        )
+        f.visititems(lambda name, obj: names.add(name) if isinstance(obj, h5py.Dataset) else None)
         assert dict(f.attrs) == {}
-        assert dict(f["Path1/user_rois"].attrs) == {
-            "annotation_enabled": False
-        }
+        assert dict(f["Path1/user_rois"].attrs) == {"annotation_enabled": False}
     assert names == BAND_DATASETS
     back = ExperimentSummary.from_h5(out)
     p = back.paths[0]
@@ -353,7 +381,7 @@ def test_band_schema_unchanged(tmp_path):
     np.testing.assert_array_equal(p.z_depths, [[12.5]])
 
 
-def test_partial_raster_scalars_are_refused(tmp_path):
+def test_partial_raster_scalars_are_refused(tmp_path: Path) -> None:
     """A raster field set for some sources only cannot be written."""
     s = _band_summary()
     s.paths[0].sources[0].kinetic_score = 0.5
@@ -361,7 +389,10 @@ def test_partial_raster_scalars_are_refused(tmp_path):
         s.to_h5(tmp_path / "x.h5")
 
 
-def test_raster_round_trip_without_snr(written, tmp_path):  # noqa: F811
+def test_raster_round_trip_without_snr(
+    written: tuple[Path, Path, PathResult],  # noqa: F811
+    tmp_path: Path,
+) -> None:
     """A raster file without SNR (no trial gave one) stays without it."""
     exp, _, _ = written
     with h5py.File(exp, "a") as f:
@@ -382,10 +413,11 @@ def test_raster_round_trip_without_snr(written, tmp_path):  # noqa: F811
         assert np.isnan(f["Path1/sources/temporal/SNR"][()]).all()
 
 
-def test_raster_path_without_frames(tmp_path):
-    """A raster path without frames (no trial loaded) has no global trace,
-    no sources and ROI masks without traces; it is written back and reads
-    the same."""
+def test_raster_path_without_frames(tmp_path: Path) -> None:
+    """A raster path without frames (no trial loaded) is written back and reads the same.
+
+    It has no global trace, no sources and ROI masks without traces.
+    """
     plan = make_plan()
     result = PathResult(
         plan=plan,
@@ -414,9 +446,11 @@ def test_raster_path_without_frames(tmp_path):
     _equal(ExperimentSummary.from_h5(out), s)
 
 
-def test_files_without_the_flag_are_refused(tmp_path):
-    """A nonempty file without /row_major reads as column-major: refused;
-    a new (empty) file is made row-major."""
+def test_files_without_the_flag_are_refused(tmp_path: Path) -> None:
+    """A nonempty file without /row_major reads as column-major: refused.
+
+    A new (empty) file is made row-major.
+    """
     old = tmp_path / "old.h5"
     with h5py.File(old, "w") as f:
         f["Path1/Z_depths"] = np.zeros((1, 1))
@@ -429,7 +463,7 @@ def test_files_without_the_flag_are_refused(tmp_path):
         assert int(np.asarray(f["row_major"][()]).ravel()[0]) == 1
 
 
-def test_partial_roi_traces_are_refused(tmp_path):
+def test_partial_roi_traces_are_refused(tmp_path: Path) -> None:
     """ROIs of which only some have a trace cannot be written."""
     from giant_python.models.experiment_summary import UserRoi
 

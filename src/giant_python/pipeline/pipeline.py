@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional
+from typing import Any
 
 from ..models.experiment_summary import ExperimentSummary
 from ..models.params import (
@@ -29,7 +29,7 @@ class Pipeline:
     Parameters
     ----------
     microscope : str
-        Acquisition type; only ``"slap2"`` band extraction is implemented.
+        Acquisition type; only "slap2" band extraction is implemented.
     params : BandSiloParams, dict or None
         Scientific settings only; defaults to band.
     execution : ExecutionOptions, dict or None
@@ -47,7 +47,7 @@ class Pipeline:
     summary : ExperimentSummary or None
         The extraction result (eager arrays, not a disk-backed proxy).
     trial_table_path : Path or None
-        Exact source filename, when known. Never inferred from ``savedr``.
+        Exact source filename, when known. Never inferred from savedr.
     """
 
     def __init__(
@@ -57,26 +57,26 @@ class Pipeline:
         *,
         execution: ExecutionInput = None,
         annotations: AnnotationInput = None,
-        scan_mode: Optional[str] = "band",
+        scan_mode: str | None = "band",
     ) -> None:
-        """Store session config; ``tt``/``summary`` start empty."""
+        """Store session config; tt/summary start empty."""
         self.microscope = microscope
         self.params = BandSiloParams() if params is None else params
         self.execution = execution
         self.annotations = annotations
         self.scan_mode = scan_mode
-        self.tt: Optional[TrialTable] = None
-        self.summary: Optional[ExperimentSummary] = None
-        self.trial_table_path: Optional[Path] = None
-        self.annotation_path: Optional[str] = None
+        self.tt: TrialTable | None = None
+        self.summary: ExperimentSummary | None = None
+        self.trial_table_path: Path | None = None
+        self.annotation_path: str | None = None
 
     @classmethod
     def from_trial_table(
         cls,
         path: TrialTableInput,
         microscope: str = "slap2",
-        **kwargs,
-    ) -> "Pipeline":
+        **kwargs: Any,  # noqa: ANN401
+    ) -> Pipeline:
         """Start a session from a trial-table path or loaded metadata.
 
         Parameters
@@ -85,14 +85,19 @@ class Pipeline:
             Exact filename or an already loaded table. A path is read once;
             in-memory inputs are not copied, serialized or reloaded.
         microscope : str
-            ``"slap2"``; other acquisition types are unsupported.
+            "slap2"; other acquisition types are unsupported.
         **kwargs
-            Forwarded to :class:`Pipeline` (e.g. ``params`` or ``execution``).
+            Forwarded to :class:`Pipeline` (e.g. params or execution).
 
         Returns
         -------
         Pipeline
-            A pipeline retaining ``tt`` and its known source filename.
+            A pipeline retaining tt and its known source filename.
+
+        Raises
+        ------
+        TypeError
+            If path is neither a path nor a :class:`TrialTable`.
         """
         if isinstance(path, TrialTable):
             table = path
@@ -106,13 +111,22 @@ class Pipeline:
             raise TypeError("Expected a trial-table path or TrialTable")
         pipeline = cls(microscope=microscope, **kwargs)
         pipeline.tt = table
-        pipeline.trial_table_path = (
-            Path(source_path) if source_path is not None else None
-        )
+        pipeline.trial_table_path = Path(source_path) if source_path is not None else None
         return pipeline
 
     def _require_trial_table(self) -> TrialTable:
-        """Return loaded metadata or explain how to initialize a session."""
+        """Return loaded metadata or explain how to initialize a session.
+
+        Returns
+        -------
+        TrialTable
+            The loaded trial table.
+
+        Raises
+        ------
+        ValueError
+            If no trial table is loaded.
+        """
         if self.tt is None:
             raise ValueError(
                 "No trial table is loaded; use Pipeline.from_trial_table() "
@@ -120,17 +134,17 @@ class Pipeline:
             )
         return self.tt
 
-    def annotate(self) -> "Pipeline":
+    def annotate(self) -> Pipeline:
         """Load or draw band ROIs, retaining the same trial-table object.
 
         Uses the public annotation service and enables ROI inclusion for a
-        subsequent ``extract()`` after success. Drawing is still subject to
+        subsequent extract() after success. Drawing is still subject to
         explicit/headless/automatic GUI policy. Caller options are not edited.
 
         Returns
         -------
         Pipeline
-            ``self`` (supports method chaining).
+            self (supports method chaining).
         """
         table = self._require_trial_table()
         self.annotation_path = annotate_rois(
@@ -141,19 +155,17 @@ class Pipeline:
             execution=self.execution,
             annotations=self.annotations,
         )
-        _, _, policy = resolve_band_options(
-            self.params, self.execution, self.annotations
-        )
+        _, _, policy = resolve_band_options(self.params, self.execution, self.annotations)
         self.annotations = replace(policy, enabled=True)
         return self
 
-    def extract(self) -> "Pipeline":
-        """Run source extraction, storing ``self.summary``.
+    def extract(self) -> Pipeline:
+        """Run source extraction, storing self.summary.
 
         Returns
         -------
         Pipeline
-            ``self`` (supports method chaining).
+            self (supports method chaining).
         """
         table = self._require_trial_table()
         self.summary = extract_sources(

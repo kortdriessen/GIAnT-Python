@@ -1,5 +1,7 @@
-"""Tests of the raster annotator: the session's canvas and statistics,
-the annotation file, and the server."""
+"""Tests of the raster annotator.
+
+The session's canvas and statistics, the annotation file, and the server.
+"""
 
 import json
 import shutil
@@ -7,7 +9,10 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from contextlib import contextmanager
+from http.client import HTTPMessage
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -41,15 +46,19 @@ SHIFTS = [(0, 0), (2, -3), (-1, 4), (3, 1), (0, -2), (-2, 0)]
 
 
 @pytest.fixture
-def session(tmp_path):
-    """Six trials of one scene, moved by :data:`SHIFTS`, on two paths."""
-    table = syn.make_session(
-        tmp_path, [{"shift": s} for s in SHIFTS], n_paths=2
-    )
+def session(tmp_path: Path) -> AnnotatorSession:
+    """Six trials of one scene, moved by :data:`SHIFTS`, on two paths.
+
+    Returns
+    -------
+    AnnotatorSession
+        The annotator session opened on that trial table.
+    """
+    table = syn.make_session(tmp_path, [{"shift": s} for s in SHIFTS], n_paths=2)
     return AnnotatorSession.open(table)
 
 
-def test_matcher_finds_a_shift():
+def test_matcher_finds_a_shift() -> None:
     """The matcher returns the shift that maps an image onto the template."""
     base = syn.scene()[:60, :80].astype(np.float32)
     base[:, :10] = np.nan
@@ -57,7 +66,7 @@ def test_matcher_finds_a_shift():
     assert _Matcher(base, 10).shift(moved) == (3, -5)
 
 
-def test_trials_are_aligned_on_the_canvas(session):
+def test_trials_are_aligned_on_the_canvas(session: AnnotatorSession) -> None:
     """Moved trials land on the same canvas pixels, relative to the anchor."""
     p = session.path(0)
     assert p.present.all() and not p.failed.any()
@@ -70,7 +79,7 @@ def test_trials_are_aligned_on_the_canvas(session):
     assert p.good.all()
 
 
-def test_canvas_and_trial_coordinates_invert(session):
+def test_canvas_and_trial_coordinates_invert(session: AnnotatorSession) -> None:
     """A canvas point maps to a trial's frame and back."""
     p = session.path(0)
     xy = np.array([[12.5, 30.25], [40.0, 7.0]])
@@ -84,9 +93,8 @@ def test_canvas_and_trial_coordinates_invert(session):
     assert img[0, r, c] == mean[r + off[0], c + off[1], 0]
 
 
-def test_frame_origins_place_the_trials(tmp_path):
-    """Trials with another frame origin and size show the same scene at the
-    same canvas pixels."""
+def test_frame_origins_place_the_trials(tmp_path: Path) -> None:
+    """Trials with another frame origin and size show the same scene at the same canvas pixels."""
     trials = [{}, {}, {"origin": (0, 12), "shape": (60, 68)}, {}]
     p = AnnotatorSession.open(syn.make_session(tmp_path, trials)).path(0)
     assert p.frame_shape[2].tolist() == [60, 68]
@@ -98,9 +106,11 @@ def test_frame_origins_place_the_trials(tmp_path):
     assert p.stats["match"][2] > 0.999
 
 
-def test_statistics_flag_dim_blurred_and_failed_trials(tmp_path):
-    """A dim trial is dim, a blurred one less sharp and a worse match, and
-    the table's flag and missing files are kept."""
+def test_statistics_flag_dim_blurred_and_failed_trials(tmp_path: Path) -> None:
+    """A dim trial is dim, a blurred one less sharp and a worse match.
+
+    The table's flag and missing files are kept.
+    """
     trials = [{}, {}, {"gain": 0.5}, {"blur": 3.0}, {}, None, {}, {}]
     table = syn.make_session(tmp_path, trials, failed=[4])
     p = AnnotatorSession.open(table).path(0)
@@ -118,13 +128,13 @@ def test_statistics_flag_dim_blurred_and_failed_trials(tmp_path):
     assert mean.shape == (2,) + p.shape and np.isfinite(mean).any()
 
 
-def test_chunks_follow_the_raw_files(session):
+def test_chunks_follow_the_raw_files(session: AnnotatorSession) -> None:
     """Consecutive trials of one raw file form an acquisition."""
     assert session.chunks(0) == [(0, 2), (3, 5)]
     assert session.start_min[1] == pytest.approx(1 / 3, abs=1e-3)
 
 
-def test_cache_is_reused_until_a_file_changes(tmp_path):
+def test_cache_is_reused_until_a_file_changes(tmp_path: Path) -> None:
     """A second session reads the cache; a changed alignment file rebuilds."""
     table = syn.make_session(tmp_path, [{"shift": s} for s in SHIFTS])
     first = AnnotatorSession.open(table).path(0)
@@ -138,18 +148,18 @@ def test_cache_is_reused_until_a_file_changes(tmp_path):
     for k, v in first.stats.items():
         assert np.array_equal(again.stats[k], v, equal_nan=True)
     moco = tmp_path / "motion_correction"
-    syn.write_alignment(
-        moco / "E1T1DMD1_ALIGNMENTDATA.h5", syn.frame(syn.scene(), gain=2.0)
-    )
+    syn.write_alignment(moco / "E1T1DMD1_ALIGNMENTDATA.h5", syn.frame(syn.scene(), gain=2.0))
     changed = AnnotatorSession.open(table).path(0)
     assert cache.stat().st_mtime_ns != stamp
     assert changed.stats["bright_ch1"][0] > 1.5
 
 
-def test_clean_state_fits_labels_and_drops_what_is_invalid():
-    """Labels fit their kind and are unique over the whole session; bad
-    ROIs go, and so do the exclusion zones and trial marks that earlier
-    versions kept."""
+def test_clean_state_fits_labels_and_drops_what_is_invalid() -> None:
+    """Labels fit their kind and are unique over the whole session.
+
+    Bad ROIs go, and so do the exclusion zones and trial marks that earlier
+    versions kept.
+    """
     tri = [[1, 1], [9, 1], [5, 8]]
     raw = {
         "paths": [
@@ -204,9 +214,11 @@ def test_clean_state_fits_labels_and_drops_what_is_invalid():
         clean_state({"paths": [{"rois": [{"kind": "zzz"}]}]}, 1)
 
 
-def test_polygon_mask_and_outline():
-    """A polygon covers the pixels whose centres it contains, and a mask's
-    outline gives the mask back."""
+def test_polygon_mask_and_outline() -> None:
+    """A polygon covers the pixels whose centres it contains.
+
+    A mask's outline gives the mask back.
+    """
     mask = polygon_mask([[2, 3], [6, 3], [6, 8], [2, 8]], (12, 10))
     want = np.zeros((12, 10), bool)
     want[3:8, 2:6] = True
@@ -236,21 +248,15 @@ STATE = {
 }
 
 
-def test_the_file_is_what_silo_reads(session, tmp_path):
-    """Somata and ROIs are written as SILo's reader expects, in the anchor
-    trial's frame."""
-    out = files.write_annotations(
-        tmp_path / "a" / "annotations.h5", session, STATE
-    )
+def test_the_file_is_what_silo_reads(session: AnnotatorSession, tmp_path: Path) -> None:
+    """Somata and ROIs are written as SILo's reader expects, in the anchor trial's frame."""
+    out = files.write_annotations(tmp_path / "a" / "annotations.h5", session, STATE)
     p = session.path(0)
     off = p.frame_offset[p.anchor]
     entries = read_annotations(out)
     assert [e.path for e in entries] == [1, 2]
     assert entries[0].fn == p.stems[p.anchor]
-    assert (
-        files.anchor_stems(out, 2)[1]
-        == session.path(1).stems[session.path(1).anchor]
-    )
+    assert files.anchor_stems(out, 2)[1] == session.path(1).stems[session.path(1).anchor]
     assert [(r.label, r.is_soma) for r in entries[0].rois] == [
         ("soma1", True),
         ("dendrite", False),
@@ -260,9 +266,7 @@ def test_the_file_is_what_silo_reads(session, tmp_path):
     want[15 + off[0] : 27 + off[0], 20 + off[1] : 32 + off[1]] = True
     assert soma.type == "polygon" and np.array_equal(soma.mask, want)
     # images.roi [x, y], one-based pixel centres
-    assert np.allclose(
-        soma.position[0], [20 + off[1] + 0.5, 15 + off[0] + 0.5]
-    )
+    assert np.allclose(soma.position[0], [20 + off[1] + 0.5, 15 + off[0] + 0.5])
     with h5py.File(out, "r") as f:
         assert f["schema_version"][()].item() == 2
         assert f["coords_zero_indexed"][()].item() == 1
@@ -271,16 +275,17 @@ def test_the_file_is_what_silo_reads(session, tmp_path):
         assert f["Path1/roi_001/label"].dtype == np.uint16
 
 
-def test_the_state_comes_back_and_survives_a_new_canvas(session, tmp_path):
-    """A saved state is restored exactly, also on a canvas with another
-    origin (the polygons are stored in the anchor trial's frame)."""
+def test_the_state_comes_back_and_survives_a_new_canvas(
+    session: AnnotatorSession, tmp_path: Path
+) -> None:
+    """A saved state is restored exactly, also on a canvas with another origin.
+
+    The polygons are stored in the anchor trial's frame.
+    """
     out = files.write_annotations(tmp_path / "annotations.h5", session, STATE)
     want = clean_state(STATE, 2)
     assert files.read_state(out, session) == want
-    assert (
-        files.anchor_stems(out, 2)[0]
-        == session.path(0).stems[session.path(0).anchor]
-    )
+    assert files.anchor_stems(out, 2)[0] == session.path(0).stems[session.path(0).anchor]
     other = AnnotatorSession.open(session.table_path, cache=False)
     anchors = files.anchor_stems(out, 2)
     p = other.path(0, anchors[0])
@@ -292,9 +297,11 @@ def test_the_state_comes_back_and_survives_a_new_canvas(session, tmp_path):
     assert np.allclose(b - a, [2, -3])
 
 
-def test_a_matlab_file_is_imported_and_kept(session, tmp_path):
-    """ROIs of a file the annotator did not write are read as polygons in
-    canvas coordinates, and the file is copied aside before it is replaced."""
+def test_a_matlab_file_is_imported_and_kept(session: AnnotatorSession, tmp_path: Path) -> None:
+    """ROIs of a file the annotator did not write are read as polygons in canvas coordinates.
+
+    The file is copied aside before it is replaced.
+    """
     out = tmp_path / "annotations.h5"
     p = session.path(0)
     drawn = 2  # the trial the MATLAB annotation was drawn on
@@ -304,9 +311,7 @@ def test_a_matlab_file_is_imported_and_kept(session, tmp_path):
         g = f.create_group("Path1")
         g["fn"] = files._chars(p.stems[drawn])
         g["n_rois"] = np.array([[2]], np.uint32)
-        files._write_roi(
-            g.create_group("roi_001"), "soma1", pts, p.frame_shape[drawn]
-        )
+        files._write_roi(g.create_group("roi_001"), "soma1", pts, p.frame_shape[drawn])
         circle = g.create_group("roi_002")
         circle["type"] = files._chars("images.roi.Circle")
         circle["label"] = files._chars("ring")
@@ -325,9 +330,7 @@ def test_a_matlab_file_is_imported_and_kept(session, tmp_path):
         ("roi", "ring"),
     ]
     assert np.allclose(rois[0]["points"], data.trial_to_canvas(pts, drawn))
-    ring = polygon_mask(
-        data.canvas_to_trial(rois[1]["points"], drawn), mask.shape
-    )
+    ring = polygon_mask(data.canvas_to_trial(rois[1]["points"], drawn), mask.shape)
     assert np.array_equal(ring, mask.astype(bool))
     before = out.read_bytes()
     files.write_annotations(out, fresh, state)
@@ -340,8 +343,15 @@ def test_a_matlab_file_is_imported_and_kept(session, tmp_path):
     assert np.array_equal(again.rois[0].mask, polygon_mask(pts, mask.shape))
 
 
-def _get(url):
-    """A GET's JSON body, or its bytes and headers."""
+def _get(url: str) -> dict | tuple[bytes, HTTPMessage]:
+    """Fetch a GET's JSON body, or its bytes and headers.
+
+    Returns
+    -------
+    dict or tuple[bytes, HTTPMessage]
+        The decoded JSON body if the response is JSON; else the body bytes
+        and the response headers.
+    """
     with urllib.request.urlopen(url, timeout=30) as r:
         body = r.read()
         if r.headers["Content-Type"] == "application/json":
@@ -349,14 +359,21 @@ def _get(url):
         return body, r.headers
 
 
-def _post(url, obj, ctype="application/json", origin=None):
-    """A POST's status and JSON body."""
+def _post(
+    url: str, obj: dict, ctype: str = "application/json", origin: str | None = None
+) -> tuple[int, dict]:
+    """Send a POST and return its status and JSON body.
+
+    Returns
+    -------
+    tuple[int, dict]
+        The HTTP status code and the decoded JSON body (also for an HTTP
+        error status).
+    """
     headers = {"Content-Type": ctype}
     if origin:
         headers["Origin"] = origin
-    req = urllib.request.Request(
-        url, data=json.dumps(obj).encode(), headers=headers
-    )
+    req = urllib.request.Request(url, data=json.dumps(obj).encode(), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, json.loads(r.read())
@@ -364,9 +381,11 @@ def _post(url, obj, ctype="application/json", origin=None):
         return e.code, json.loads(e.read())
 
 
-def test_server_serves_the_page_and_saves(session):
-    """The server answers the page's requests and writes the file on a
-    POST of the state; other origins and content types are refused."""
+def test_server_serves_the_page_and_saves(session: AnnotatorSession) -> None:
+    """The server answers the page's requests and writes the file on a POST of the state.
+
+    Other origins and content types are refused.
+    """
     store = AnnotatorStore(session)
     srv = make_server(store, port=0)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -431,20 +450,18 @@ def test_server_serves_the_page_and_saves(session):
     assert again.had_file and again.state == store.state
 
 
-def test_browse_lists_folders_and_tables(session, tmp_path):
-    """The Open dialog's listing names subfolders and trial tables, finds
-    tables below a folder and says which sessions have annotations."""
-    files.write_annotations(
-        tmp_path / "annotations" / "annotations.h5", session, STATE
-    )
+def test_browse_lists_folders_and_tables(session: AnnotatorSession, tmp_path: Path) -> None:
+    """The Open dialog's listing names subfolders and trial tables.
+
+    It finds tables below a folder and says which sessions have annotations.
+    """
+    files.write_annotations(tmp_path / "annotations" / "annotations.h5", session, STATE)
     other = tmp_path / "sub" / "deep"
     syn.make_session(other, [{}, {}])
     here = browse(tmp_path)
     assert here["dir"] == str(tmp_path.resolve())
     assert "sub" in here["dirs"] and here["parent"] == str(tmp_path.parent)
-    assert [(t["name"], t["annotated"]) for t in here["tables"]] == [
-        ("trial_table.h5", True)
-    ]
+    assert [(t["name"], t["annotated"]) for t in here["tables"]] == [("trial_table.h5", True)]
     assert "found" not in here
     found = browse(tmp_path, find=True)["found"]
     assert [(t["name"], t["annotated"]) for t in found] == [
@@ -457,9 +474,11 @@ def test_browse_lists_folders_and_tables(session, tmp_path):
     assert session_label(other / "trial_table.h5") == "sub/deep"
 
 
-def test_server_opens_and_switches_sessions(tmp_path):
-    """Started without a session, the server lists folders, opens the
-    session the page names, switches to another and closes it."""
+def test_server_opens_and_switches_sessions(tmp_path: Path) -> None:
+    """Started without a session, the server lists folders.
+
+    It opens the session the page names, switches to another and closes it.
+    """
     first = syn.make_session(tmp_path / "a" / "out", [{}, {}, {}])
     second = syn.make_session(tmp_path / "b" / "out", [{}, {}])
     srv = make_server(None, port=0)
@@ -481,9 +500,7 @@ def test_server_opens_and_switches_sessions(tmp_path):
             {"table": str(first), "session_id": meta["session_id"]},
         )
         assert code == 200 and meta["n_trials"] == 3
-        assert meta["label"] == "a/out" and meta["browse"] == str(
-            first.parent.parent
-        )
+        assert meta["label"] == "a/out" and meta["browse"] == str(first.parent.parent)
         assert (
             _post(
                 base + "/api/state",
@@ -510,9 +527,7 @@ def test_server_opens_and_switches_sessions(tmp_path):
         )
         assert code == 400 and "no trial table" in err["error"]
         assert _get(base + "/api/meta")["n_trials"] == 2
-        code, meta = _post(
-            base + "/api/close", {"session_id": meta["session_id"]}
-        )
+        code, meta = _post(base + "/api/close", {"session_id": meta["session_id"]})
         assert code == 200 and meta["empty"]
         code, meta = _post(
             base + "/api/open",
@@ -524,11 +539,9 @@ def test_server_opens_and_switches_sessions(tmp_path):
         srv.server_close()
 
 
-def test_cli_has_the_command():
+def test_cli_has_the_command() -> None:
     """``giant annotate-raster`` parses its table and options."""
-    args = build_parser().parse_args(
-        ["annotate-raster", "t.h5", "--port", "0", "--no-browser"]
-    )
+    args = build_parser().parse_args(["annotate-raster", "t.h5", "--port", "0", "--no-browser"])
     assert args.command == "annotate-raster"
     assert args.trial_table == "t.h5" and args.no_browser
     assert args.max_shift == 15 and args.annotations is None
@@ -537,8 +550,14 @@ def test_cli_has_the_command():
 
 
 @contextmanager
-def _serve(store):
-    """Run a loopback annotator server for the duration of a test."""
+def _serve(store: AnnotatorStore) -> Iterator[str]:
+    """Run a loopback annotator server for the duration of a test.
+
+    Yields
+    ------
+    str
+        The base URL of the server.
+    """
     srv = make_server(store, port=0)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
@@ -548,7 +567,7 @@ def _serve(store):
         srv.server_close()
 
 
-def test_stale_tab_cannot_write_after_a_switch(tmp_path):
+def test_stale_tab_cannot_write_after_a_switch(tmp_path: Path) -> None:
     """Switching one tab invalidates the other tab's save, Open and Close."""
     a = syn.make_session(tmp_path / "a", [{}, {}])
     b = syn.make_session(tmp_path / "b", [{}, {}])
@@ -589,7 +608,7 @@ def test_stale_tab_cannot_write_after_a_switch(tmp_path):
         assert path.read_bytes() == before
 
 
-def test_stale_tab_cannot_overwrite_a_save_in_the_same_session(session):
+def test_stale_tab_cannot_overwrite_a_save_in_the_same_session(session: AnnotatorSession) -> None:
     """A second tab's old snapshot cannot erase an ROI the first tab added."""
     store = AnnotatorStore(session)
     store.set_state({"paths": [{"rois": STATE["paths"][0]["rois"][:1]}]})
@@ -629,7 +648,7 @@ def test_stale_tab_cannot_overwrite_a_save_in_the_same_session(session):
         assert store.file.read_bytes() == before
 
 
-def test_wider_trial_roi_cannot_silently_clip(tmp_path):
+def test_wider_trial_roi_cannot_silently_clip(tmp_path: Path) -> None:
     """A visible ROI outside the anchor is rejected and SILo keeps its mask."""
     table = syn.make_session(tmp_path, [{"shape": (60, 48)}, {}])
     session = AnnotatorSession.open(table, cache=False)
@@ -645,18 +664,14 @@ def test_wider_trial_roi_cannot_silently_clip(tmp_path):
     visible = polygon_mask(pts, p.shape) & np.isfinite(p.trial_image(1)[0])
     assert visible.sum() == 36
     with pytest.raises(ValueError, match="crosses the anchor frame"):
-        store.set_state(
-            {"paths": [{"rois": [dict(roi, points=pts.tolist())]}]}
-        )
+        store.set_state({"paths": [{"rois": [dict(roi, points=pts.tolist())]}]})
     assert store.meta()["paths"][0]["edit_bounds"][2:] == [48, 60]
     entry = read_annotations(store.file)[0]
     assert entry.fn == p.stems[0] and store.file.read_bytes() == before
-    assert np.array_equal(
-        entry.rois[0].mask, polygon_mask(inside, p.frame_shape[0])
-    )
+    assert np.array_equal(entry.rois[0].mask, polygon_mask(inside, p.frame_shape[0]))
 
 
-def test_edit_preserves_an_untouched_matlab_mask(session, tmp_path):
+def test_edit_preserves_an_untouched_matlab_mask(session: AnnotatorSession, tmp_path: Path) -> None:
     """Editing a different ROI keeps the imported soma's hole and island."""
     p = session.path(0)
     out = tmp_path / "annotations.h5"
@@ -681,9 +696,7 @@ def test_edit_preserves_an_untouched_matlab_mask(session, tmp_path):
     assert changed.label == "soma2" and original.label == "soma1"
     assert np.array_equal(
         changed.mask,
-        polygon_mask(
-            p.canvas_to_trial(rois[0]["points"], p.anchor), mask.shape
-        ),
+        polygon_mask(p.canvas_to_trial(rois[0]["points"], p.anchor), mask.shape),
     )
     assert np.array_equal(original.mask, mask)
     state = files.read_state(out, session)
@@ -694,7 +707,7 @@ def test_edit_preserves_an_untouched_matlab_mask(session, tmp_path):
     assert np.array_equal(original.mask, mask)
 
 
-def test_shifted_edges_survive_and_legacy_points_stay_in_the_trial(tmp_path):
+def test_shifted_edges_survive_and_legacy_points_stay_in_the_trial(tmp_path: Path) -> None:
     """A shifted trial retains all pixels and old points keep their frame."""
     table = syn.make_session(tmp_path, [{}, {}, {}])
     session = AnnotatorSession.open(table, cache=False, max_shift=5)
@@ -707,9 +720,7 @@ def test_shifted_edges_survive_and_legacy_points_stay_in_the_trial(tmp_path):
     r, c = -p.frame_offset[2]
     actual = p.trial_image(2)
     assert np.isfinite(actual[0]).sum() == 1200
-    assert np.array_equal(
-        actual[:, r : r + 30, c : c + 40], np.moveaxis(moved, -1, 0)
-    )
+    assert np.array_equal(actual[:, r : r + 30, c : c + 40], np.moveaxis(moved, -1, 0))
 
     path = tmp_path / "legacy.h5"
     pts = [[5, 4], [10, 4], [10, 9], [5, 9]]
@@ -729,7 +740,7 @@ def test_shifted_edges_survive_and_legacy_points_stay_in_the_trial(tmp_path):
     assert np.array_equal(p.canvas_to_trial(got["points"], 0), pts)
 
 
-def test_unavailable_path_is_disabled_and_its_annotations_survive(tmp_path):
+def test_unavailable_path_is_disabled_and_its_annotations_survive(tmp_path: Path) -> None:
     """A usable path can save while an unavailable MATLAB path is copied."""
     table = syn.make_session(tmp_path, [{}, {}], n_paths=2)
     session = AnnotatorSession.open(table, cache=False)
@@ -765,7 +776,7 @@ def test_unavailable_path_is_disabled_and_its_annotations_survive(tmp_path):
         assert f["Path1/alignment_ncc"][()].item() == 0.8
 
 
-def test_empty_trial_range_returns_no_other_trials(tmp_path):
+def test_empty_trial_range_returns_no_other_trials(tmp_path: Path) -> None:
     """An empty selected range returns NaNs while the session still loads."""
     table = syn.make_session(tmp_path, [{}, None, {}], failed=[0, 2])
     store = AnnotatorStore(AnnotatorSession.open(table))
@@ -777,7 +788,7 @@ def test_empty_trial_range_returns_no_other_trials(tmp_path):
         assert np.isfinite(np.frombuffer(body, np.float32)).any()
 
 
-def test_matlab_completion_is_separate_from_the_editor_anchor(session):
+def test_matlab_completion_is_separate_from_the_editor_anchor(session: AnnotatorSession) -> None:
     """An editor anchor leaves an untouched path unannotated in MATLAB."""
     store = AnnotatorStore(session)
     store.set_state(STATE)
@@ -789,7 +800,7 @@ def test_matlab_completion_is_separate_from_the_editor_anchor(session):
     assert a.fn and not a.rois and not b.fn
 
 
-def test_cli_overrides_require_a_table():
+def test_cli_overrides_require_a_table() -> None:
     """File overrides fail at launch instead of being ignored by the picker."""
     parser = build_parser()
     for flag in ("--annotations", "--moco-dir"):
@@ -798,7 +809,7 @@ def test_cli_overrides_require_a_table():
             make_hub(args)
 
 
-def _run_page_script(code):
+def _run_page_script(code: str) -> None:
     """Run the shipped page's functions in Node with minimal DOM stubs."""
     node = shutil.which("node")
     if node is None:
@@ -817,7 +828,7 @@ def _run_page_script(code):
     )
 
 
-def test_autosave_serializes_edits_and_blocks_switch_on_failure():
+def test_autosave_serializes_edits_and_blocks_switch_on_failure() -> None:
     """A delayed save cannot relabel a survivor or let a failed edit switch."""
     _run_page_script("""
 const assert = require('node:assert/strict');
@@ -858,7 +869,7 @@ getJSON = (url, opts) => new Promise((resolve, reject) => {
 """)
 
 
-def test_autosave_repaints_an_roi_reclassified_as_soma():
+def test_autosave_repaints_an_roi_reclassified_as_soma() -> None:
     """The list and overlay use the kind the server saved for a renamed ROI."""
     _run_page_script("""
 const assert = require('node:assert/strict');
@@ -882,7 +893,7 @@ getJSON = async () => ({soma: [{}], state_revision: 1,
 """)
 
 
-def test_prefetched_trial_repaints_when_it_becomes_visible():
+def test_prefetched_trial_repaints_when_it_becomes_visible() -> None:
     """A pending background request repaints when its trial is selected."""
     _run_page_script("""
 const assert = require('node:assert/strict');
@@ -907,7 +918,7 @@ globalThis.fetch = async () => ({
 """)
 
 
-def test_readme_scope_points_raster_roi_users_to_annotate_raster():
+def test_readme_scope_points_raster_roi_users_to_annotate_raster() -> None:
     """The README scope points raster ROI users to the Python command."""
     readme = (PAGE.parents[3] / "README.md").read_text()
     scope = next(line for line in readme.splitlines() if "**Scope.**" in line)

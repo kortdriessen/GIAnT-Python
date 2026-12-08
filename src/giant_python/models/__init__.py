@@ -33,9 +33,6 @@ __all__ = [
     "FrameInfo",
     "MultiRoiRegistrationParams",
     "PathSummary",
-    "resolve_band_options",
-    "resolve_registration_options",
-    "resolve_silo_options",
     "SiloExecution",
     "SiloParams",
     "Slap2Info",
@@ -43,4 +40,7 @@ __all__ = [
     "TrialTable",
     "UserRoi",
     "Visualizations",
+    "resolve_band_options",
+    "resolve_registration_options",
+    "resolve_silo_options",
 ]

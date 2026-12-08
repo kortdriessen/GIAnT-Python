@@ -2,41 +2,43 @@
 
 An :class:`RoiSet` holds weighted pixel sets, stored sparsely:
 
-* **sources**: each source's mean footprint (``sources/spatial/profiles``),
+* **sources**: each source's mean footprint (sources/spatial/profiles),
   as GIAnT-MATLAB's spine-size scripts use it. A fixed footprint gave a
   less noisy size than the per-trial refit footprints;
-* **user ROIs**: the run's ``user_rois/mask`` (weight 1 on the mask);
+* **user ROIs**: the run's user_rois/mask (weight 1 on the mask);
 * **disks**: a disk of given radius around given points (marks, or ad hoc
   windows).
 
 Identities of sources change from run to run, so ROIs of different runs and
 marks are matched by position (:func:`nearest`).
 
-Marks follow GIAnT-MATLAB's ``spine_marks.csv``: columns ``Path, Source,
-Label, Note, Row0, Col0, Updated``, with zero-based consensus coordinates.
+Marks follow GIAnT-MATLAB's spine_marks.csv: columns Path, Source,
+Label, Note, Row0, Col0, Updated, with zero-based consensus coordinates.
 """
 
 from __future__ import annotations
 
 import csv
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 
 MARK_COLUMNS = ("Path", "Source", "Label", "Note", "Row0", "Col0", "Updated")
 
 
 @dataclass
 class RoiSet:
-    """Weighted pixel sets in a ``(rows, cols)`` frame.
+    """Weighted pixel sets in a (rows, cols) frame.
 
     Attributes
     ----------
     kind : str
-        ``"sources"``, ``"user"`` or ``"disks"``.
+        "sources", "user" or "disks".
     shape : tuple of int
-        ``(rows, cols)`` of the frame.
+        (rows, cols) of the frame.
     ids : ndarray of int, shape (R,)
         Zero-based index in the set's origin (source number, ROI number).
     labels : list of str
@@ -44,7 +46,7 @@ class RoiSet:
     rows, cols : ndarray of float, shape (R,)
         Weighted centroids (zero-based).
     ptr : ndarray of int, shape (R + 1,)
-        ROI ``k``'s pixels are ``index[ptr[k]:ptr[k + 1]]``.
+        ROI k's pixels are index[ptr[k]:ptr[k + 1]].
     index : ndarray of int
         Flat (row-major) pixel indices.
     weight : ndarray of float
@@ -63,16 +65,36 @@ class RoiSet:
     meta: dict = field(default_factory=dict)
 
     def __len__(self) -> int:
-        """Number of ROIs."""
+        """Return the number of ROIs.
+
+        Returns
+        -------
+        int
+            The number of ROIs in the set.
+        """
         return int(self.ids.size)
 
     def pixels(self, k: int) -> tuple[np.ndarray, np.ndarray]:
-        """ROI ``k``'s flat pixel indices and weights."""
+        """ROI k's flat pixel indices and weights.
+
+        Returns
+        -------
+        index : np.ndarray
+            The flat (row-major) pixel indices of ROI k.
+        weight : np.ndarray
+            The weights of those pixels.
+        """
         s = slice(int(self.ptr[k]), int(self.ptr[k + 1]))
         return self.index[s], self.weight[s]
 
     def image(self, k: int) -> np.ndarray:
-        """ROI ``k``'s weights as an image."""
+        """ROI k's weights as an image.
+
+        Returns
+        -------
+        np.ndarray
+            An image of the frame's shape, zero outside the ROI's pixels.
+        """
         out = np.zeros(self.shape)
         idx, w = self.pixels(k)
         out.flat[idx] = w
@@ -80,10 +102,17 @@ class RoiSet:
 
 
 def _from_images(
-    kind: str, weights: np.ndarray, ids, labels, min_rel: float
+    kind: str, weights: np.ndarray, ids: npt.ArrayLike, labels: Iterable[str], min_rel: float
 ) -> RoiSet:
-    """An :class:`RoiSet` from dense weight images ``(R, rows, cols)``,
-    keeping pixels above ``min_rel`` of each image's maximum."""
+    """Build an :class:`RoiSet` from dense weight images (R, rows, cols).
+
+    Keeps pixels above min_rel of each image's maximum.
+
+    Returns
+    -------
+    RoiSet
+        The sparse set of the kept pixels of each image, with their weighted centroids.
+    """
     weights = np.nan_to_num(np.asarray(weights, dtype=np.float64))
     n, h, w = weights.shape
     rr, cc = np.mgrid[0:h, 0:w]
@@ -99,12 +128,8 @@ def _from_images(
         weight.append(vals)
         ptr.append(ptr[-1] + flat.size)
         total = vals.sum()
-        rows.append(
-            (rr.ravel()[flat] * vals).sum() / total if total else np.nan
-        )
-        cols.append(
-            (cc.ravel()[flat] * vals).sum() / total if total else np.nan
-        )
+        rows.append((rr.ravel()[flat] * vals).sum() / total if total else np.nan)
+        cols.append((cc.ravel()[flat] * vals).sum() / total if total else np.nan)
     return RoiSet(
         kind=kind,
         shape=(h, w),
@@ -113,23 +138,26 @@ def _from_images(
         rows=np.asarray(rows, dtype=np.float64),
         cols=np.asarray(cols, dtype=np.float64),
         ptr=np.asarray(ptr, dtype=np.int64),
-        index=(
-            np.concatenate(index) if index else np.zeros(0, np.int64)
-        ).astype(np.int64),
+        index=(np.concatenate(index) if index else np.zeros(0, np.int64)).astype(np.int64),
         weight=np.concatenate(weight) if weight else np.zeros(0),
     )
 
 
 def sources_roiset(profiles: np.ndarray, min_rel: float = 0.0) -> RoiSet:
-    """Sources' mean footprints as windows.
+    """Build windows from the sources' mean footprints.
 
     Parameters
     ----------
     profiles : ndarray of shape (sources, rows, cols)
-        ``sources/spatial/profiles`` (non-negative).
+        sources/spatial/profiles (non-negative).
     min_rel : float
         Pixels at or below this share of a footprint's maximum are left out
         (0 keeps every pixel with a positive weight).
+
+    Returns
+    -------
+    RoiSet
+        One window per source, labelled source <k>.
     """
     n = profiles.shape[0]
     labels = [f"source {k}" for k in range(n)]
@@ -137,20 +165,39 @@ def sources_roiset(profiles: np.ndarray, min_rel: float = 0.0) -> RoiSet:
 
 
 def masks_roiset(masks: np.ndarray, labels: list) -> RoiSet:
-    """User ROIs (boolean masks ``(rois, rows, cols)``) as windows of
-    weight 1."""
+    """User ROIs (boolean masks (rois, rows, cols)) as windows of weight 1.
+
+    Returns
+    -------
+    RoiSet
+        One window per mask, with the given labels.
+
+    Raises
+    ------
+    ValueError
+        If the number of masks differs from the number of labels.
+    """
     masks = np.asarray(masks, dtype=bool)
     if len(labels) != masks.shape[0]:
         raise ValueError(f"{masks.shape[0]} masks but {len(labels)} labels")
-    return _from_images(
-        "user", masks.astype(np.float64), np.arange(masks.shape[0]), labels, 0
-    )
+    return _from_images("user", masks.astype(np.float64), np.arange(masks.shape[0]), labels, 0)
 
 
 def disks_roiset(
-    rows, cols, radius: float, shape: tuple, labels: list | None = None
+    rows: npt.ArrayLike,
+    cols: npt.ArrayLike,
+    radius: float,
+    shape: tuple,
+    labels: list | None = None,
 ) -> RoiSet:
-    """Disks of ``radius`` pixels around points (weight 1)."""
+    """Disks of radius pixels around points (weight 1).
+
+    Returns
+    -------
+    RoiSet
+        One disk per point (labelled disk <k> unless labels is given), with the
+        radius in meta["radius"].
+    """
     rows = np.asarray(rows, dtype=np.float64).ravel()
     cols = np.asarray(cols, dtype=np.float64).ravel()
     if labels is None:
@@ -164,9 +211,19 @@ def disks_roiset(
     return out
 
 
-def nearest(roiset: RoiSet, rows, cols, max_dist: float) -> np.ndarray:
-    """For each point, the ROI whose centroid is nearest, within
-    ``max_dist`` pixels (-1 where none is)."""
+def nearest(
+    roiset: RoiSet, rows: npt.ArrayLike, cols: npt.ArrayLike, max_dist: float
+) -> np.ndarray:
+    """For each point, the ROI whose centroid is nearest.
+
+    Only ROIs within max_dist pixels count (-1 where none is).
+
+    Returns
+    -------
+    np.ndarray
+        The index of the nearest ROI for each point (int64); -1 where no ROI is within
+        max_dist.
+    """
     rows = np.asarray(rows, dtype=np.float64).ravel()
     cols = np.asarray(cols, dtype=np.float64).ravel()
     out = np.full(rows.size, -1, np.int64)
@@ -181,9 +238,16 @@ def nearest(roiset: RoiSet, rows, cols, max_dist: float) -> np.ndarray:
     return out
 
 
-def read_marks(path) -> list:
-    """Marks from a ``spine_marks.csv`` file, as dicts (``Path`` as int,
-    ``Row0``/``Col0`` as float)."""
+def read_marks(path: str | Path) -> list:
+    """Read marks from a spine_marks.csv file, as dicts.
+
+    Path is read as int, Row0/Col0 as float.
+
+    Returns
+    -------
+    list
+        One dict per mark, keyed by the :data:`MARK_COLUMNS`.
+    """
     out = []
     with open(path, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
@@ -195,8 +259,8 @@ def read_marks(path) -> list:
     return out
 
 
-def write_marks(path, marks: list) -> None:
-    """Write marks in ``spine_marks.csv``'s format."""
+def write_marks(path: str | Path, marks: list) -> None:
+    """Write marks in spine_marks.csv's format."""
     path = Path(path)
     with open(path, "w", newline="", encoding="utf-8") as fh:
         wr = csv.DictWriter(fh, fieldnames=list(MARK_COLUMNS))

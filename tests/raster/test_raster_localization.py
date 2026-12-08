@@ -19,10 +19,22 @@ from giant_python.extraction.raster.localization import (
 FIXTURE = Path(__file__).parent / "data" / "matlab_localization.h5"
 
 
-def _fixture():
-    """The synthetic trial and GIAnT-MATLAB's results on it.
+def _fixture() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Return the synthetic trial and GIAnT-MATLAB's results on it.
 
     HDF5 holds MATLAB's (rows, cols, frames) arrays as (frames, cols, rows).
+
+    Returns
+    -------
+    movie : np.ndarray
+        The synthetic movie, (frames, cols, rows).
+    vf : np.ndarray
+        Its variance factor, same shape.
+    base : np.ndarray
+        Its baseline, same shape.
+    ref : dict
+        MATLAB's results, by kind (movmedian or external): the
+        activity image, the summary and the seeds at each threshold.
     """
     with h5py.File(FIXTURE, "r") as f:
         movie = f["movie"][()].transpose(0, 2, 1)
@@ -31,29 +43,30 @@ def _fixture():
         ref = {}
         for kind in ("movmedian", "external"):
             g = f["matlab"][kind]
-            ref[kind] = dict(
-                act_im=g["act_im"][()].T,
-                summary=g["summary"][()].T,
-                peaks={
-                    th: np.atleast_2d(g[f"peaks_{th}"][()].T)
-                    for th in (3, 5, 8)
-                },
-            )
+            ref[kind] = {
+                "act_im": g["act_im"][()].T,
+                "summary": g["summary"][()].T,
+                "peaks": {th: np.atleast_2d(g[f"peaks_{th}"][()].T) for th in (3, 5, 8)},
+            }
     return movie, vf, base, ref
 
 
-def _seed_offsets(py, ml):
-    """Distance from each MATLAB seed (1-based) to the nearest Python seed."""
+def _seed_offsets(py: np.ndarray, ml: np.ndarray) -> np.ndarray:
+    """Return the distance from each MATLAB seed (1-based) to the nearest Python seed.
+
+    Returns
+    -------
+    np.ndarray
+        The distances, one per MATLAB seed (empty if either set is empty).
+    """
     if ml.size == 0 or py.size == 0:
         return np.array([])
-    d = np.hypot(
-        ml[:, 1:2] - 1 - py[None, :, 1], ml[:, 2:3] - 1 - py[None, :, 2]
-    )
+    d = np.hypot(ml[:, 1:2] - 1 - py[None, :, 1], ml[:, 2:3] - 1 - py[None, :, 2])
     return d.min(1)
 
 
 @pytest.mark.parametrize("kind", ["movmedian", "external"])
-def test_matches_matlab(kind):
+def test_matches_matlab(kind: str) -> None:
     """Activity image, summary and seeds agree with GIAnT-MATLAB."""
     movie, vf, base, ref = _fixture()
     r = localize_sources(
@@ -79,7 +92,7 @@ def test_matches_matlab(kind):
     assert np.mean(_seed_offsets(py, ml) < 0.1) >= 0.9
 
 
-def test_peak_port_on_matlab_summary():
+def test_peak_port_on_matlab_summary() -> None:
     """Seeds from MATLAB's own summary image agree with MATLAB's seeds."""
     from giant_python.extraction.raster.peaks import get_act_im_peaks
 
@@ -92,21 +105,17 @@ def test_peak_port_on_matlab_summary():
             assert np.mean(_seed_offsets(py, ml) < 0.25) >= near
 
 
-def test_moving_windows_match_matlab():
-    """smoothdata movmean/movmedian with 'omitnan' and an even window."""
+def test_moving_windows_match_matlab() -> None:
+    """``smoothdata`` movmean/movmedian with 'omitnan' and an even window."""
     x = np.array([1, np.nan, 3, 4, np.nan, 6, 7, 8, 9, 10], np.float32)
     mean = movmean_nan(x[:, None], 4).ravel()
     med = movmedian_nan(x[:, None], 4).ravel()
-    np.testing.assert_allclose(
-        mean, [1, 2, 8 / 3, 3.5, 13 / 3, 17 / 3, 7, 7.5, 8.5, 9], rtol=1e-6
-    )
+    np.testing.assert_allclose(mean, [1, 2, 8 / 3, 3.5, 13 / 3, 17 / 3, 7, 7.5, 8.5, 9], rtol=1e-6)
     np.testing.assert_allclose(med, [1, 2, 3, 3.5, 4, 6, 7, 7.5, 8.5, 9])
-    assert matlab_prctile(np.array([3, 1, 4, 1, 5, 9, 2, 6.0]), 90) == (
-        pytest.approx(8.1)
-    )
+    assert matlab_prctile(np.array([3, 1, 4, 1, 5, 9, 2, 6.0]), 90) == (pytest.approx(8.1))
 
 
-def test_no_surround_is_the_gaussian_alone():
+def test_no_surround_is_the_gaussian_alone() -> None:
     """surround=False: the spatial filter is the Gaussian, without the DoG."""
     rng = np.random.default_rng(0)
     z = rng.standard_normal((40, 30, 32)).astype(np.float32)
@@ -132,7 +141,7 @@ def test_no_surround_is_the_gaussian_alone():
     np.testing.assert_allclose(sk, want, rtol=1e-5, atol=1e-9)
 
 
-def test_soft_threshold_ignores_noise_maxima():
+def test_soft_threshold_ignores_noise_maxima() -> None:
     """Maxima below soft_th add nothing; a strong event still scores."""
     rng = np.random.default_rng(1)
     z = rng.standard_normal((300, 24, 24)).astype(np.float32)
@@ -147,7 +156,7 @@ def test_soft_threshold_ignores_noise_maxima():
     assert np.unravel_index(np.argmax(sk_ev), sk_ev.shape) == (12, 12)
 
 
-def test_params_validation():
+def test_params_validation() -> None:
     """Unknown option values are rejected."""
     with pytest.raises(ValueError):
         RasterLocalizationParams(null="signflip")
@@ -163,41 +172,49 @@ def test_params_validation():
         RasterLocalizationParams(soft_th=-1)
 
 
-def test_external_baseline_shape_checked():
+def test_external_baseline_shape_checked() -> None:
     """An external baseline must have the movie's shape."""
     movie = np.ones((50, 10, 10), np.float32)
     with pytest.raises(ValueError):
         localize_sources(movie, None, baseline=np.ones((50, 10, 9)))
 
 
-def test_var_factor_shape_checked():
-    """The variance factor must have the movie's shape: a transposed one
-    of the same size, or a single frame, is rejected rather than reshaped."""
+def test_var_factor_shape_checked() -> None:
+    """The variance factor must have the movie's shape.
+
+    A transposed one of the same size, or a single frame, is rejected rather
+    than reshaped.
+    """
     movie = np.ones((50, 10, 12), np.float32)
     for vf in (np.ones((50, 12, 10)), np.ones((10, 12))):
         with pytest.raises(ValueError, match="var_factor"):
             localize_sources(movie, vf)
 
 
-def test_no_variance_floor_needs_an_external_baseline():
-    """Without the floor, the moving median's low bias at low counts would
-    blow up dim pixels' Z-scores, so an external baseline is required."""
+def test_no_variance_floor_needs_an_external_baseline() -> None:
+    """Without the floor, an external baseline is required.
+
+    The moving median's low bias at low counts would blow up dim pixels'
+    Z-scores.
+    """
     movie = np.ones((50, 10, 10), np.float32)
     p = RasterLocalizationParams(variance_floor=False)
     with pytest.raises(ValueError, match="external baseline"):
         localize_sources(movie, None, p)
 
 
-def test_moving_mean_keeps_precision_on_long_recordings():
+def test_moving_mean_keeps_precision_on_long_recordings() -> None:
     """Prefix sums in float64: no drift over a long float32 recording."""
     x = np.full((24000, 2), 1.1, np.float32)
     out = movmean_nan(x, 8)
     np.testing.assert_allclose(out[-50:], np.float32(1.1), rtol=1e-6)
 
 
-def test_no_floor_with_a_uniform_external_baseline():
-    """A spatially uniform baseline (no pixel above the 90th percentile of
-    brightness) still gives a finite activity image without the floor."""
+def test_no_floor_with_a_uniform_external_baseline() -> None:
+    """A spatially uniform baseline still gives a finite activity image without the floor.
+
+    That is, no pixel is above the 90th percentile of brightness.
+    """
     rng = np.random.default_rng(3)
     base = np.full((600, 20, 20), 9.0, np.float32)
     movie = (base + 3 * rng.standard_normal(base.shape)).astype(np.float32)
@@ -207,9 +224,11 @@ def test_no_floor_with_a_uniform_external_baseline():
     assert loc.info["Vk"] > 0
 
 
-def test_no_valid_pixels_keeps_find_peaks_false():
-    """The early return for a trial without valid pixels honours
-    ``find_peaks``: peaks are None when seeding was not requested."""
+def test_no_valid_pixels_keeps_find_peaks_false() -> None:
+    """The early return for a trial without valid pixels honours find_peaks.
+
+    Peaks are None when seeding was not requested.
+    """
     movie = np.full((50, 10, 10), np.nan, np.float32)
     with pytest.warns(UserWarning):
         loc = localize_sources(movie, find_peaks=False)
@@ -218,9 +237,11 @@ def test_no_valid_pixels_keeps_find_peaks_false():
         assert localize_sources(movie).peaks.shape == (0, 4)
 
 
-def test_pixels_mostly_missing_leave_the_variance_model():
-    """As MATLAB (``varIM(nanFrac > 0.4) = nan``): valid pixels missing
-    more than 40% of frames do not change Vb."""
+def test_pixels_mostly_missing_leave_the_variance_model() -> None:
+    """As MATLAB (varIM(nanFrac > 0.4) = nan).
+
+    Valid pixels missing more than 40% of frames do not change Vb.
+    """
     rng = np.random.default_rng(5)
     t = 600
     movie = (20 + 3 * rng.standard_normal((t, 20, 20))).astype(np.float32)
@@ -238,9 +259,12 @@ def test_pixels_mostly_missing_leave_the_variance_model():
     assert vb[0] == vb[1]
 
 
-def test_localize_sources_uses_network_sd_and_scales_by_var_factor():
-    """Network baseline_sd whitens heteroscedastic noise and modulates by
-    sqrt(vf_t / mean_t(vf)), with or without the floor and bootstrap null."""
+def test_localize_sources_uses_network_sd_and_scales_by_var_factor() -> None:
+    """Network baseline_sd whitens heteroscedastic noise.
+
+    It modulates by sqrt(vf_t / mean_t(vf)), with or without the floor and
+    bootstrap null.
+    """
     rng = np.random.default_rng(11)
     n_t, h, w = 600, 20, 24
     base = np.full((n_t, h, w), 30.0, np.float32)
@@ -252,9 +276,7 @@ def test_localize_sources_uses_network_sd_and_scales_by_var_factor():
     movie[300:304, 10, 18] += 25.0
 
     p_sd = RasterLocalizationParams(surround=False, variance_floor=False)
-    p_mod = RasterLocalizationParams(
-        surround=False, variance_floor=False, use_baseline_sd=False
-    )
+    p_mod = RasterLocalizationParams(surround=False, variance_floor=False, use_baseline_sd=False)
     loc_sd = localize_sources(movie, None, p_sd, base, sd, find_peaks=False)
     loc_mod = localize_sources(movie, None, p_mod, base, sd, find_peaks=False)
     assert loc_sd.info["sd_source"] == "network"
@@ -269,32 +291,24 @@ def test_localize_sources_uses_network_sd_and_scales_by_var_factor():
     # temporal burst of var_factor downweights noisy frames.
     vf_spatial = np.ones_like(movie)
     vf_spatial[:, :10, :] = 3.0
-    loc_sp = localize_sources(
-        movie, vf_spatial, p_sd, base, sd, find_peaks=False
-    )
+    loc_sp = localize_sources(movie, vf_spatial, p_sd, base, sd, find_peaks=False)
     np.testing.assert_allclose(loc_sp.act_im, loc_sd.act_im, rtol=1e-5)
 
     # Single-frame sampling spike on an isolated 1-frame artifact: unsmoothed
     # vf_raw suppresses that frame immediately, unlike smoothed vf.
     one_frame = movie.copy()
     one_frame[100, 4:7, 4:7] += 35.0
-    loc_spike_plain = localize_sources(
-        one_frame, None, p_sd, base, sd, find_peaks=False
-    )
+    loc_spike_plain = localize_sources(one_frame, None, p_sd, base, sd, find_peaks=False)
     vf_burst = np.ones_like(movie)
     vf_burst[100] = 25.0  # single-frame sampling spike (unsmoothed vf_raw)
-    loc_burst = localize_sources(
-        one_frame, vf_burst, p_sd, base, sd, find_peaks=False
-    )
+    loc_burst = localize_sources(one_frame, vf_burst, p_sd, base, sd, find_peaks=False)
     assert loc_burst.act_im[5, 5] < 0.25 * loc_spike_plain.act_im[5, 5]
 
     # Bootstrap null uses spatially varying net_var (no 25x null distortion),
     # including zero-baseline regions with positive network uncertainty.
     base_z = base.copy()
     base_z[:, :4, :6] = 0.0
-    movie_z = (base_z + sd * rng.standard_normal(base.shape)).astype(
-        np.float32
-    )
+    movie_z = (base_z + sd * rng.standard_normal(base.shape)).astype(np.float32)
     movie_z[200:204, 10, 5] += 18.0
     movie_z[300:304, 10, 18] += 25.0
     p_boot_nf = RasterLocalizationParams(
@@ -304,9 +318,7 @@ def test_localize_sources_uses_network_sd_and_scales_by_var_factor():
         null_draws=2,
         null_seed=0,
     )
-    loc_boot_nf = localize_sources(
-        movie_z, None, p_boot_nf, base_z, sd, find_peaks=False
-    )
+    loc_boot_nf = localize_sources(movie_z, None, p_boot_nf, base_z, sd, find_peaks=False)
     assert loc_boot_nf.act_im[10, 5] > loc_boot_nf.act_im[10, 18]
     assert np.isfinite(loc_boot_nf.act_im[loc_boot_nf.valid]).all()
 
@@ -318,9 +330,7 @@ def test_localize_sources_uses_network_sd_and_scales_by_var_factor():
         null_draws=1,
         null_seed=0,
     )
-    loc_boot = localize_sources(
-        movie, None, p_boot, base, sd, find_peaks=False
-    )
+    loc_boot = localize_sources(movie, None, p_boot, base, sd, find_peaks=False)
     assert loc_boot.info["Vb_sd"] > 0
     assert np.isfinite(loc_boot.act_im[loc_boot.valid]).all()
 
@@ -330,9 +340,12 @@ def test_localize_sources_uses_network_sd_and_scales_by_var_factor():
         localize_sources(movie, None, p_sd, base, sd[:10])
 
 
-def test_zero_baseline_additive_null_calibration():
-    """Zero-baseline regions with positive network SD draw additive Gaussian
-    noise in null_movie and calibrate to median ~0, 99.5% tail ~2.576."""
+def test_zero_baseline_additive_null_calibration() -> None:
+    """Zero-baseline regions with positive network SD draw additive Gaussian noise.
+
+    The noise is drawn in null_movie and calibrates to median ~0, 99.5% tail
+    ~2.576.
+    """
     from giant_python.extraction.raster.null import (
         null_movie,
         spatial_kernel,
@@ -342,14 +355,14 @@ def test_zero_baseline_additive_null_calibration():
     # 1. Exact null_movie check on Copilot's scenario: SD=2, gain=4/30, b=0
     n_t, h, w = 600, 6, 8
     n_px = h * w
-    noise = dict(
-        gain=4.0 / 30.0,
-        kt=temporal_kernel(0.0, 0.0),
-        kr=spatial_kernel(0.0),
-        kc=spatial_kernel(0.0),
-        W2=1.0,
-        q=1.0,
-    )
+    noise = {
+        "gain": 4.0 / 30.0,
+        "kt": temporal_kernel(0.0, 0.0),
+        "kr": spatial_kernel(0.0),
+        "kc": spatial_kernel(0.0),
+        "W2": 1.0,
+        "q": 1.0,
+    }
     z0 = null_movie(
         np.zeros((n_t, n_px), np.float32),
         np.ones((n_t, n_px), np.float32),
@@ -366,13 +379,13 @@ def test_zero_baseline_additive_null_calibration():
 
     # 2. Calibration inside a zero-baseline region next to dim shot noise
     n_t2, rows, cols, gain = 1500, 44, 72, 8.0
-    corr_noise = dict(
-        gain=gain,
-        kt=temporal_kernel(0.6, 0.25),
-        kr=spatial_kernel(0.23),
-        kc=spatial_kernel(0.37),
-        q=1.0,
-    )
+    corr_noise = {
+        "gain": gain,
+        "kt": temporal_kernel(0.6, 0.25),
+        "kr": spatial_kernel(0.23),
+        "kc": spatial_kernel(0.37),
+        "q": 1.0,
+    }
     corr_noise["W2"] = float(
         (corr_noise["kt"] ** 2).sum()
         * (corr_noise["kr"] ** 2).sum()
@@ -380,9 +393,7 @@ def test_zero_baseline_additive_null_calibration():
     )
     base = np.full((n_t2, rows, cols), 0.2 * gain, dtype=np.float32)
     base[:, :, :30] = 0.0  # nonpositive-baseline region
-    sd = np.where(base > 0, np.sqrt(gain * base), np.float32(2.0)).astype(
-        np.float32
-    )
+    sd = np.where(base > 0, np.sqrt(gain * base), np.float32(2.0)).astype(np.float32)
     flat_b = base.reshape(n_t2, -1)
     ones = np.ones_like(flat_b)
     movie = base + null_movie(
@@ -432,9 +443,7 @@ def test_zero_baseline_additive_null_calibration():
         null_draws=2,
         null_seed=23,
     )
-    loc_f = localize_sources(
-        movie_f, None, p_floor, base_f, sd_f, find_peaks=False
-    )
+    loc_f = localize_sources(movie_f, None, p_floor, base_f, sd_f, find_peaks=False)
     for sl in (slice(3, 33), slice(39, cols - 3)):
         reg = loc_f.act_im[3:-3, sl].ravel()
         med_r = float(np.median(reg))
@@ -447,9 +456,7 @@ def test_zero_baseline_additive_null_calibration():
 
     al_imb = np.concatenate([np.full(9000, 0.4), np.full(1000, 0.7)])
     b_imb, n_imb = _alpha_bands(al_imb, draws=1)
-    assert (
-        n_imb == 2 and (b_imb[:9000] == 0).all() and (b_imb[9000:] == 1).all()
-    )
+    assert n_imb == 2 and (b_imb[:9000] == 0).all() and (b_imb[9000:] == 1).all()
     p_soft = RasterLocalizationParams(
         surround=False,
         variance_floor=True,
@@ -462,9 +469,7 @@ def test_zero_baseline_additive_null_calibration():
     rows_s, cols_s = 104, 108  # ~90% low-SD plateau, ~10% high-SD plateau
     base_s = np.full((600, rows_s, cols_s), 30.0, dtype=np.float32)
     sd_s = np.full((600, rows_s, cols_s), 2.0, dtype=np.float32)
-    sd_s[:, :, 92:] = (
-        4.5  # ~15% columns -> ~12% interior pixels (> 500 null vals)
-    )
+    sd_s[:, :, 92:] = 4.5  # ~15% columns -> ~12% interior pixels (> 500 null vals)
     ones_s = np.ones((600, rows_s * cols_s), dtype=np.float32)
     movie_s = base_s + null_movie(
         base_s.reshape(600, -1),
@@ -476,9 +481,7 @@ def test_zero_baseline_additive_null_calibration():
         seed=31,
         noise_var=(sd_s.reshape(600, -1) ** 2),
     )
-    loc_s = localize_sources(
-        movie_s, None, p_soft, base_s, sd_s, find_peaks=False
-    )
+    loc_s = localize_sources(movie_s, None, p_soft, base_s, sd_s, find_peaks=False)
     for sl in (slice(3, 88), slice(95, cols_s - 3)):
         reg = loc_s.act_im[3:-3, sl].ravel()
         med_r = float(np.median(reg))
@@ -487,9 +490,23 @@ def test_zero_baseline_additive_null_calibration():
         assert 0.65 * 2.576 < tail_r < 1.35 * 2.576
 
 
-def _sparse_scene(seed, rows=150, cols=170, n=120):
-    """A Z-scored movie on a few thin ROIs far apart (one at the frame's
-    border), with samples and whole frames missing: (dense, nans, valid)."""
+def _sparse_scene(
+    seed: int, rows: int = 150, cols: int = 170, n: int = 120
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return a Z-scored movie on a few thin ROIs far apart.
+
+    One of them is at the frame's border, with samples and whole frames
+    missing.
+
+    Returns
+    -------
+    dense : np.ndarray
+        The movie, (frames, rows, cols), NaN where missing.
+    nans : np.ndarray
+        Boolean mask of the missing samples, same shape.
+    valid : np.ndarray
+        Boolean mask of the ROI pixels, (rows, cols).
+    """
     rng = np.random.default_rng(seed)
     valid = np.zeros((rows, cols), bool)
     valid[0:6, 0:40] = True  # at the border
@@ -505,9 +522,11 @@ def _sparse_scene(seed, rows=150, cols=170, n=120):
 
 
 @pytest.mark.parametrize("surround", [True, False])
-def test_tiled_score_equals_the_whole_frame_score(surround):
-    """The score on rectangles around the valid pixels is the score on the
-    whole frame, bit for bit, whatever the tiling."""
+def test_tiled_score_equals_the_whole_frame_score(surround: bool) -> None:
+    """The score on rectangles around the valid pixels is the score on the whole frame.
+
+    It is so bit for bit, whatever the tiling.
+    """
     from giant_python.extraction.raster import localization as loc
 
     p = RasterLocalizationParams(surround=surround)
@@ -538,13 +557,15 @@ def test_tiled_score_equals_the_whole_frame_score(surround):
 
 
 @pytest.mark.parametrize("size", [3, 5])
-def test_nanmedfilt2_is_the_median_of_every_window(size):
-    """Sorting only the windows that hold a value gives, bit for bit, the
-    NaN-median of every window (the form it replaces): on mostly-NaN
+def test_nanmedfilt2_is_the_median_of_every_window(size: int) -> None:
+    """Sorting only the windows that hold a value gives the NaN-median of every window.
+
+    It does so bit for bit (the form it replaces): on mostly-NaN
     images with imaged islands, values at the border, infinite values
     (also +inf next to -inf, whose median is NaN), NaN of other bit
     patterns, an image without values and one without NaN, and images
-    smaller than the window. Neither form warns."""
+    smaller than the window. Neither form warns.
+    """
     import struct
     import warnings
 
@@ -552,13 +573,17 @@ def test_nanmedfilt2_is_the_median_of_every_window(size):
 
     from giant_python.extraction.raster.localization import nanmedfilt2
 
-    def every_window(a):
-        """The NaN-median of each pixel's window, all of them."""
+    def every_window(a: np.ndarray) -> np.ndarray:
+        """Return the NaN-median of each pixel's window, all of them.
+
+        Returns
+        -------
+        np.ndarray
+            The medians, the shape of a.
+        """
         m = (size - 1) // 2
         padded = np.pad(np.asarray(a, np.float64), m, constant_values=np.nan)
-        win = sliding_window_view(padded, (size, size)).reshape(
-            a.shape + (size * size,)
-        )
+        win = sliding_window_view(padded, (size, size)).reshape(a.shape + (size * size,))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             return np.nanmedian(win, axis=-1)
@@ -574,9 +599,7 @@ def test_nanmedfilt2_is_the_median_of_every_window(size):
     with_inf[8, 15], with_inf[53, 4] = np.inf, -np.inf
     other_nan = islands.copy()  # NaN as 0/0 gives it, and one with a payload
     other_nan[30, 60] = struct.unpack("d", struct.pack("Q", 0xFFF8 << 48))[0]
-    other_nan[6, 12] = struct.unpack(
-        "d", struct.pack("Q", (0x7FF8 << 48) + 1)
-    )[0]
+    other_nan[6, 12] = struct.unpack("d", struct.pack("Q", (0x7FF8 << 48) + 1))[0]
     other_nan[45:48, 70:75] = other_nan[30, 60]
     cases = [
         islands,
@@ -603,9 +626,11 @@ def test_nanmedfilt2_is_the_median_of_every_window(size):
     "size",
     [0, 2, 4, -3, 5.0, True, np.True_, "5", None, np.timedelta64(5, "D")],
 )
-def test_nanmedfilt2_wants_an_odd_window(size):
-    """A window that has no centre pixel is refused whatever the image
-    holds (the form it replaces raised ValueError for even sizes too)."""
+def test_nanmedfilt2_wants_an_odd_window(size: object) -> None:
+    """A window that has no centre pixel is refused whatever the image holds.
+
+    The form it replaces raised ValueError for even sizes too.
+    """
     from giant_python.extraction.raster.localization import nanmedfilt2
 
     for a in (np.full((3, 3), np.nan), np.eye(3)):
@@ -613,11 +638,13 @@ def test_nanmedfilt2_wants_an_odd_window(size):
             nanmedfilt2(a, size)
 
 
-def test_nanmedfilt2_checks_its_arguments_before_the_image():
-    """A window side given as a numpy integer of any width or as a 0-d
-    integer array is used as a Python int (13 * 13 does not fit an int8),
+def test_nanmedfilt2_checks_its_arguments_before_the_image() -> None:
+    """A window side given as a numpy integer of any width is used as a Python int.
+
+    The same holds for a 0-d integer array (13 * 13 does not fit an int8),
     and an array that is not an image is refused whether or not it holds
-    a value."""
+    a value.
+    """
     from giant_python.extraction.raster.localization import nanmedfilt2
 
     a = np.arange(6.0).reshape(2, 3)

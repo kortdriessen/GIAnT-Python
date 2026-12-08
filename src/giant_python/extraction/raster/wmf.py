@@ -1,6 +1,6 @@
 """Source seeds from whitened matched filtering of aligned raster trials.
 
-Port of GIAnT-MATLAB's ``findSourcesWMF.m`` at ``e61873b``. The input is
+Port of GIAnT-MATLAB's findSourcesWMF.m at e61873b. The input is
 (trials, rows, columns) with NaN outside each trial's imaged area. All
 positions, including anchors, are zero-based [row, column]. Ties in peak
 strength follow MATLAB's column-major search order.
@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+import numpy.typing as npt
 from scipy import ndimage, sparse
 from scipy.fft import fft2, ifft2
 from scipy.sparse.linalg import spsolve
@@ -71,18 +72,24 @@ def find_sources_wmf(
     info : dict
         Full-data images Z and F, source kernel K, noise autocorrelation R
         and per-seed value, n_trials and added (by deblending).
+
+    Raises
+    ------
+    ValueError
+        If act_t is not three-dimensional, a threshold is NaN or negative,
+        or exclude_mask does not match the trial image shape.
     """
     act_t = np.asarray(act_t)
     if act_t.ndim != 3:
         raise ValueError("act_t must have shape (trials, rows, columns)")
     # a NaN threshold compares false everywhere and would silently switch
     # a test off; only wmf_deblend_th may be infinite (no deblending)
-    given = dict(
-        wmf_peak_th=wmf_peak_th,
-        wmf_dip=wmf_dip,
-        wmf_deblend_th=wmf_deblend_th,
-        nan_thresh=nan_thresh,
-    )
+    given = {
+        "wmf_peak_th": wmf_peak_th,
+        "wmf_dip": wmf_dip,
+        "wmf_deblend_th": wmf_deblend_th,
+        "nan_thresh": nan_thresh,
+    }
     for name, value in given.items():
         if not value >= 0:
             raise ValueError(f"{name} must be nonnegative, not {value!r}")
@@ -110,10 +117,7 @@ def find_sources_wmf(
     z = _combine_trials(z_t, nan_thresh)
     f, k, r, flt = _wmf_image(z)
     zh = (
-        tuple(
-            _combine_trials(z_t[ids], nan_thresh)
-            for ids in (imaged[::2], imaged[1::2])
-        )
+        tuple(_combine_trials(z_t[ids], nan_thresh) for ids in (imaged[::2], imaged[1::2]))
         if use_halves
         else ()
     )
@@ -143,13 +147,27 @@ def find_sources_wmf(
     seeds, values, counts, added = _finish_seeds(
         seeds, values, added, anchors, z, z_a, mask, min_trials
     )
-    return seeds, dict(
-        Z=z, F=f, K=k, R=r, value=values, n_trials=counts, added=added
-    )
+    return seeds, {
+        "Z": z,
+        "F": f,
+        "K": k,
+        "R": r,
+        "value": values,
+        "n_trials": counts,
+        "added": added,
+    }
 
 
-def _trial_images(act_t):
-    """Return per-trial robust z images and neighbourhood activity (zT, zA)."""
+def _trial_images(act_t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return per-trial robust z images and neighbourhood activity (zT, zA).
+
+    Returns
+    -------
+    z_t : np.ndarray
+        Per-trial robust z images, NaN for unmeasured trials.
+    z_a : np.ndarray
+        Per-trial maximum over the 3 x 3 neighbourhood of the smoothed z image.
+    """
     z_t = np.full(act_t.shape, np.nan)
     z_a = np.full(act_t.shape, -np.inf)
     dy, dx = np.mgrid[-3:4, -3:4]
@@ -167,8 +185,14 @@ def _trial_images(act_t):
     return z_t, z_a
 
 
-def _combine_trials(z_t, nan_thresh):
-    """Robustly standardize the trial mean after the missing-coverage cut."""
+def _combine_trials(z_t: np.ndarray, nan_thresh: float) -> np.ndarray:
+    """Robustly standardize the trial mean after the missing-coverage cut.
+
+    Returns
+    -------
+    np.ndarray
+        Standardized trial-mean image, NaN where too many trials are missing.
+    """
     measured = ~np.isnan(z_t)
     n = measured.sum(axis=0)
     sums = np.sum(z_t, axis=0, where=measured, initial=0.0)
@@ -178,15 +202,27 @@ def _combine_trials(z_t, nan_thresh):
     return _robust_z(mean)
 
 
-def _robust_z(a):
-    """Standardize the measured pixels by their median and robust scale."""
+def _robust_z(a: np.ndarray) -> np.ndarray:
+    """Standardize the measured pixels by their median and robust scale.
+
+    Returns
+    -------
+    np.ndarray
+        The image minus its median, divided by its robust scale.
+    """
     v = a[~np.isnan(a)]
     med = np.median(v) if v.size else np.nan
     return (a - med) / _robust_scale(v)
 
 
-def _robust_scale(v):
-    """Return the MAD scale with sample SD and unit-scale fallbacks."""
+def _robust_scale(v: np.ndarray) -> float:
+    """Return the MAD scale with sample SD and unit-scale fallbacks.
+
+    Returns
+    -------
+    float
+        The scaled median absolute deviation, or the sample SD, or 1.0.
+    """
     if v.size < 2:
         return 1.0
     s = np.median(np.abs(v - np.median(v))) / _MAD_SCALE
@@ -195,8 +231,14 @@ def _robust_scale(v):
     return s if s > 0 else 1.0
 
 
-def _filt_nan(a, k):
-    """Correlate with zero padding, normalizing by the measured weights."""
+def _filt_nan(a: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """Correlate with zero padding, normalizing by the measured weights.
+
+    Returns
+    -------
+    np.ndarray
+        The filtered image, NaN where a is unmeasured.
+    """
     measured = ~np.isnan(a)
     weights = ndimage.correlate(measured.astype(float), k, mode="constant")
     values = ndimage.correlate(np.where(measured, a, 0), k, mode="constant")
@@ -204,8 +246,20 @@ def _filt_nan(a, k):
     return np.divide(values, weights, out=out, where=measured)
 
 
-def _wmf_image(z):
-    """Return F, K, R and the normalized frequency-domain filter for Z."""
+def _wmf_image(z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, _Filter]:
+    """Return F, K, R and the normalized frequency-domain filter for Z.
+
+    Returns
+    -------
+    f : np.ndarray
+        Normalized matched-filter image.
+    k : np.ndarray
+        Source kernel.
+    r : np.ndarray
+        Noise autocorrelation.
+    flt : _Filter
+        Normalized frequency-domain filter.
+    """
     khw, ahw = 4, 7
     k = _source_kernel(z, khw)
     active = ndimage.binary_dilation(z > 3, structure=disk_strel(3))
@@ -240,8 +294,20 @@ def _wmf_image(z):
     return (f - flt.med) / flt.sc, k, r, flt
 
 
-def _patch_centroid(weights, rows, cols, fallback):
-    """Return the weighted patch centre, or the fallback for zero mass."""
+def _patch_centroid(
+    weights: np.ndarray,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    fallback: tuple[float, float],
+) -> tuple[float, float]:
+    """Return the weighted patch centre, or the fallback for zero mass.
+
+    Returns
+    -------
+    tuple[float, float]
+        Zero-based (row, column) centroid, or fallback when the weights sum
+        to zero.
+    """
     # MATLAB sums these at most nine terms in column-major sequence, in
     # one-based coordinates. NumPy sum may use a different reduction tree.
     moments = (weights, weights * (rows[:, None] + 1), weights * (cols + 1))
@@ -251,8 +317,14 @@ def _patch_centroid(weights, rows, cols, fallback):
     return fallback
 
 
-def _kernel_patch(z, row, col, x, y):
-    """Sample the patch around a strong maximum at its weighted centroid."""
+def _kernel_patch(z: np.ndarray, row: int, col: int, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Sample the patch around a strong maximum at its weighted centroid.
+
+    Returns
+    -------
+    np.ndarray
+        The interpolated patch on the (y, x) offset grid.
+    """
     rr = np.arange(row - 1, row + 2)
     cc = np.arange(col - 1, col + 2)
     w = z[np.ix_(rr, cc)]
@@ -261,8 +333,14 @@ def _kernel_patch(z, row, col, x, y):
     return interp2_linear(z, y + cy, x + cx)
 
 
-def _source_kernel(z, hw):
-    """Estimate a source patch from isolated maxima or Gaussian widths."""
+def _source_kernel(z: np.ndarray, hw: int) -> np.ndarray:
+    """Estimate a source patch from isolated maxima or Gaussian widths.
+
+    Returns
+    -------
+    np.ndarray
+        The kernel, normalized to unit sum, of shape (2 * hw + 1, 2 * hw + 1).
+    """
     h, w = z.shape
     axis = np.arange(-hw, hw + 1)
     x, y = np.meshgrid(axis, axis)
@@ -271,9 +349,7 @@ def _source_kernel(z, hw):
     cols, rows = np.nonzero(is_max.T)
     v = e[rows, cols]
     dy, dx = np.mgrid[-6:7, -6:7]
-    near = ndimage.correlate(
-        is_max.astype(np.uint8), np.hypot(dx, dy) <= 6, mode="constant"
-    )
+    near = ndimage.correlate(is_max.astype(np.uint8), np.hypot(dx, dy) <= 6, mode="constant")
     # MATLAB's strict 1-based interval (hw + 1, H - hw - 1).
     use = (
         (near[rows, cols] == 1)
@@ -302,15 +378,28 @@ def _source_kernel(z, hw):
     return k / k.sum()
 
 
-def _finish_kernel(k, x, y, hw):
-    """Subtract the border median, impose half-turn symmetry and truncate."""
+def _finish_kernel(k: np.ndarray, x: np.ndarray, y: np.ndarray, hw: int) -> np.ndarray:
+    """Subtract the border median, impose half-turn symmetry and truncate.
+
+    Returns
+    -------
+    np.ndarray
+        The symmetrized kernel, zero outside radius hw + 0.5.
+    """
     # Concatenating all four edges counts each corner twice.
     k = k - np.median(np.r_[k[0], k[-1], k[:, 0], k[:, -1]])
     return (k + k[::-1, ::-1]) / 2 * (np.hypot(x, y) <= hw + 0.5)
 
 
-def _peak_widths(z):
-    """Estimate Gaussian row and column widths from strong peak curvature."""
+def _peak_widths(z: np.ndarray) -> tuple[float, float] | np.ndarray:
+    """Estimate Gaussian row and column widths from strong peak curvature.
+
+    Returns
+    -------
+    tuple[float, float] or np.ndarray
+        Row and column widths, clipped to [0.4, 3]; (1.0, 1.0) when fewer than
+        five valid peaks are found.
+    """
     e = np.where(np.isnan(z), -np.inf, z)
     is_max = (e == ordfilt3x3(e, 9)) & (e > 10)
     r, c = np.nonzero(is_max[1:-1, 1:-1])
@@ -327,16 +416,28 @@ def _peak_widths(z):
     return np.clip(np.median(widths, axis=1), 0.4, 3)
 
 
-def _apply_filt(flt, z):
-    """Apply an existing whitened matched filter and its normalization."""
+def _apply_filt(flt: _Filter, z: np.ndarray) -> np.ndarray:
+    """Apply an existing whitened matched filter and its normalization.
+
+    Returns
+    -------
+    np.ndarray
+        The normalized filtered image, NaN where z is unmeasured.
+    """
     measured = ~np.isnan(z)
     transformed = fft2(np.where(measured, z, 0), s=flt.nf)
     f = ifft2(transformed * flt.ks).real[: z.shape[0], : z.shape[1]]
     return np.where(measured, (f - flt.med) / flt.sc, np.nan)
 
 
-def _half_norm(flt, zh):
-    """Normalize the full-data filter on a half's combined image."""
+def _half_norm(flt: _Filter, zh: np.ndarray) -> _Filter:
+    """Normalize the full-data filter on a half's combined image.
+
+    Returns
+    -------
+    _Filter
+        A copy of the filter with the half image's median and scale.
+    """
     fl = _Filter(flt.ks, flt.nf, 0.0, 1.0)
     f = _apply_filt(fl, zh)
     values = f[~np.isnan(f)]
@@ -345,8 +446,20 @@ def _half_norm(flt, zh):
     return fl
 
 
-def _candidates(f, z_a, exclude_mask, peak_th, min_trials):
-    """Return eligible maxima as sorted zero-based [row, column, value]."""
+def _candidates(
+    f: np.ndarray,
+    z_a: np.ndarray,
+    exclude_mask: np.ndarray,
+    peak_th: float,
+    min_trials: int,
+) -> np.ndarray:
+    """Return eligible maxima as sorted zero-based [row, column, value].
+
+    Returns
+    -------
+    np.ndarray
+        Array of shape (n, 3), strongest first.
+    """
     e = np.where(np.isnan(f), -np.inf, f)
     maxima = (e == ordfilt3x3(e, 9)) & (e > peak_th)
     cols, rows = np.nonzero(maxima.T)  # MATLAB find visits columns first.
@@ -354,13 +467,24 @@ def _candidates(f, z_a, exclude_mask, peak_th, min_trials):
     ok = ~exclude_mask[rows, cols] & (active >= min_trials)
     rows, cols = rows[ok], cols[ok]
     values = e[rows, cols]
-    return np.column_stack((rows, cols, values))[
-        np.argsort(-values, kind="stable")
-    ]
+    return np.column_stack((rows, cols, values))[np.argsort(-values, kind="stable")]
 
 
-def _resolved(weak, strong, distance, f, fh, dip):
-    """Check the dip between two maxima in the full image and both halves."""
+def _resolved(
+    weak: np.ndarray,
+    strong: np.ndarray,
+    distance: float,
+    f: np.ndarray,
+    fh: tuple[np.ndarray, ...],
+    dip: float,
+) -> bool:
+    """Check the dip between two maxima in the full image and both halves.
+
+    Returns
+    -------
+    bool
+        True if the dip is deep enough in every available image.
+    """
     t = np.linspace(0, 1, max(3, int(np.ceil(4 * distance))))
     rows = weak[0] + t * (strong[0] - weak[0])
     cols = weak[1] + t * (strong[1] - weak[1])
@@ -378,8 +502,16 @@ def _resolved(weak, strong, distance, f, fh, dip):
     return True
 
 
-def _keep_candidates(cand, f, fh, dip):
-    """Keep separate maxima only if every available image resolves them."""
+def _keep_candidates(
+    cand: np.ndarray, f: np.ndarray, fh: tuple[np.ndarray, ...], dip: float
+) -> np.ndarray:
+    """Keep separate maxima only if every available image resolves them.
+
+    Returns
+    -------
+    np.ndarray
+        The retained rows of cand.
+    """
     keep = np.ones(len(cand), dtype=bool)
     for i, weak in enumerate(cand):
         distances = np.hypot(cand[:i, 0] - weak[0], cand[:i, 1] - weak[1])
@@ -390,8 +522,14 @@ def _keep_candidates(cand, f, fh, dip):
     return cand[keep]
 
 
-def _centroids(z, kept):
-    """Return the positive-Z centroids around the retained integer maxima."""
+def _centroids(z: np.ndarray, kept: np.ndarray) -> np.ndarray:
+    """Return the positive-Z centroids around the retained integer maxima.
+
+    Returns
+    -------
+    np.ndarray
+        Zero-based [row, column] centroids, shape (n, 2).
+    """
     seeds = kept[:, :2].copy()
     height, width = z.shape
     for p, (r, c) in zip(seeds, seeds.astype(np.intp)):
@@ -402,8 +540,29 @@ def _centroids(z, kept):
     return seeds
 
 
-def _finish_seeds(seeds, values, added, anchors, z, z_a, mask, min_trials):
-    """Restore gap anchors, then check final activity and soma exclusion."""
+def _finish_seeds(
+    seeds: np.ndarray,
+    values: np.ndarray,
+    added: np.ndarray,
+    anchors: np.ndarray,
+    z: np.ndarray,
+    z_a: np.ndarray,
+    mask: np.ndarray,
+    min_trials: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Restore gap anchors, then check final activity and soma exclusion.
+
+    Returns
+    -------
+    seeds : np.ndarray
+        Surviving seed positions.
+    values : np.ndarray
+        Their peak values.
+    n_trials : np.ndarray
+        Number of trials with activity at each surviving seed.
+    added : np.ndarray
+        Boolean flags for seeds added by deblending.
+    """
     rounded = matlab_round(seeds + 1).astype(np.intp) - 1
     gap = np.isnan(z[tuple(rounded.T)])
     seeds = seeds.copy()
@@ -415,8 +574,31 @@ def _finish_seeds(seeds, values, added, anchors, z, z_a, mask, min_trials):
     return seeds[ok], values[ok], n_trials[ok], added[ok]
 
 
-def _deblend(z, zh, seeds, values, k, flt, th, merge_px, mask, anchors):
-    """Fit source positions and add reproducible nearby residual maxima."""
+def _deblend(
+    z: np.ndarray,
+    zh: tuple[np.ndarray, ...],
+    seeds: np.ndarray,
+    values: np.ndarray,
+    k: np.ndarray,
+    flt: _Filter,
+    th: float,
+    merge_px: float,
+    mask: np.ndarray,
+    anchors: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit source positions and add reproducible nearby residual maxima.
+
+    Returns
+    -------
+    p : np.ndarray
+        Fitted seed positions, strongest first.
+    values : np.ndarray
+        Their peak values.
+    added : np.ndarray
+        Boolean flags for seeds added by deblending.
+    anchors : np.ndarray
+        Integer anchor positions of the seeds.
+    """
     max_shift, min_sep = 1.5, 1.0
     hw = (k.shape[0] - 1) // 2
     kg = CubicInterpolant(k)
@@ -430,15 +612,11 @@ def _deblend(z, zh, seeds, values, k, flt, th, merge_px, mask, anchors):
     if any(np.isnan(h.med) for h in half_filters):
         attempts = 0
     for _ in range(attempts):
-        point, value = _residual_peak(
-            _apply_filt(flt, residual), p, merge_px, min_sep, rejected
-        )
+        point, value = _residual_peak(_apply_filt(flt, residual), p, merge_px, min_sep, rejected)
         if value < th:
             break
         if not all(
-            _peak_near(
-                _apply_filt(hflt, _residual_fixed(half, p, kg, hw)), point
-            )
+            _peak_near(_apply_filt(hflt, _residual_fixed(half, p, kg, hw)), point)
             >= th / np.sqrt(2)
             for half, hflt in zip(zh, half_filters)
         ):
@@ -462,8 +640,22 @@ def _deblend(z, zh, seeds, values, k, flt, th, merge_px, mask, anchors):
     return p[order], values[order], added[order], anchors[order]
 
 
-def _residual_peak(f, p, merge_px, min_sep, rejected):
-    """Find the strongest residual maximum in the allowed annular region."""
+def _residual_peak(
+    f: np.ndarray,
+    p: np.ndarray,
+    merge_px: float,
+    min_sep: float,
+    rejected: np.ndarray,
+) -> tuple[tuple[int, ...], float]:
+    """Find the strongest residual maximum in the allowed annular region.
+
+    Returns
+    -------
+    point : tuple[int, ...]
+        Zero-based (row, column) of the maximum.
+    value : float
+        Filtered residual value at that point.
+    """
     f = np.where(np.isnan(f), -np.inf, f)
     f[f < ordfilt3x3(f, 9)] = -np.inf
     distance = np.full(f.shape, np.inf)
@@ -480,8 +672,26 @@ def _residual_peak(f, p, merge_px, min_sep, rejected):
     return point, f[point]
 
 
-def _fit_seeds(z, p, p0, kg, hw, valid, max_shift):
-    """Fit amplitudes and bounded positions, then return the image residual."""
+def _fit_seeds(
+    z: np.ndarray,
+    p: np.ndarray,
+    p0: np.ndarray,
+    kg: CubicInterpolant,
+    hw: int,
+    valid: np.ndarray,
+    max_shift: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fit amplitudes and bounded positions, then return the image residual.
+
+    Returns
+    -------
+    p : np.ndarray
+        Fitted positions.
+    amp : np.ndarray
+        Fitted amplitudes.
+    residual : np.ndarray
+        The image minus the fitted sources.
+    """
     for _ in range(6):
         a, pix = _design(p, kg, hw, *z.shape, valid, deriv=True)
         x = _ridge_ls(a, z.T.flat[pix]).reshape(-1, 3)
@@ -496,13 +706,29 @@ def _fit_seeds(z, p, p0, kg, hw, valid, max_shift):
     return p, amp, residual
 
 
-def _residual_fixed(z, p, kg, hw):
-    """Fit amplitudes at fixed positions and return the residual."""
+def _residual_fixed(z: np.ndarray, p: np.ndarray, kg: CubicInterpolant, hw: int) -> np.ndarray:
+    """Fit amplitudes at fixed positions and return the residual.
+
+    Returns
+    -------
+    np.ndarray
+        The image minus the fitted sources.
+    """
     return _fit_amplitudes(z, p, kg, hw, ~np.isnan(z))[1]
 
 
-def _fit_amplitudes(z, p, kg, hw, valid):
-    """Return ridge amplitudes and the image minus the fitted sources."""
+def _fit_amplitudes(
+    z: np.ndarray, p: np.ndarray, kg: CubicInterpolant, hw: int, valid: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ridge amplitudes and the image minus the fitted sources.
+
+    Returns
+    -------
+    amp : np.ndarray
+        Ridge-regularized source amplitudes.
+    residual : np.ndarray
+        The image minus the fitted sources.
+    """
     a, pix = _design(p, kg, hw, *z.shape, valid, deriv=False)
     obs = z.T.flat[pix]
     amp = _ridge_ls(a, obs)
@@ -511,8 +737,14 @@ def _fit_amplitudes(z, p, kg, hw, valid):
     return amp, residual
 
 
-def _ridge_ls(a, z):
-    """Solve the ridge-regularized sparse normal equations."""
+def _ridge_ls(a: sparse.csc_matrix, z: np.ndarray) -> np.ndarray:
+    """Solve the ridge-regularized sparse normal equations.
+
+    Returns
+    -------
+    np.ndarray
+        The least-squares solution, one value per column of a.
+    """
     if not a.nnz:
         return np.zeros(a.shape[1])
     gram = (a.T @ a).tocsc()
@@ -521,17 +753,31 @@ def _ridge_ls(a, z):
     return spsolve(gram, a.T @ z)
 
 
-def _design(p, kg, hw, height, width, valid, deriv):
-    """Build the sparse source design and its column-major pixel list."""
+def _design(
+    p: np.ndarray,
+    kg: CubicInterpolant,
+    hw: int,
+    height: int,
+    width: int,
+    valid: np.ndarray,
+    deriv: bool,
+) -> tuple[sparse.csc_matrix, np.ndarray]:
+    """Build the sparse source design and its column-major pixel list.
+
+    Returns
+    -------
+    a : scipy.sparse.csc_matrix
+        Sparse design matrix, one column per source (and per derivative).
+    pix : np.ndarray
+        Sorted column-major linear indices of the pixels in the fitted patches.
+    """
     # List the pixels in each fitted patch in MATLAB's column-major order.
     offsets = np.arange(-hw, hw + 1)
     dc, dr = np.meshgrid(offsets, offsets, indexing="ij")
     centers = matlab_round(p + 1).astype(np.intp) - 1
     rows = centers[:, 0, None] + dr.ravel()
     cols = centers[:, 1, None] + dc.ravel()
-    seed, offset = np.nonzero(
-        (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
-    )
+    seed, offset = np.nonzero((rows >= 0) & (rows < height) & (cols >= 0) & (cols < width))
     rows, cols = rows[seed, offset], cols[seed, offset]
     measured = valid[rows, cols]
     rows, cols, seed = rows[measured], cols[measured], seed[measured]
@@ -540,12 +786,8 @@ def _design(p, kg, hw, height, width, valid, deriv):
     samples = [_nan_to_zero(kg(y, x))]
     if deriv:
         e = 0.25
-        ky = (_nan_to_zero(kg(y + e, x)) - _nan_to_zero(kg(y - e, x))) / (
-            2 * e
-        )
-        kx = (_nan_to_zero(kg(y, x + e)) - _nan_to_zero(kg(y, x - e))) / (
-            2 * e
-        )
+        ky = (_nan_to_zero(kg(y + e, x)) - _nan_to_zero(kg(y - e, x))) / (2 * e)
+        kx = (_nan_to_zero(kg(y, x + e)) - _nan_to_zero(kg(y, x - e))) / (2 * e)
         samples.extend((ky, kx))
     pix, indices = np.unique(rows + height * cols, return_inverse=True)
     nb = len(samples)
@@ -559,13 +801,25 @@ def _design(p, kg, hw, height, width, valid, deriv):
     return a, pix
 
 
-def _nan_to_zero(x):
-    """Replace NaNs by zero in interpolated source samples."""
+def _nan_to_zero(x: np.ndarray) -> np.ndarray:
+    """Replace NaNs by zero in interpolated source samples.
+
+    Returns
+    -------
+    np.ndarray
+        The samples with NaNs set to zero.
+    """
     return np.where(np.isnan(x), 0, x)
 
 
-def _window3(p, shape):
-    """Slices for the image's 3 x 3 neighbourhood around a rounded point."""
+def _window3(p: npt.ArrayLike, shape: tuple[int, ...]) -> tuple[slice, slice]:
+    """Slices for the image's 3 x 3 neighbourhood around a rounded point.
+
+    Returns
+    -------
+    tuple[slice, slice]
+        Row and column slices clipped to the image.
+    """
     r, c = matlab_round(np.asarray(p) + 1).astype(np.intp) - 1
     return (
         slice(max(r - 1, 0), max(0, min(r + 2, shape[0]))),
@@ -573,6 +827,12 @@ def _window3(p, shape):
     )
 
 
-def _peak_near(f, p):
-    """Return the largest measured value in a clipped 3 x 3 neighbourhood."""
+def _peak_near(f: np.ndarray, p: npt.ArrayLike) -> float:
+    """Return the largest measured value in a clipped 3 x 3 neighbourhood.
+
+    Returns
+    -------
+    float
+        The largest non-NaN value, or -inf if there is none.
+    """
     return np.fmax.reduce(f[_window3(p, f.shape)].ravel(), initial=-np.inf)

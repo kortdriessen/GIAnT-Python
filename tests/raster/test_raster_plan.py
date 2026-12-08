@@ -1,5 +1,6 @@
 """Tests of SiLo's path-level plan (alignment, sources, pixels, groups)."""
 
+import itertools
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -32,45 +33,118 @@ NAN = np.nan
 
 # sources of the synthetic path (scene coordinates): four apart, and a pair
 # four pixels from each other
-SOURCES = np.array(
-    [[14, 16], [14, 60], [40, 30], [52, 70], [30, 50], [30, 54]], dtype=float
-)
+SOURCES = np.array([[14, 16], [14, 60], [40, 30], [52, 70], [30, 50], [30, 54]], dtype=float)
 SHIFTS = np.array([[0, 0], [1, -1], [-1, 2], [2, 1], [0, -2]], dtype=float)
 
 
-def _blobs(shape, centres, amps, sigma, shift):
-    """Gaussian blobs at ``centres + shift``."""
+def _blobs(
+    shape: tuple[int, int],
+    centres: np.ndarray,
+    amps: np.ndarray,
+    sigma: float,
+    shift: np.ndarray,
+) -> np.ndarray:
+    """Return Gaussian blobs at centres + shift.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Image shape.
+    centres : np.ndarray
+        Blob centres (n, 2).
+    amps : np.ndarray
+        Blob amplitudes.
+    sigma : float
+        Blob width.
+    shift : np.ndarray
+        Shift of the centres (2,).
+
+    Returns
+    -------
+    np.ndarray
+        The image of the blobs.
+    """
     rr, cc = np.mgrid[: shape[0], : shape[1]].astype(float)
     im = np.zeros(shape)
     for (r0, c0), a in zip(centres, amps):
-        im += a * np.exp(
-            -((rr - r0 - shift[0]) ** 2 + (cc - c0 - shift[1]) ** 2)
-            / (2 * sigma**2)
-        )
+        im += a * np.exp(-((rr - r0 - shift[0]) ** 2 + (cc - c0 - shift[1]) ** 2) / (2 * sigma**2))
     return im
 
 
-def _peaks(shape, centres, amp, sigma, shift):
-    """Narrow peaks at ``centres + shift``: Gaussians integrated over each
-    pixel, the model that seeding fits (activity images are sharper than
-    the PSF, and a sampled Gaussian would leave residual peaks)."""
+def _peaks(
+    shape: tuple[int, int],
+    centres: np.ndarray,
+    amp: float,
+    sigma: float,
+    shift: np.ndarray,
+) -> np.ndarray:
+    """Return narrow peaks at centres + shift.
 
-    def axis(n, mu):
-        """Integral of the Gaussian over each of n pixels."""
+    The peaks are Gaussians integrated over each
+    pixel, the model that seeding fits (activity images are sharper than
+    the PSF, and a sampled Gaussian would leave residual peaks).
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Image shape.
+    centres : np.ndarray
+        Peak centres (n, 2).
+    amp : float
+        Peak amplitude.
+    sigma : float
+        Peak width.
+    shift : np.ndarray
+        Shift of the centres (2,).
+
+    Returns
+    -------
+    np.ndarray
+        The image of the peaks.
+    """
+
+    def axis(n: int, mu: float) -> np.ndarray:
+        """Return the integral of the Gaussian over each of n pixels.
+
+        Parameters
+        ----------
+        n : int
+            Number of pixels.
+        mu : float
+            Centre of the Gaussian.
+
+        Returns
+        -------
+        np.ndarray
+            The integral over each pixel.
+        """
         edges = (np.arange(n + 1) - 0.5 - mu) / (np.sqrt(2) * sigma)
         return np.sqrt(np.pi / 2) * sigma * np.diff(erf(edges))
 
     im = np.zeros(shape)
     for r0, c0 in centres:
-        im += amp * np.outer(
-            axis(shape[0], r0 + shift[0]), axis(shape[1], c0 + shift[1])
-        )
+        im += amp * np.outer(axis(shape[0], r0 + shift[0]), axis(shape[1], c0 + shift[1]))
     return im
 
 
-def _synthetic_trials(shape=(64, 84), seed=0):
-    """Five trials of one scene at SHIFTS, with an imaged region, two
-    channels, and activity images that peak at SOURCES."""
+def _synthetic_trials(shape: tuple[int, int] = (64, 84), seed: int = 0) -> list[TrialImages]:
+    """Return five trials of one scene at SHIFTS.
+
+    The trials have an imaged region, two
+    channels, and activity images that peak at SOURCES.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Image shape.
+    seed : int
+        Seed of the random generator.
+
+    Returns
+    -------
+    list of TrialImages
+        The five trials.
+    """
     rng = np.random.default_rng(seed)
     scene_c = rng.uniform([6, 6], [shape[0] - 6, shape[1] - 6], (40, 2))
     scene_a = rng.uniform(50, 150, 40)
@@ -95,20 +169,27 @@ def _synthetic_trials(shape=(64, 84), seed=0):
 
 
 @pytest.fixture(scope="module")
-def synthetic_plan():
-    """The plan of the synthetic path, and its intermediates."""
+def synthetic_plan() -> tuple[ExtractionPlan, dict]:
+    """Return the plan of the synthetic path, and its intermediates.
+
+    Returns
+    -------
+    tuple
+        The plan and the details dict filled by :func:`plan_path`.
+    """
     details = {}
-    plan = plan_path(
-        _synthetic_trials(), params=PlanParams(peak_th=12.0), details=details
-    )
+    plan = plan_path(_synthetic_trials(), params=PlanParams(peak_th=12.0), details=details)
     return plan, details
 
 
-def test_plan_params():
-    """Radii follow MATLAB (selRadius = ceil(2 dXY); zones of
+def test_plan_params() -> None:
+    """Radii follow MATLAB and options are validated.
+
+    Radii follow MATLAB (selRadius = ceil(2 dXY); zones of
     ceil(1.5 sigma + (validKernel - 1) / 2): MATLAB's 3 x 3 gives
     ceil(1.5 sigma + 1), the default 5 x 5 one more); options are
-    validated."""
+    validated.
+    """
     p = PlanParams()
     assert p.valid_kernel == 5
     assert p.sel_radius == 6 and p.zone_radius == 4
@@ -123,10 +204,13 @@ def test_plan_params():
         PlanParams(d_xy=0)
 
 
-def test_group_sources_zones_and_order():
-    """Sources whose zones (5 x 5 squares for radius 3) touch form a group;
+def test_group_sources_zones_and_order() -> None:
+    """Sources whose zones touch form a group, and groups come in MATLAB's order.
+
+    Sources whose zones (5 x 5 squares for radius 3) touch form a group;
     groups come in MATLAB's order, by the first pixel of their zone column
-    by column; pixels are the group's disks within the selected pixels."""
+    by column; pixels are the group's disks within the selected pixels.
+    """
     sel = np.ones((40, 60), bool)
     sel[:, 30] = False
     # (row, col): b and c touch through adjacent zones (5 columns apart);
@@ -157,9 +241,12 @@ def test_group_sources_zones_and_order():
         group_sources(rows, cols, np.zeros_like(sel), 3, 6)
 
 
-def test_combined_activity_image():
-    """The trials' mean (NaN where any trial is NaN), scaled to a maximum
-    of 10 to 100, minus its 5 x 5 NaN-median."""
+def test_combined_activity_image() -> None:
+    """Check the trials' mean, scaled and minus its NaN-median.
+
+    The trials' mean (NaN where any trial is NaN), scaled to a maximum
+    of 10 to 100, minus its 5 x 5 NaN-median.
+    """
     rng = np.random.default_rng(1)
     act = rng.uniform(0.001, 0.002, (3, 12, 14))
     act[:, 6, 7] = 0.04
@@ -168,25 +255,24 @@ def test_combined_activity_image():
     assert np.isnan(im[0, 0]) and nan_frac[0, 0] == pytest.approx(1 / 3)
     scaled = act.mean(axis=0) / 1e-3
     np.testing.assert_allclose(im[6, 7] + med[6, 7], 40.0)
-    np.testing.assert_allclose(
-        med[3, 3], np.median(scaled[1:6, 1:6]), rtol=1e-12
-    )
+    np.testing.assert_allclose(med[3, 3], np.median(scaled[1:6, 1:6]), rtol=1e-12)
     empty = combined_activity_image(act[:0], 0.33)
     assert all(np.isnan(x).all() for x in empty)
 
 
-def test_plan_of_a_synthetic_path(synthetic_plan):
-    """Shifts, valid trials, sources, selected pixels and groups of a path
-    with known sources."""
+def test_plan_of_a_synthetic_path(synthetic_plan: tuple[ExtractionPlan, dict]) -> None:
+    """Check a path with known sources.
+
+    Shifts, valid trials, sources, selected pixels and groups of a path
+    with known sources.
+    """
     plan, details = synthetic_plan
     assert plan.shape == (64, 84) and plan.n_trials == 5
     np.testing.assert_array_equal(plan.valid_trials, np.arange(5))
     np.testing.assert_array_equal(plan.aligned_trials, np.arange(5))
     assert (plan.corr > 0.99).all() and plan.corr_thresh <= 0.9
     # shifts are relative to the template's reference trial
-    np.testing.assert_allclose(
-        plan.shifts - plan.shifts[0], SHIFTS - SHIFTS[0], atol=0.1
-    )
+    np.testing.assert_allclose(plan.shifts - plan.shifts[0], SHIFTS - SHIFTS[0], atol=0.1)
     assert plan.n_sources == 6
     # each source is where it was put, in every trial's own frame
     for t in range(5):
@@ -219,19 +305,15 @@ def test_plan_of_a_synthetic_path(synthetic_plan):
         members = np.zeros(plan.shape, bool)
         for k in g.sources:
             members |= plan.source_mask(k)
-        crop = members[
-            g.row0 : g.row0 + g.sel.shape[0], g.col0 : g.col0 + g.sel.shape[1]
-        ]
+        crop = members[g.row0 : g.row0 + g.sel.shape[0], g.col0 : g.col0 + g.sel.shape[1]]
         np.testing.assert_array_equal(crop, g.sel)
         assert members.sum() == g.sel.sum() == g.pixels.size
         np.testing.assert_array_equal(
             g.sources_rc,
-            np.column_stack(
-                [
-                    plan.source_rows[g.sources] - g.row0,
-                    plan.source_cols[g.sources] - g.col0,
-                ]
-            ),
+            np.column_stack([
+                plan.source_rows[g.sources] - g.row0,
+                plan.source_cols[g.sources] - g.col0,
+            ]),
         )
     # images: the mean of the aligned trials, NaN ignored
     assert plan.mean_im.shape == (64, 84, 2)
@@ -242,10 +324,13 @@ def test_plan_of_a_synthetic_path(synthetic_plan):
     assert details["med_im"].shape == plan.shape
 
 
-def test_plan_leaves_out_bad_and_missing_trials():
-    """A trial that was not localized, one that is not kept, one without an
+def test_plan_leaves_out_bad_and_missing_trials() -> None:
+    """Trials that are bad or missing are not valid.
+
+    A trial that was not localized, one that is not kept, one without an
     activity image and one that does not match the others are not valid;
-    sources are seeded from the rest."""
+    sources are seeded from the rest.
+    """
     trials = _synthetic_trials()
     shape = trials[0].act_im.shape
     noise = np.random.default_rng(7).uniform(10, 30, shape)
@@ -255,9 +340,7 @@ def test_plan_leaves_out_bad_and_missing_trials():
     everything = trials + [None, odd, blank, trials[2]]
     keep = np.ones(len(everything), bool)
     keep[8] = False
-    plan = plan_path(
-        everything, params=PlanParams(peak_th=12.0), keep_trials=keep
-    )
+    plan = plan_path(everything, params=PlanParams(peak_th=12.0), keep_trials=keep)
     np.testing.assert_array_equal(plan.keep_trials, keep & (np.arange(9) != 5))
     np.testing.assert_array_equal(plan.valid_trials, np.arange(5))
     np.testing.assert_array_equal(plan.aligned_trials, [0, 1, 2, 3, 4, 6])
@@ -270,9 +353,12 @@ def test_plan_leaves_out_bad_and_missing_trials():
         plan_path([None, None])
 
 
-def test_plan_soma_mask_and_given_seeds():
-    """No source is seeded in the soma mask (smaller masks sit top left);
-    given seeds replace the seeding."""
+def test_plan_soma_mask_and_given_seeds() -> None:
+    """No source is seeded in the soma mask; given seeds replace the seeding.
+
+    No source is seeded in the soma mask (smaller masks sit top left);
+    given seeds replace the seeding.
+    """
     trials = _synthetic_trials()
     soma = np.zeros((40, 45), bool)
     soma[:25, :30] = True  # covers the source at (14, 16)
@@ -280,9 +366,7 @@ def test_plan_soma_mask_and_given_seeds():
     assert plan.n_sources == 5
     assert plan.soma_mask.shape == plan.shape and plan.soma_mask.sum() == 750
     assert not plan.soma_mask[plan.source_rows, plan.source_cols].any()
-    seeds = np.array(
-        [[3.0, 20.2, 30.6, 0.5], [2.0, 20.4, 31.4, 0.5], [1.0, 2.0, 2.0, 0.5]]
-    )
+    seeds = np.array([[3.0, 20.2, 30.6, 0.5], [2.0, 20.4, 31.4, 0.5], [1.0, 2.0, 2.0, 0.5]])
     given = plan_path(trials, seeds=seeds)
     # the first two round to one pixel; the last is outside the imaged area
     np.testing.assert_array_equal(given.source_rows, [20])
@@ -294,27 +378,22 @@ def test_plan_soma_mask_and_given_seeds():
     rr, cc = np.nonzero(plan.soma_mask)
     move = np.round(plan.shifts[3]).astype(int)
     drawn[rr + move[0], cc + move[1]] = True
-    moved = plan_path(
-        trials, drawn, PlanParams(peak_th=12.0), soma_mask_trial=3
-    )
+    moved = plan_path(trials, drawn, PlanParams(peak_th=12.0), soma_mask_trial=3)
     np.testing.assert_array_equal(moved.soma_mask, plan.soma_mask)
     np.testing.assert_array_equal(moved.source_rows, plan.source_rows)
     with pytest.warns(UserWarning, match="not aligned"):
-        loose = plan_path(
-            trials + [None], drawn, PlanParams(peak_th=12.0), soma_mask_trial=5
-        )
+        loose = plan_path(trials + [None], drawn, PlanParams(peak_th=12.0), soma_mask_trial=5)
     np.testing.assert_array_equal(loose.soma_mask, drawn)
     with pytest.raises(ValueError, match="soma_mask"):
         plan_path(trials, np.zeros((100, 100), bool))
 
 
-def test_wmf_seeds_without_complete_overlap_and_prunes_by_mean():
+def test_wmf_seeds_without_complete_overlap_and_prunes_by_mean() -> None:
     """WMF seeds partially covered pixels; mean-image coverage prunes them."""
     rng = np.random.default_rng(21)
     y, x = np.mgrid[:40, :48]
     signal = 8 * (
-        np.exp(-((y - 25) ** 2 + (x - 32) ** 2) / 2)
-        + np.exp(-((y - 10) ** 2 + (x - 12) ** 2) / 2)
+        np.exp(-((y - 25) ** 2 + (x - 32) ** 2) / 2) + np.exp(-((y - 10) ** 2 + (x - 12) ** 2) / 2)
     )
     mean = rng.uniform(10, 60, signal.shape)
     mean[8:13, 10:15] = np.nan  # second seed has no measured centre
@@ -353,10 +432,8 @@ def test_wmf_seeds_without_complete_overlap_and_prunes_by_mean():
     np.testing.assert_array_equal(plan.source_cols, [32])
 
 
-@pytest.mark.parametrize(
-    "method,n_trials", [("getactimpeaks", 5), ("wmf", 5), ("wmf", 3)]
-)
-def test_plan_source_values_follow_seeding_method(method, n_trials):
+@pytest.mark.parametrize("method,n_trials", [("getactimpeaks", 5), ("wmf", 5), ("wmf", 3)])
+def test_plan_source_values_follow_seeding_method(method: str, n_trials: int) -> None:
     """Retained sources carry WMF scores or Gaussian amplitudes on fallback."""
     details = {}
     plan = plan_path(
@@ -366,9 +443,7 @@ def test_plan_source_values_follow_seeding_method(method, n_trials):
     )
     assert plan.n_sources == len(SOURCES)
     if method == "wmf" and n_trials >= 4:
-        np.testing.assert_array_equal(
-            plan.source_values, details["seed_info"]["value"]
-        )
+        np.testing.assert_array_equal(plan.source_values, details["seed_info"]["value"])
         assert np.isnan(plan.seeds[:, 3]).all()
     else:
         assert np.isfinite(plan.seeds[:, 3]).all()
@@ -376,13 +451,11 @@ def test_plan_source_values_follow_seeding_method(method, n_trials):
 
 
 @pytest.mark.parametrize("with_blank", [False, True])
-def test_wmf_falls_back_to_existing_gaussian_seeds(with_blank):
+def test_wmf_falls_back_to_existing_gaussian_seeds(with_blank: bool) -> None:
     """Three imaged trials give the original seeds even with a fourth blank."""
     trials = _synthetic_trials()[:3]
     if with_blank:
-        trials.append(
-            TrialImages(trials[0].mean_im, np.full_like(trials[0].act_im, NAN))
-        )
+        trials.append(TrialImages(trials[0].mean_im, np.full_like(trials[0].act_im, NAN)))
     p = PlanParams(peak_th=12.0, inter_trial_alignment="rigid")
     default = plan_path(trials, params=p)
     details = {}
@@ -396,22 +469,33 @@ def test_wmf_falls_back_to_existing_gaussian_seeds(with_blank):
     np.testing.assert_array_equal(plan.seeds, default.seeds)
     np.testing.assert_array_equal(plan.sel, default.sel)
     # Ordered source pixels from the default seeding at 98faf75.
-    np.testing.assert_array_equal(
-        default.source_rows, [15, 41, 31, 31, 15, 53]
-    )
-    np.testing.assert_array_equal(
-        default.source_cols, [15, 29, 49, 53, 59, 69]
-    )
+    np.testing.assert_array_equal(default.source_rows, [15, 41, 31, 31, 15, 53])
+    np.testing.assert_array_equal(default.source_cols, [15, 29, 49, 53, 59, 69])
 
 
-def test_wmf_plan_rechecks_rounded_fitted_positions_in_soma(monkeypatch):
+def test_wmf_plan_rechecks_rounded_fitted_positions_in_soma(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The plan passes the soma mask and rechecks rounded fitted positions."""
     trials = _synthetic_trials()
     soma = np.zeros(trials[0].act_im.shape, bool)
     soma[13, 16] = True
 
-    def fitted(*args, exclude_mask):
-        """Return a half-pixel boundary point and a second, unmasked seed."""
+    def fitted(*args: object, exclude_mask: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """Return a half-pixel boundary point and a second, unmasked seed.
+
+        Parameters
+        ----------
+        *args : object
+            Ignored.
+        exclude_mask : np.ndarray
+            The soma mask the plan passes.
+
+        Returns
+        -------
+        tuple
+            The seeds' (row, column) positions and the info dict.
+        """
         np.testing.assert_array_equal(exclude_mask, soma)
         return np.array([[12.5, 15.5], [20.0, 22.0]]), {
             "value": np.array([9.0, 7.0]),
@@ -419,9 +503,7 @@ def test_wmf_plan_rechecks_rounded_fitted_positions_in_soma(monkeypatch):
             "added": np.array([True, False]),
         }
 
-    monkeypatch.setattr(
-        "giant_python.extraction.raster.plan.find_sources_wmf", fitted
-    )
+    monkeypatch.setattr("giant_python.extraction.raster.plan.find_sources_wmf", fitted)
     details = {}
     p = PlanParams(peak_method="wmf", inter_trial_alignment="rigid")
     plan = plan_path(trials, soma, p, details=details)
@@ -430,15 +512,16 @@ def test_wmf_plan_rechecks_rounded_fitted_positions_in_soma(monkeypatch):
     np.testing.assert_array_equal(details["seed_info"]["added"], [False])
 
 
-def test_plan_of_trials_of_different_sizes(synthetic_plan):
-    """Trials of different sizes share one canvas (top left, NaN beyond),
-    as in MATLAB; their mean images must have the same channels."""
+def test_plan_of_trials_of_different_sizes(synthetic_plan: tuple[ExtractionPlan, dict]) -> None:
+    """Trials of different sizes share one canvas.
+
+    Trials of different sizes share one canvas (top left, NaN beyond),
+    as in MATLAB; their mean images must have the same channels.
+    """
     plan, _ = synthetic_plan
     trials = _synthetic_trials()
     # nothing is imaged in the rows and columns cut off here
-    trials[4] = TrialImages(
-        trials[4].mean_im[:60, :80], trials[4].act_im[:60, :80]
-    )
+    trials[4] = TrialImages(trials[4].mean_im[:60, :80], trials[4].act_im[:60, :80])
     small = plan_path(trials, params=PlanParams(peak_th=12.0))
     assert small.shape == plan.shape
     np.testing.assert_array_equal(small.shifts, plan.shifts)
@@ -450,17 +533,18 @@ def test_plan_of_trials_of_different_sizes(synthetic_plan):
         plan_path(trials)
 
 
-def test_plan_with_a_trial_without_images(synthetic_plan):
-    """A kept trial whose images are all NaN (nothing was imaged often
+def test_plan_with_a_trial_without_images(synthetic_plan: tuple[ExtractionPlan, dict]) -> None:
+    """A kept trial whose images are all NaN does not enter the template.
+
+    A kept trial whose images are all NaN (nothing was imaged often
     enough) does not enter the template, so the other trials are planned
-    as without it; in MATLAB it would leave the path without sources."""
+    as without it; in MATLAB it would leave the path without sources.
+    """
     plan, _ = synthetic_plan
     trials = _synthetic_trials()
     shape = trials[0].act_im.shape
     blank = TrialImages(np.full(shape + (2,), NAN), np.full(shape, NAN))
-    with_blank = plan_path(
-        trials[:2] + [blank] + trials[2:], params=PlanParams(peak_th=12.0)
-    )
+    with_blank = plan_path(trials[:2] + [blank] + trials[2:], params=PlanParams(peak_th=12.0))
     rest = [0, 1, 3, 4, 5]
     assert with_blank.keep_trials.all()
     np.testing.assert_array_equal(with_blank.template_trials, rest)
@@ -474,28 +558,59 @@ def test_plan_with_a_trial_without_images(synthetic_plan):
         plan_path([blank, blank])
 
 
-def test_plan_without_sources():
-    """A path whose activity images hold nothing above threshold has no
-    sources, pixels or groups, and still writes and reads."""
+def test_plan_without_sources() -> None:
+    """A path whose activity images hold nothing above threshold has no sources.
+
+    A path whose activity images hold nothing above threshold has no
+    sources, pixels or groups, and still writes and reads.
+    """
     trials = _synthetic_trials()
     plan = plan_path(trials, params=PlanParams(peak_th=1e6))
     assert plan.n_sources == 0 and plan.n_pixels == 0 and plan.groups == []
     assert plan.seeds.shape == (0, 4)
 
 
-def test_gaussian_fit_releases_valid_activity_copy(monkeypatch):
+def test_gaussian_fit_releases_valid_activity_copy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Gaussian fitting begins after the valid-trial copy is released."""
     act_valid = None
     original_seeder = raster_plan.seed_sources
 
-    def capture_stack(stack, nan_thresh):
-        """Observe the combined image's input without retaining it."""
+    def capture_stack(
+        stack: np.ndarray, nan_thresh: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Observe the combined image's input without retaining it.
+
+        Parameters
+        ----------
+        stack : np.ndarray
+            The aligned activity images.
+        nan_thresh : float
+            The NaN threshold of :func:`combined_activity_image`.
+
+        Returns
+        -------
+        tuple of np.ndarray
+            What :func:`combined_activity_image` returns.
+        """
         nonlocal act_valid
         act_valid = ref(stack)
         return combined_activity_image(stack, nan_thresh)
 
-    def check_stack_released(*args, **kwargs):
-        """Check the copy's lifetime at entry to the real seeder."""
+    def check_stack_released(*args: object, **kwargs: object) -> np.ndarray:
+        """Check the copy's lifetime at entry to the real seeder.
+
+        Parameters
+        ----------
+        *args : object
+            Forwarded to the real seeder.
+        **kwargs : object
+            Forwarded to the real seeder.
+
+        Returns
+        -------
+        np.ndarray
+            What the real seeder returns.
+        """
         assert act_valid is not None and act_valid() is None
         return original_seeder(*args, **kwargs)
 
@@ -544,17 +659,18 @@ def _assert_plans_equal(a: ExtractionPlan, b: ExtractionPlan) -> None:
         assert (x.row0, x.col0) == (y.row0, y.col0)
         for name in ("sources", "pixels", "sel", "sources_rc"):
             np.testing.assert_array_equal(getattr(x, name), getattr(y, name))
-    for x, y in zip(
-        a.trial_peaks + a.trial_discard, b.trial_peaks + b.trial_discard
-    ):
+    for x, y in zip(a.trial_peaks + a.trial_discard, b.trial_peaks + b.trial_discard):
         assert (x is None) == (y is None)
         if x is not None:
             np.testing.assert_array_equal(x, y)
 
 
-def test_write_and_read_plan(tmp_path, synthetic_plan):
-    """A plan survives the file; several paths share a file by group; a
-    file that is not a plan, or a newer version, is refused."""
+def test_write_and_read_plan(tmp_path: Path, synthetic_plan: tuple[ExtractionPlan, dict]) -> None:
+    """A plan survives the file, and a file that is not a plan is refused.
+
+    A plan survives the file; several paths share a file by group; a
+    file that is not a plan, or a newer version, is refused.
+    """
     plan, _ = synthetic_plan
     fn = tmp_path / "extraction_plan.h5"
     write_plan(fn, plan)
@@ -562,9 +678,7 @@ def test_write_and_read_plan(tmp_path, synthetic_plan):
     _assert_plans_equal(plan, back)
     assert back.trial_discard[0].dtype == bool
     # an empty plan, written next to it as a second imaging path
-    empty = plan_path(
-        _synthetic_trials()[:2] + [None], params=PlanParams(peak_th=1e6)
-    )
+    empty = plan_path(_synthetic_trials()[:2] + [None], params=PlanParams(peak_th=1e6))
     write_plan(fn, plan, group="DMD1")
     write_plan(fn, empty, group="DMD2")
     write_plan(fn, empty, group="DMD2")  # replaces the group
@@ -580,17 +694,15 @@ def test_write_and_read_plan(tmp_path, synthetic_plan):
 
 
 @pytest.mark.parametrize("method", ["getactimpeaks", "wmf"])
-def test_plan_saves_numpy_wmf_thresholds(tmp_path, method):
+def test_plan_saves_numpy_wmf_thresholds(tmp_path: Path, method: str) -> None:
     """Accepted NumPy thresholds become built-in floats before saving."""
-    thresholds = dict(
-        wmf_peak_th=np.float32(4),
-        wmf_dip=np.float32(2),
-        wmf_deblend_th=np.float32(np.inf),
-    )
+    thresholds = {
+        "wmf_peak_th": np.float32(4),
+        "wmf_dip": np.float32(2),
+        "wmf_deblend_th": np.float32(np.inf),
+    }
     p = SiloParams(peak_method=method, **thresholds)
-    plan = plan_path(
-        _synthetic_trials(), params=replace(p.plan_params(), **thresholds)
-    )
+    plan = plan_path(_synthetic_trials(), params=replace(p.plan_params(), **thresholds))
     for name in thresholds:
         assert type(getattr(p, name)) is float
         assert type(getattr(plan.params, name)) is float
@@ -602,7 +714,9 @@ def test_plan_saves_numpy_wmf_thresholds(tmp_path, method):
         _assert_plans_equal(saved, plan)
 
 
-def test_gaussian_plan_omits_inactive_wmf_settings(tmp_path, synthetic_plan):
+def test_gaussian_plan_omits_inactive_wmf_settings(
+    tmp_path: Path, synthetic_plan: tuple[ExtractionPlan, dict]
+) -> None:
     """Version-1 Gaussian payloads keep the original parameter fields."""
     plan, _ = synthetic_plan
     inactive = replace(plan.params, wmf_peak_th=4, wmf_dip=2, wmf_deblend_th=9)
@@ -615,12 +729,23 @@ def test_gaussian_plan_omits_inactive_wmf_settings(tmp_path, synthetic_plan):
     _assert_plans_equal(read_plan(fn), plan)
 
 
-def _matlab_case(case):
-    """The inputs of one fixture case and MATLAB's results on them.
+def _matlab_case(case: str) -> tuple[list[TrialImages | None], PlanParams, dict]:
+    """Return the inputs of one fixture case and MATLAB's results on them.
 
     The fixture holds a 72 x 96 window of five trials of one imaging path
-    (780125) and what ``SILo.m`` and ``extractTrial.m`` (GIAnT-MATLAB main
+    (780125) and what SILo.m and extractTrial.m (GIAnT-MATLAB main
     5a0673b) compute from it, in Python's orientation and zero-based.
+
+    Parameters
+    ----------
+    case : str
+        The fixture case, e.g. all_trials.
+
+    Returns
+    -------
+    tuple
+        The trials (None for those not kept), the plan parameters of the
+        case, and MATLAB's results on them.
     """
     with h5py.File(FIXTURE, "r") as f:
         mean = f["inputs/mean_ims"][()].astype(np.float64)
@@ -643,60 +768,61 @@ def _matlab_case(case):
             inter_trial_alignment="rigid",
         )
     keep = ref["keep_trials"].astype(bool)
-    trials = [
-        TrialImages(mean[t], act[t]) if keep[t] else None
-        for t in range(keep.size)
-    ]
+    trials = [TrialImages(mean[t], act[t]) if keep[t] else None for t in range(keep.size)]
     return trials, params, ref
 
 
-def _lists(ref, name):
-    """Index lists of the fixture (``<name>_index`` and ``<name>_ptr``)."""
+def _lists(ref: dict, name: str) -> list[np.ndarray]:
+    """Return the index lists of the fixture (<name>_index and <name>_ptr).
+
+    Parameters
+    ----------
+    ref : dict
+        MATLAB's results, as :func:`_matlab_case` returns them.
+    name : str
+        The prefix of the index and pointer arrays.
+
+    Returns
+    -------
+    list of np.ndarray
+        The index list between each pair of consecutive pointers.
+    """
     index, ptr = ref[f"{name}_index"], ref[f"{name}_ptr"]
-    return [index[a:b] for a, b in zip(ptr[:-1], ptr[1:])]
+    return [index[a:b] for a, b in itertools.pairwise(ptr)]
 
 
 @pytest.mark.parametrize("case", ["all_trials", "one_trial_out"])
-def test_plan_matches_matlab(case):
-    """Every step but the Gaussian fit of the seeds reproduces MATLAB: the
+def test_plan_matches_matlab(case: str) -> None:
+    """Every step but the Gaussian fit of the seeds reproduces MATLAB.
+
+    Every step but the Gaussian fit of the seeds reproduces MATLAB: the
     template, shifts, valid trials, aligned and combined images to rounding
     error; given MATLAB's seeds, the sources, their pixels and the
-    subproblems exactly."""
+    subproblems exactly.
+    """
     trials, params, ref = _matlab_case(case)
     details = {}
-    plan = plan_path(
-        trials, params=params, seeds=ref["seeds"], details=details
-    )
-    close = dict(rtol=0, atol=1e-9)
+    plan = plan_path(trials, params=params, seeds=ref["seeds"], details=details)
+    close = {"rtol": 0, "atol": 1e-9}
     np.testing.assert_allclose(plan.template, ref["template"], **close)
     np.testing.assert_array_equal(plan.template_trials, ref["template_trials"])
     np.testing.assert_allclose(plan.shifts, ref["shifts"], **close)
     np.testing.assert_allclose(plan.corr, ref["corr"], **close)
     assert plan.corr_thresh == pytest.approx(ref["corr_thresh"], abs=1e-12)
-    np.testing.assert_allclose(
-        plan.act_valid_pix, ref["act_valid_pix"], **close
-    )
+    np.testing.assert_allclose(plan.act_valid_pix, ref["act_valid_pix"], **close)
     np.testing.assert_array_equal(plan.valid_trials, ref["valid_trials"])
     np.testing.assert_allclose(plan.act_aligned, ref["act_aligned"], **close)
     np.testing.assert_allclose(plan.act_im, ref["act_im"], **close)
     if "mean_aligned" in ref:
-        np.testing.assert_allclose(
-            plan.mean_aligned, ref["mean_aligned"], rtol=1e-12, atol=1e-9
-        )
-        np.testing.assert_allclose(
-            plan.mean_im, ref["mean_im"], rtol=1e-12, atol=1e-9
-        )
+        np.testing.assert_allclose(plan.mean_aligned, ref["mean_aligned"], rtol=1e-12, atol=1e-9)
+        np.testing.assert_allclose(plan.mean_im, ref["mean_im"], rtol=1e-12, atol=1e-9)
         np.testing.assert_allclose(details["med_im"], ref["med_im"], **close)
     # from MATLAB's seeds on: exact
-    np.testing.assert_array_equal(
-        details["keep_sources"], ref["keep_sources"].astype(bool)
-    )
+    np.testing.assert_array_equal(details["keep_sources"], ref["keep_sources"].astype(bool))
     np.testing.assert_array_equal(plan.source_rows, ref["source_rows"])
     np.testing.assert_array_equal(plan.source_cols, ref["source_cols"])
     np.testing.assert_array_equal(plan.source_values, ref["source_values"])
-    np.testing.assert_array_equal(
-        plan.px_always_valid, ref["px_always_valid"].astype(bool)
-    )
+    np.testing.assert_array_equal(plan.px_always_valid, ref["px_always_valid"].astype(bool))
     np.testing.assert_array_equal(plan.sel, ref["sel"].astype(bool))
     for mine, matlab in zip(plan.source_pixels, _lists(ref, "source_pixel")):
         np.testing.assert_array_equal(mine, matlab)
@@ -714,16 +840,17 @@ def test_plan_matches_matlab(case):
         assert (g.col0, g.col0 + g.sel.shape[1] - 1) == tuple(cols)
 
 
-@pytest.mark.parametrize(
-    "case, same_pixel", [("all_trials", 0.85), ("one_trial_out", 1.0)]
-)
-def test_own_seeds_are_close_to_matlabs(case, same_pixel):
-    """Seeding MATLAB's combined activity image with this package's fit
+@pytest.mark.parametrize("case, same_pixel", [("all_trials", 0.85), ("one_trial_out", 1.0)])
+def test_own_seeds_are_close_to_matlabs(case: str, same_pixel: float) -> None:
+    """Seeding MATLAB's combined activity image gives nearly MATLAB's sources.
+
+    Seeding MATLAB's combined activity image with this package's fit
     gives nearly MATLAB's sources. They are not identical: the Gaussian fit
     is ill-conditioned for peaks narrower than a pixel and MATLAB's
     lsqcurvefit stops on a tolerance or on its evaluation limit, so where
     it ends depends on the optimizer (at a threshold of 3 SDs MATLAB finds
-    21 sources in this window and this package 20)."""
+    21 sources in this window and this package 20).
+    """
     trials, params, ref = _matlab_case(case)
     plan = plan_path(trials, params=params)
     matlab = np.column_stack([ref["source_rows"], ref["source_cols"]])
@@ -735,12 +862,15 @@ def test_own_seeds_are_close_to_matlabs(case, same_pixel):
 
 
 @pytest.mark.parametrize("case", ["all_trials", "one_trial_out"])
-def test_default_seeding_on_matlabs_window(case):
-    """The default seeding (local fits, merging residual peaks within
+def test_default_seeding_on_matlabs_window(case: str) -> None:
+    """The default seeding stays within 1 px of MATLAB's sources.
+
+    The default seeding (local fits, merging residual peaks within
     1.5 px) on MATLAB's combined activity image: every MATLAB source is
     within 1 px of a source here, and every source here within 1 px of a
     MATLAB source; only sources next to another are merged (all trials: 16
-    of MATLAB's 21). Without merging the local fit gives MATLAB's count."""
+    of MATLAB's 21). Without merging the local fit gives MATLAB's count.
+    """
     import dataclasses
 
     trials, params, ref = _matlab_case(case)
@@ -765,11 +895,14 @@ def test_default_seeding_on_matlabs_window(case):
 
 
 def test_plans_written_before_the_seed_options_read_as_matlabs(
-    tmp_path, synthetic_plan
-):
-    """A plan file without the seed fields (written before they existed)
+    tmp_path: Path, synthetic_plan: tuple[ExtractionPlan, dict]
+) -> None:
+    """A plan file without the seed fields reads back with MATLAB's seed fit.
+
+    A plan file without the seed fields (written before they existed)
     reads back with MATLAB's seed fit and no merging, the settings it was
-    made with; a current plan keeps its own."""
+    made with; a current plan keeps its own.
+    """
     import json
 
     import h5py
@@ -786,22 +919,35 @@ def test_plans_written_before_the_seed_options_read_as_matlabs(
     assert (old.seed_fit, old.seed_merge_px) == ("matlab", 0.0)
 
 
-def _cropped(trial, c0):
-    """A trial whose registered image starts ``c0`` columns later (the
-    leftmost ROIs were deleted before it)."""
-    return TrialImages(
-        trial.mean_im[:, c0:], trial.act_im[:, c0:], trial.peaks, trial.discard
-    )
+def _cropped(trial: TrialImages, c0: int) -> TrialImages:
+    """Return a trial whose registered image starts c0 columns later.
+
+    The leftmost ROIs were deleted before it.
+
+    Parameters
+    ----------
+    trial : TrialImages
+        The trial to crop.
+    c0 : int
+        Number of columns cut off on the left.
+
+    Returns
+    -------
+    TrialImages
+        The cropped trial.
+    """
+    return TrialImages(trial.mean_im[:, c0:], trial.act_im[:, c0:], trial.peaks, trial.discard)
 
 
-def test_frame_offsets_and_origins(tmp_path):
-    """Offsets are relative to the earliest start; unknown starts and a
+def test_frame_offsets_and_origins(tmp_path: Path) -> None:
+    """Offsets are relative to the earliest start; origins come from the alignment files.
+
+    Offsets are relative to the earliest start; unknown starts and a
     session without any give zero. Origins come from the alignment files'
-    ``slap2/cropRow`` and ``cropCol``; NaN without the file or the fields."""
+    slap2/cropRow and cropCol; NaN without the file or the fields.
+    """
     o = np.array([[115, 147], [115, 196], [NAN, NAN], [117, 285]])
-    np.testing.assert_array_equal(
-        frame_offsets(o, 4), [[0, 0], [0, 49], [0, 0], [2, 138]]
-    )
+    np.testing.assert_array_equal(frame_offsets(o, 4), [[0, 0], [0, 49], [0, 0], [2, 138]])
     assert not frame_offsets(None, 3).any()
     assert not frame_offsets(np.full((2, 2), NAN), 2).any()
     files = []
@@ -819,18 +965,19 @@ def test_frame_offsets_and_origins(tmp_path):
     assert np.isnan(got[2:]).all()
 
 
-def test_plan_places_trials_by_frame_origin(tmp_path):
-    """Trials whose registered images start elsewhere on the raster (the
+def test_plan_places_trials_by_frame_origin(tmp_path: Path) -> None:
+    """Trials whose registered images start elsewhere on the raster are placed by their start.
+
+    Trials whose registered images start elsewhere on the raster (the
     ROIs changed) are placed by their start: their maps include the
     offset, the consensus images agree with those of the uncropped
     session, and the sources are found where every trial imaged them. The
-    same origin in every trial changes nothing."""
+    same origin in every trial changes nothing.
+    """
     full = _synthetic_trials()
     p = PlanParams(peak_th=12.0)
     ref = plan_path(full, params=p)
-    same = plan_path(
-        full, params=p, frame_origins=np.tile([100.0, 200.0], (5, 1))
-    )
+    same = plan_path(full, params=p, frame_origins=np.tile([100.0, 200.0], (5, 1)))
     np.testing.assert_array_equal(same.shifts, ref.shifts)
     np.testing.assert_array_equal(same.act_im, ref.act_im)
     assert not same.frame_offset.any()
@@ -862,10 +1009,7 @@ def test_plan_places_trials_by_frame_origin(tmp_path):
     assert right.sum() == 4
     found = np.column_stack([plan.source_rows, plan.source_cols])
     for r, c in zip(ref.source_rows[right], ref.source_cols[right]):
-        assert (
-            np.hypot(found[:, 0] - (r - g[0]), found[:, 1] - (c - g[1])).min()
-            <= 1.0
-        )
+        assert np.hypot(found[:, 0] - (r - g[0]), found[:, 1] - (c - g[1])).min() <= 1.0
     assert (plan.source_cols > c0 - 3).all()
     # the plan file keeps the offsets
     f = tmp_path / "plan.h5"
@@ -885,6 +1029,4 @@ def test_plan_places_trials_by_frame_origin(tmp_path):
         frame_origins=origins,
     )
     moved = np.round(b.shifts[3] + b.frame_offset[3]).astype(int)
-    np.testing.assert_array_equal(
-        b.soma_mask, np.roll(a.soma_mask, tuple(-moved), axis=(0, 1))
-    )
+    np.testing.assert_array_equal(b.soma_mask, np.roll(a.soma_mask, tuple(-moved), axis=(0, 1)))

@@ -1,12 +1,12 @@
 """SILo's output files in GIAnT-MATLAB's schema.
 
-Port of what ``SILo.m`` (GIAnT-MATLAB main 5a0673b) does after extraction:
+Port of what SILo.m (GIAnT-MATLAB main 5a0673b) does after extraction:
 the kinetics test (:mod:`~giant_python.extraction.raster.kinetics`), the
-experiment summary (``saveExperimentSummaryH5.m``), the per-trial summary
-(``savePerTrialSummaryH5.m``) and the trial table's ``source_extraction``
+experiment summary (saveExperimentSummaryH5.m), the per-trial summary
+(savePerTrialSummaryH5.m) and the trial table's source_extraction
 fields. The files have MATLAB's names, sizes, orientation (column-major:
-h5py shows MATLAB's dimensions reversed), classes and ``/row_major = 0``,
-so that MATLAB's ``h5read`` and GIAnT-Python's
+h5py shows MATLAB's dimensions reversed), classes and /row_major = 0,
+so that MATLAB's h5read and GIAnT-Python's
 :func:`~giant_python.io.hdf5.load_struct_h5` read them as MATLAB's.
 
 Trials are processed one at a time: a path's trials may be given as
@@ -22,12 +22,15 @@ from __future__ import annotations
 import math
 import os
 import warnings
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional, Sequence, Union
+from typing import Union
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 
 from ...io.hdf5 import write_matlab_value
 from .kinetics import (
@@ -47,35 +50,36 @@ TrialSource = Union[None, TrialOutcome, Callable[[], TrialOutcome]]
 
 @dataclass
 class AlignmentRecord:
-    """The registration's per-frame motion of one trial (MATLAB's
-    ``aData``), as the experiment summary's ``frame_info`` uses it.
+    """The registration's per-frame motion of one trial (MATLAB's aData).
+
+    It is as the experiment summary's frame_info uses it.
 
     Attributes
     ----------
     ds_frames : ndarray
-        One-based line of each registered frame (``DSframes``).
+        One-based line of each registered frame (DSframes).
     motion_r, motion_c : ndarray
-        Row and column motion of each registered frame (``motionDSr``,
-        ``motionDSc``).
+        Row and column motion of each registered frame (motionDSr,
+        motionDSc).
     motion_z : ndarray or None
-        ``motionDSz``, when the file has it.
+        motionDSz, when the file has it.
     online_x, online_y, online_z : ndarray or None
-        The online motion correction (``slap2.onlineMotion?shift``).
+        The online motion correction (slap2.onlineMotion?shift).
     z_depth : float
-        ``slap2.Z_depths`` (NaN when missing).
+        slap2.Z_depths (NaN when missing).
     """
 
     ds_frames: np.ndarray
     motion_r: np.ndarray
     motion_c: np.ndarray
-    motion_z: Optional[np.ndarray] = None
-    online_x: Optional[np.ndarray] = None
-    online_y: Optional[np.ndarray] = None
-    online_z: Optional[np.ndarray] = None
+    motion_z: np.ndarray | None = None
+    online_x: np.ndarray | None = None
+    online_y: np.ndarray | None = None
+    online_z: np.ndarray | None = None
     z_depth: float = math.nan
 
 
-def read_alignment_record(path) -> AlignmentRecord:
+def read_alignment_record(path: str | Path) -> AlignmentRecord:
     """Read what the summary needs from a ``*_ALIGNMENTDATA.h5``.
 
     Parameters
@@ -88,8 +92,22 @@ def read_alignment_record(path) -> AlignmentRecord:
     AlignmentRecord
     """
 
-    def vec(f, name):
-        """A dataset as a flat float64 vector, or None."""
+    def vec(f: h5py.File, name: str) -> np.ndarray | None:
+        """Return a dataset as a flat float64 vector, or None.
+
+        Parameters
+        ----------
+        f : h5py.File
+            The open file.
+        name : str
+            The dataset's path in the file.
+
+        Returns
+        -------
+        ndarray or None
+            The dataset's values as a flat float64 vector; None when the file has no such
+            dataset.
+        """
         if name not in f:
             return None
         return np.asarray(f[name][()], dtype=np.float64).ravel()
@@ -119,19 +137,19 @@ class PathResult:
         per-trial peaks).
     trials : list
         One entry per trial of the trial table: None (not extracted), a
-        ``TrialOutcome``, or a function returning it.
+        TrialOutcome, or a function returning it.
     alignment : list
-        One ``AlignmentRecord`` (or None) per trial; needed for the trials
+        One AlignmentRecord (or None) per trial; needed for the trials
         that have an outcome.
     roi_labels : list of str
         The user ROIs' labels.
     roi_masks : list of ndarray of bool
         Their masks in the consensus frame.
     z_depth : float
-        The path's ``Z_depths`` (NaN: not written).
+        The path's Z_depths (NaN: not written).
     trial_peaks : list or None
-        Each trial's own peaks (zero-based ``[amplitude, row, col,
-        sigma]`` in its registered frame, or None); None uses the plan's.
+        Each trial's own peaks (zero-based [amplitude, row, col,
+        sigma] in its registered frame, or None); None uses the plan's.
     kinetics : KineticsTest or None
         Set by :func:`kinetics_test`.
     """
@@ -142,29 +160,66 @@ class PathResult:
     roi_labels: list = field(default_factory=list)
     roi_masks: list = field(default_factory=list)
     z_depth: float = math.nan
-    trial_peaks: Optional[list] = None
-    kinetics: Optional[KineticsTest] = None
+    trial_peaks: list | None = None
+    kinetics: KineticsTest | None = None
 
-    def outcome(self, t: int) -> Optional[TrialOutcome]:
-        """Trial ``t``'s outcome (loaded if given as a function)."""
+    def outcome(self, t: int) -> TrialOutcome | None:
+        """Return trial t's outcome (loaded if given as a function).
+
+        Parameters
+        ----------
+        t : int
+            Zero-based trial index.
+
+        Returns
+        -------
+        TrialOutcome or None
+            The trial's outcome; None when the trial has none (not extracted, or beyond
+            trials).
+        """
         entry = self.trials[t] if t < len(self.trials) else None
         return entry() if callable(entry) else entry
 
-    def sizes(self, t: int) -> Optional[TrialShape]:
-        """Trial ``t``'s sizes (None without an outcome): from its loader's
-        ``sizes()`` when it has one (reading no traces), else from its
-        outcome."""
+    def sizes(self, t: int) -> TrialShape | None:
+        """Return trial t's sizes (None without an outcome).
+
+        They come from its loader's sizes() when it has one (reading no traces), else
+        from its outcome.
+
+        Parameters
+        ----------
+        t : int
+            Zero-based trial index.
+
+        Returns
+        -------
+        TrialShape or None
+            The trial's sizes; None without an outcome.
+        """
         entry = self.trials[t] if t < len(self.trials) else None
         if hasattr(entry, "sizes"):
             return entry.sizes()
         out = self.outcome(t)
         return None if out is None else TrialShape.of(out)
 
-    def activity_ls(self, t: int):
-        """Trial ``t``'s activity-channel least-squares traces and SNR,
-        ``(ls[0], snr)`` of its outcome (None without activity): from its
-        loader's ``activity_ls()`` when it has one (reading only those),
-        else from its outcome."""
+    def activity_ls(self, t: int) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return trial t's activity-channel least-squares traces and SNR.
+
+        They are (ls[0], snr) of its outcome (None without activity): from its
+        loader's activity_ls() when it has one (reading only those),
+        else from its outcome.
+
+        Parameters
+        ----------
+        t : int
+            Zero-based trial index.
+
+        Returns
+        -------
+        tuple of (ndarray, ndarray) or None
+            The activity channel's least-squares traces ls[0] and the sources' SNR;
+            None without activity.
+        """
         entry = self.trials[t] if t < len(self.trials) else None
         if hasattr(entry, "activity_ls"):
             return entry.activity_ls()
@@ -181,23 +236,28 @@ def kinetics_test(
     min_score: float,
     min_snr: float = 0.0,
     min_event_rate: float = 0.0,
-    judge_below: Optional[float] = None,
+    judge_below: float | None = None,
 ) -> KineticsTest:
-    """Run the kinetics test on a path (``rejectFastSources``).
+    """Run the kinetics test on a path (rejectFastSources).
 
     The activity channel's least-squares traces of every extracted trial
-    are scored; the result is stored in ``result.kinetics``. With
-    ``min_snr`` or ``min_event_rate`` (events per minute) above 0 the
+    are scored; the result is stored in result.kinetics. With
+    min_snr or min_event_rate (events per minute) above 0 the
     evidence test
     (:func:`~giant_python.extraction.raster.kinetics.weak_sources`, not in
     MATLAB) removes the weak sources too. The event criterion is skipped
     when the kinetics test counts no events at all: no trial has traces,
-    or the sensor's decay is under 3 frames. With ``judge_below`` the
+    or the sensor's decay is under 3 frames. With judge_below the
     evidence test judges only the sources whose seed height in the plan's
     combined image
     (:func:`~giant_python.extraction.raster.seeding.seed_heights`, robust
     SDs) is below it, or unknown; stronger seeds are kept whatever their
     evidence.
+
+    Returns
+    -------
+    KineticsTest
+        The kinetics test, also stored in result.kinetics.
     """
     traces, snrs = [], []
     for t in range(len(result.trials)):
@@ -208,9 +268,7 @@ def kinetics_test(
     n = result.plan.n_sources
     kin = reject_fast_sources(traces, n, tau_s, analyze_hz, min_score)
     if min_snr > 0 or min_event_rate > 0:
-        counted = any(np.size(t) for t in traces) and (
-            int(np.floor(tau_s * analyze_hz + 0.5)) >= 3
-        )
+        counted = any(np.size(t) for t in traces) and (int(np.floor(tau_s * analyze_hz + 0.5)) >= 3)
         kin.snr = mean_snr(snrs, n)
         kin.event_rate = np.full(n, np.nan)
         if counted:
@@ -225,9 +283,7 @@ def kinetics_test(
         )
         if judge_below is not None:
             plan = result.plan
-            kin.seed_height = seed_heights(
-                plan.act_im, plan.source_rows, plan.source_cols
-            )
+            kin.seed_height = seed_heights(plan.act_im, plan.source_rows, plan.source_cols)
             kin.weak &= ~(kin.seed_height >= judge_below)
         kin.keep = kin.keep & ~kin.weak
     result.kinetics = kin
@@ -235,14 +291,27 @@ def kinetics_test(
 
 
 def _ordered(num_channels: int, activity_channel: int) -> np.ndarray:
-    """Zero-based file channels in analysis order (activity first)."""
+    """Return the zero-based file channels in analysis order (activity first).
+
+    Returns
+    -------
+    ndarray
+        The channels' file indices (int64), the activity channel first.
+    """
     a = activity_channel - 1
     return np.r_[np.arange(a, num_channels), np.arange(a)].astype(np.int64)
 
 
-def _nearest(ds: np.ndarray, values: np.ndarray, lines) -> np.ndarray:
-    """MATLAB ``interp1(ds, values, lines, 'nearest', 'extrap')`` (ties to
-    the right); one registered frame: its value throughout."""
+def _nearest(ds: np.ndarray, values: np.ndarray, lines: npt.ArrayLike) -> np.ndarray:
+    """Return MATLAB interp1(ds, values, lines, 'nearest', 'extrap').
+
+    Ties go to the right; one registered frame: its value throughout.
+
+    Returns
+    -------
+    ndarray
+        The nearest values at each of lines.
+    """
     lines = np.asarray(lines, dtype=np.float64)
     if ds.size == 1:
         return np.full(lines.shape, float(values[0]))
@@ -252,21 +321,29 @@ def _nearest(ds: np.ndarray, values: np.ndarray, lines) -> np.ndarray:
     return values[np.where(take_right, right, left)]
 
 
-def _pchip(ds: np.ndarray, values: np.ndarray, lines) -> np.ndarray:
-    """``interp1(..., 'pchip', 'extrap')`` as the loader upsamples motion."""
+def _pchip(ds: np.ndarray, values: np.ndarray, lines: npt.ArrayLike) -> np.ndarray:
+    """Return interp1(..., 'pchip', 'extrap') as the loader upsamples motion.
+
+    Returns
+    -------
+    ndarray
+        The motion values interpolated at each of lines.
+    """
     return upsample_motion(ds, values, np.asarray(lines, dtype=np.float64))
 
 
 class _Writer:
-    """Values written into an HDF5 file as ``saveStructToH5.m`` would."""
+    """Values written into an HDF5 file as saveStructToH5.m would."""
 
     def __init__(self, f: h5py.File) -> None:
         """Wrap an open file."""
         self.f = f
 
-    def put(self, path: str, value) -> None:
-        """Write a value (MATLAB orientation) at ``/a/b/name``; empty values
-        are skipped and groups exist only above datasets, as in MATLAB."""
+    def put(self, path: str, value: object) -> None:
+        """Write a value (MATLAB orientation) at /a/b/name.
+
+        Empty values are skipped and groups exist only above datasets, as in MATLAB.
+        """
         parent, name = path.rsplit("/", 1)
         if np.ndim(value) and np.size(value) == 0:
             return
@@ -274,13 +351,19 @@ class _Writer:
         write_matlab_value(grp, name, value)
 
     def create(
-        self, path: str, size: tuple, dtype, compressed: bool = False
+        self, path: str, size: tuple, dtype: npt.DTypeLike, compressed: bool = False
     ) -> h5py.Dataset:
-        """An empty dataset of MATLAB size ``size``: contiguous, or with
-        ``compressed`` deflated in chunks of one column of images (the
-        first HDF5 axis, along which :func:`_profile_blocks` writes and
-        readers take blocks), split along the last axis if a column
-        exceeds 1 GiB."""
+        """Create an empty dataset of MATLAB size size.
+
+        It is contiguous, or with compressed deflated in chunks of one column of images
+        (the first HDF5 axis, along which :func:`_profile_blocks` writes and readers take
+        blocks), split along the last axis if a column exceeds 1 GiB.
+
+        Returns
+        -------
+        h5py.Dataset
+            The new dataset.
+        """
         parent, name = path.rsplit("/", 1)
         grp = self.f.require_group(parent) if parent else self.f
         shape = tuple(size[::-1])
@@ -290,24 +373,28 @@ class _Writer:
             item = np.dtype(dtype).itemsize
             while np.prod(chunk) * item > 2**30 and chunk[-1] > 1:
                 chunk[-1] = (chunk[-1] + 1) // 2
-            options = dict(
-                chunks=tuple(chunk),
-                compression="gzip",
-                compression_opts=1,
-                shuffle=True,
-            )
+            options = {
+                "chunks": tuple(chunk),
+                "compression": "gzip",
+                "compression_opts": 1,
+                "shuffle": True,
+            }
         return grp.create_dataset(name, shape=shape, dtype=dtype, **options)
 
 
 def _profile_blocks(
-    ds, images, cols_per_block: int = 64, reversed_order: bool = False
+    ds: h5py.Dataset,
+    images: Callable[[int, int], np.ndarray],
+    cols_per_block: int = 64,
+    reversed_order: bool = False,
 ) -> None:
-    """Write images ``(..., rows, cols)`` as MATLAB's ``(..., rows, cols)``
-    array (h5py: reversed) in blocks of columns.
+    """Write images (..., rows, cols) as MATLAB's (..., rows, cols) array.
 
-    ``images(c0, c1)`` returns the block's array in MATLAB orientation,
-    ``(lead..., rows, c1 - c0)``, or with ``reversed_order`` already in the
-    file's (h5py's) orientation, ``(c1 - c0, rows, ...lead reversed)``,
+    The array (h5py: reversed) is written in blocks of columns.
+
+    images(c0, c1) returns the block's array in MATLAB orientation,
+    (lead..., rows, c1 - c0), or with reversed_order already in the
+    file's (h5py's) orientation, (c1 - c0, rows, ...lead reversed),
     which saves transposing a large block. A block that
     :func:`_deflated_by_column` allows is written by
     :func:`_write_deflated` (the same stored bytes, deflated in threads),
@@ -317,11 +404,7 @@ def _profile_blocks(
     for c0 in range(0, n_cols, cols_per_block):
         c1 = min(n_cols, c0 + cols_per_block)
         block = images(c0, c1)
-        block = (
-            np.ascontiguousarray(block)
-            if reversed_order
-            else np.ascontiguousarray(block.T)
-        )
+        block = np.ascontiguousarray(block) if reversed_order else np.ascontiguousarray(block.T)
         level = _deflated_by_column(ds, block, c1 - c0)
         if level is not None:
             _write_deflated(ds, c0, block, level)
@@ -340,9 +423,11 @@ limit; the true peak can exceed it by about a chunk (up to the 1 GiB that
 :meth:`_Writer.create` makes), besides the block itself."""
 
 
-def _deflated_by_column(ds, block: np.ndarray, n_cols: int):
-    """The deflate level when ``block`` (``n_cols`` indices of the first
-    axis, the file's orientation, contiguous) can be written into ``ds``
+def _deflated_by_column(ds: h5py.Dataset, block: np.ndarray, n_cols: int) -> int | None:
+    """Return the deflate level when block can be written by :func:`_write_deflated`.
+
+    That is when block (n_cols indices of the first
+    axis, the file's orientation, contiguous) can be written into ds
     by :func:`_write_deflated` with the bytes that writing it through
     HDF5 stores; None otherwise (it is then written through h5py).
 
@@ -356,6 +441,12 @@ def _deflated_by_column(ds, block: np.ndarray, n_cols: int):
     :func:`_write_deflated` with zeros: the fill value must be zero and
     written (fill time not 'never'), which also makes an extended dataset
     read zeros there as it would.
+
+    Returns
+    -------
+    int or None
+        The deflate level; None when the block cannot be written by
+        :func:`_write_deflated`.
     """
     chunks = ds.chunks
     if (
@@ -388,10 +479,18 @@ def _deflated_by_column(ds, block: np.ndarray, n_cols: int):
 
 
 def _shuffled(data: np.ndarray, chunks: tuple) -> np.ndarray:
-    """One chunk as HDF5's shuffle filter passes it on: the first byte of
-    every element, then the second, ...; ``data`` is the chunk's part of
+    """Return one chunk as HDF5's shuffle filter passes it on.
+
+    That is the first byte of
+    every element, then the second, ...; data is the chunk's part of
     the block (a view, all of the chunk but the end of the last axis
-    where the chunk overhangs it, completed here with zeros)."""
+    where the chunk overhangs it, completed here with zeros).
+
+    Returns
+    -------
+    ndarray
+        The shuffled chunk, ``(itemsize, *chunks)`` bytes (uint8).
+    """
     size = data.dtype.itemsize
     out = np.empty((size,) + tuple(chunks), np.uint8)
     n = data.shape[-1]
@@ -404,25 +503,35 @@ def _shuffled(data: np.ndarray, chunks: tuple) -> np.ndarray:
 
 
 def _deflate_threads(chunk_bytes: int) -> int:
-    """Threads for :func:`_write_deflated`, 1 to ``_DEFLATE_THREADS``: as
-    many as fit ``_DEFLATE_MEMORY`` at the estimate of about four chunk
+    """Return the threads for :func:`_write_deflated`, 1 to _DEFLATE_THREADS.
+
+    As
+    many as fit _DEFLATE_MEMORY at the estimate of about four chunk
     sizes per thread (see there). The estimate is what the scheduling
-    aims at, not a bound: the true peak can exceed it by about a chunk."""
+    aims at, not a bound: the true peak can exceed it by about a chunk.
+
+    Returns
+    -------
+    int
+        The number of threads.
+    """
     fit = _DEFLATE_MEMORY // (4 * max(int(chunk_bytes), 1))
     return int(max(1, min(_DEFLATE_THREADS, fit)))
 
 
-def _write_deflated(ds, c0: int, block: np.ndarray, level: int) -> None:
-    """Write ``block`` at index ``c0`` of the first axis of a dataset that
+def _write_deflated(ds: h5py.Dataset, c0: int, block: np.ndarray, level: int) -> None:
+    """Write block at index c0 of the first axis of a dataset, deflated in threads.
+
+    The dataset is one that
     :func:`_deflated_by_column` allows, its chunks shuffled and deflated
-    at ``level`` in threads and written as they are stored
-    (``write_direct_chunk``), in order: the file holds the bytes that
-    writing the block through HDF5's filters stores (zlib's ``compress``
+    at level in threads and written as they are stored
+    (write_direct_chunk), in order: the file holds the bytes that
+    writing the block through HDF5's filters stores (zlib's compress
     at the same level is HDF5's deflate filter), but one core's deflating
     no longer sets the time. A chunk that overhangs the last axis is
     completed with zeros, as HDF5 completes it with the zero fill value.
 
-    Memory: at most ``2 x threads`` chunks are given to the threads and
+    Memory: at most 2 x threads chunks are given to the threads and
     not yet written (the queue is bounded; a slow write holds back the
     deflating). The buffers are estimated at about four chunk sizes per
     thread: a chunk being deflated holds its shuffled copy and the
@@ -430,7 +539,7 @@ def _write_deflated(ds, c0: int, block: np.ndarray, level: int) -> None:
     about the chunk, more while zlib grows it), while earlier results
     are still held until they are written (their compressed bytes, at
     most about a chunk each). :func:`_deflate_threads` chooses the
-    threads so that this estimate fits ``_DEFLATE_MEMORY`` (4 GiB). It is
+    threads so that this estimate fits _DEFLATE_MEMORY (4 GiB). It is
     what the scheduling aims at, not a bound: the true peak can exceed it
     by about a chunk (a result held while the next output is made),
     besides the block itself. Footprint images are mostly zeros and
@@ -445,12 +554,18 @@ def _write_deflated(ds, c0: int, block: np.ndarray, level: int) -> None:
     threads = _deflate_threads(int(np.prod(chunks)) * block.dtype.itemsize)
     zero = (0,) * (block.ndim - 2)
 
-    def deflate(i, t0):
-        """The stored bytes of one chunk."""
+    def deflate(i: int, t0: int) -> bytes:
+        """Return the stored bytes of one chunk.
+
+        Returns
+        -------
+        bytes
+            The chunk, shuffled and deflated.
+        """
         data = block[i : i + 1, ..., t0 : t0 + depth]
         return zlib.compress(_shuffled(data, chunks), level)
 
-    def store(item):
+    def store(item: tuple[int, int, Future[bytes]]) -> None:
         """Write one deflated chunk."""
         i, t0, future = item
         ds.id.write_direct_chunk((c0 + i,) + zero + (t0,), future.result())
@@ -474,15 +589,22 @@ def _footprint_images(
     c0: int,
     c1: int,
 ) -> np.ndarray:
-    """Footprints ``(pixels, sources)`` as images ``(sources, rows, c1 -
-    c0)`` of columns ``c0:c1`` (zero elsewhere)."""
+    """Return footprints (pixels, sources) as images (sources, rows, c1 - c0).
+
+    The images are of columns c0:c1 (zero elsewhere).
+
+    Returns
+    -------
+    ndarray
+        The images, float32.
+    """
     sel = (cols >= c0) & (cols < c1)
     out = np.zeros((footprints.shape[1], shape[0], c1 - c0), np.float32)
     out[:, rows[sel], cols[sel] - c0] = footprints[sel].T
     return out
 
 
-def _write_path(  # noqa: C901
+def _write_path(
     ew: _Writer,
     pw: _Writer,
     name: str,
@@ -491,11 +613,15 @@ def _write_path(  # noqa: C901
     num_channels: int,
     activity_channel: int,
 ) -> None:
-    """Write one path's groups of both summaries."""
+    """Write one path's groups of both summaries.
+
+    Raises
+    ------
+    ValueError
+        If a trial's traces and frames differ in number.
+    """
     plan = result.plan
-    frame_offset = (
-        None if plan.frame_offset is None else np.asarray(plan.frame_offset)
-    )
+    frame_offset = None if plan.frame_offset is None else np.asarray(plan.frame_offset)
     kin = result.kinetics
     n_src_all = plan.n_sources
     keep = kin.keep if kin is not None else np.ones(n_src_all, bool)
@@ -534,13 +660,11 @@ def _write_path(  # noqa: C901
         rej = np.flatnonzero(~keep)
         ew.put(
             f"{name}/sources/rejected/seed_coords",
-            np.column_stack(
-                [
-                    np.zeros(rej.size),
-                    plan.source_rows[rej].astype(np.float64),
-                    plan.source_cols[rej].astype(np.float64),
-                ]
-            ),
+            np.column_stack([
+                np.zeros(rej.size),
+                plan.source_rows[rej].astype(np.float64),
+                plan.source_cols[rej].astype(np.float64),
+            ]),
         )
         ew.put(
             f"{name}/sources/rejected/kinetic_score",
@@ -567,9 +691,7 @@ def _write_path(  # noqa: C901
             )
 
     # frame_info, global and user-ROI traces, and the sources' traces
-    fi = {
-        k: np.full(total, np.nan) for k in ("oX", "oY", "oZ", "nX", "nY", "nZ")
-    }
+    fi = {k: np.full(total, np.nan) for k in ("oX", "oY", "oZ", "nX", "nY", "nZ")}
     lines = np.zeros(total)
     discard = np.zeros(total, bool)
     n_rois = len(result.roi_masks)
@@ -711,9 +833,7 @@ def _write_path(  # noqa: C901
         f"{name}/visualizations/mean_im",
         mean_im.transpose(2, 0, 1)[:, None],
     )
-    f0_vals = _f0_values(
-        f0_trials, n_trials, sel_rows.size, num_channels, ordered
-    )
+    f0_vals = _f0_values(f0_trials, n_trials, sel_rows.size, num_channels, ordered)
     if f0_vals is not None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
@@ -728,13 +848,11 @@ def _write_path(  # noqa: C901
     if n_kept:
         ew.put(
             f"{name}/visualizations/act_im_peaks",
-            np.column_stack(
-                [
-                    np.zeros(n_kept),
-                    plan.source_rows[kept].astype(np.float64),
-                    plan.source_cols[kept].astype(np.float64),
-                ]
-            ),
+            np.column_stack([
+                np.zeros(n_kept),
+                plan.source_rows[kept].astype(np.float64),
+                plan.source_cols[kept].astype(np.float64),
+            ]),
         )
     if gf is not None and total:
         ew.put(f"{name}/global/F", gf)
@@ -753,14 +871,10 @@ def _write_path(  # noqa: C901
 
     if write_sources:
         mean_fp = (profile_sum / n_profile).astype(np.float32)
-        ds = ew.create(
-            f"{name}/sources/spatial/profiles", (n_kept, 1, h, w), np.float32
-        )
+        ds = ew.create(f"{name}/sources/spatial/profiles", (n_kept, 1, h, w), np.float32)
         _profile_blocks(
             ds,
-            lambda c0, c1: _footprint_images(
-                mean_fp, sel_rows, sel_cols, (h, w), c0, c1
-            )[:, None],
+            lambda c0, c1: _footprint_images(mean_fp, sel_rows, sel_cols, (h, w), c0, c1)[:, None],
         )
         ew.put(
             f"{name}/sources/spatial/coords",
@@ -770,9 +884,7 @@ def _write_path(  # noqa: C901
             ok = ~np.isnan(snr)
             mean_snr = np.full(n_kept, np.nan)
             some = ok.any(axis=1)
-            mean_snr[some] = (
-                np.where(ok, snr, 0).sum(1)[some] / ok.sum(1)[some]
-            )
+            mean_snr[some] = np.where(ok, snr, 0).sum(1)[some] / ok.sum(1)[some]
             ew.put(f"{name}/sources/temporal/SNR", mean_snr.reshape(-1, 1))
         if kin is not None and kin.score.size == n_src_all:
             ew.put(
@@ -801,9 +913,16 @@ def _write_path(  # noqa: C901
 def _centroids(
     fp: np.ndarray, rows: np.ndarray, cols: np.ndarray, zero_if_empty: bool
 ) -> np.ndarray:
-    """Zero-based ``[0, row, col]`` centroid of each footprint
-    ``(pixels, sources)``; 0 (experiment summary) or NaN (per trial) where a
-    footprint sums to 0 or less."""
+    """Return zero-based [0, row, col] centroid of each footprint (pixels, sources).
+
+    It is 0 (experiment summary) or NaN (per trial) where a
+    footprint sums to 0 or less.
+
+    Returns
+    -------
+    ndarray
+        The centroids (sources, 3).
+    """
     fp = np.where(np.isnan(fp), 0.0, np.asarray(fp, dtype=np.float64))
     wsum = fp.sum(axis=0)
     out = np.zeros((fp.shape[1], 3))
@@ -815,10 +934,17 @@ def _centroids(
     return out
 
 
-def _peaks_to_consensus(plan, t: int, peaks: np.ndarray) -> np.ndarray:
-    """A trial's own peaks (found in its registered image) in the consensus
-    frame, ``(n, 2)`` rows and columns: through the inverse of the trial's
-    map, or minus its shift (MATLAB's ``savePerTrialSummaryH5``)."""
+def _peaks_to_consensus(plan: ExtractionPlan, t: int, peaks: np.ndarray) -> np.ndarray:
+    """Return a trial's own peaks (found in its registered image) in the consensus frame.
+
+    They are (n, 2) rows and columns: through the inverse of the trial's
+    map, or minus its shift (MATLAB's savePerTrialSummaryH5).
+
+    Returns
+    -------
+    ndarray
+        The peaks' rows and columns in the consensus frame, (n, 2).
+    """
     warp = plan.warp
     if t < warp.n_trials and warp.aligned[t] and not warp.is_shift(t):
         rows, cols = warp.inverse(t, peaks[:, 1], peaks[:, 2])
@@ -827,13 +953,31 @@ def _peaks_to_consensus(plan, t: int, peaks: np.ndarray) -> np.ndarray:
     return peaks[:, 1:3] - shift
 
 
-def _f0_values(f0_trials, n_trials, n_pixels, num_channels, ordered):
-    """The trials' F0 values at the selected pixels ``(trials, channels,
-    pixels)`` (float32, file channel order) from each trial's ``f0_image``
+def _f0_values(
+    f0_trials: dict,
+    n_trials: int,
+    n_pixels: int,
+    num_channels: int,
+    ordered: np.ndarray,
+) -> np.ndarray | None:
+    """Return the trials' F0 values at the selected pixels (trials, channels, pixels).
+
+    They are float32, in file channel order, from each trial's f0_image
     (analyzed channels in analysis order x selected pixels); NaN for
     channels not analyzed and trials without one. None when no trial has
     one. Only the selected pixels are kept, so the images are written in
-    blocks (:func:`_write_f0`)."""
+    blocks (:func:`_write_f0`).
+
+    Returns
+    -------
+    ndarray or None
+        The F0 values; None when no trial has an F0 image.
+
+    Raises
+    ------
+    ValueError
+        If a trial's F0 image does not have n_pixels pixels.
+    """
     if not f0_trials:
         return None
     vals = np.full((n_trials, num_channels, n_pixels), np.nan, np.float32)
@@ -841,21 +985,34 @@ def _f0_values(f0_trials, n_trials, n_pixels, num_channels, ordered):
         img = np.asarray(img, dtype=np.float64)
         if img.shape[1] != n_pixels:
             raise ValueError(
-                f"trial {t}: an F0 image of {img.shape[1]} pixels; the plan "
-                f"selects {n_pixels}"
+                f"trial {t}: an F0 image of {img.shape[1]} pixels; the plan selects {n_pixels}"
             )
         for c in range(img.shape[0]):
             vals[t, int(ordered[c])] = img[c]
     return vals
 
 
-def _user_roi_f0(masks, f0_vals, pixels, shape, activity_index):
-    """Each user ROI's mean F0 over its mask per channel and trial
-    ``(rois, channels, trials)`` and the share of its mask pixels with an
-    F0 value in the activity channel ``(rois, trials)``
-    (GIAnT-MATLAB's ``user_rois/per_trial_F0`` and
-    ``per_trial_F0_coverage``); mask pixels that are not selected have no
-    value."""
+def _user_roi_f0(
+    masks: Sequence[np.ndarray],
+    f0_vals: np.ndarray,
+    pixels: tuple[np.ndarray, np.ndarray],
+    shape: tuple[int, int],
+    activity_index: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return each user ROI's mean F0 over its mask per channel and trial, and its coverage.
+
+    The mean is (rois, channels, trials) and the coverage is the share of its mask
+    pixels with an
+    F0 value in the activity channel (rois, trials)
+    (GIAnT-MATLAB's user_rois/per_trial_F0 and
+    per_trial_F0_coverage); mask pixels that are not selected have no
+    value.
+
+    Returns
+    -------
+    tuple of (ndarray, ndarray)
+        The mean F0 (rois, channels, trials) and the coverage (rois, trials).
+    """
     n_trials, n_ch, _ = f0_vals.shape
     rows, cols = pixels
     h, w = shape
@@ -871,15 +1028,23 @@ def _user_roi_f0(masks, f0_vals, pixels, shape, activity_index):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             mean[r] = np.nanmean(vals, axis=2).T
-        coverage[r] = (
-            np.isfinite(vals[:, activity_index, :]).sum(axis=1) / m.sum()
-        )
+        coverage[r] = np.isfinite(vals[:, activity_index, :]).sum(axis=1) / m.sum()
     return mean, coverage
 
 
-def _write_f0(pw: _Writer, name, masks, f0_vals, pixels, shape, activity):
-    """The per-trial summary's F0 images, written in blocks of columns, and
-    the user ROIs' F0 (nothing without F0 images)."""
+def _write_f0(
+    pw: _Writer,
+    name: str,
+    masks: Sequence[np.ndarray],
+    f0_vals: np.ndarray | None,
+    pixels: tuple[np.ndarray, np.ndarray],
+    shape: tuple[int, int],
+    activity: int,
+) -> None:
+    """Write the per-trial summary's F0 images, in blocks of columns.
+
+    Also the user ROIs' F0 (nothing without F0 images).
+    """
     if f0_vals is None:
         return
     n_trials, n_ch, _ = f0_vals.shape
@@ -891,8 +1056,14 @@ def _write_f0(pw: _Writer, name, masks, f0_vals, pixels, shape, activity):
         np.float32,
     )
 
-    def block(c0, c1):
-        """Columns ``c0:c1`` of every trial's F0 images."""
+    def block(c0: int, c1: int) -> np.ndarray:
+        """Return columns c0:c1 of every trial's F0 images.
+
+        Returns
+        -------
+        ndarray
+            The block of F0 images in the file's orientation.
+        """
         out = np.full((n_trials, n_ch, 1, h, c1 - c0), np.nan, np.float32)
         sel = (cols >= c0) & (cols < c1)
         out[:, :, 0, rows[sel], cols[sel] - c0] = f0_vals[:, :, sel]
@@ -900,9 +1071,7 @@ def _write_f0(pw: _Writer, name, masks, f0_vals, pixels, shape, activity):
 
     _profile_blocks(ds, block)
     if masks:
-        roi_f0, coverage = _user_roi_f0(
-            masks, f0_vals, pixels, shape, activity
-        )
+        roi_f0, coverage = _user_roi_f0(masks, f0_vals, pixels, shape, activity)
         pw.put(f"{name}/user_rois/per_trial_F0", roi_f0)
         pw.put(f"{name}/user_rois/per_trial_F0_coverage", coverage)
 
@@ -916,19 +1085,20 @@ def _write_per_trial(
     per_trial_fp: dict,
     snr: np.ndarray,
     write_sources: bool,
-    f0_vals: Optional[np.ndarray] = None,
+    f0_vals: np.ndarray | None = None,
     activity_index: int = 0,
 ) -> None:
-    """Write one path's group of the per-trial summary (with the trials'
-    F0 images and the user ROIs' F0 when ``f0_vals`` is given, see
-    :func:`_f0_values`; ``activity_index`` is the zero-based file channel
-    of the activity)."""
+    """Write one path's group of the per-trial summary.
+
+    The trials'
+    F0 images and the user ROIs' F0 are written when f0_vals is given, see
+    :func:`_f0_values`; activity_index is the zero-based file channel
+    of the activity.
+    """
     plan = result.plan
     h, w = plan.shape
     act_aligned = np.full((n_trials, h, w), np.nan)
-    mean_aligned = np.full(
-        (n_trials, h, w, plan.mean_aligned.shape[3]), np.nan
-    )
+    mean_aligned = np.full((n_trials, h, w, plan.mean_aligned.shape[3]), np.nan)
     m = min(n_trials, plan.act_aligned.shape[0])
     act_aligned[:m] = plan.act_aligned[:m]
     mean_aligned[:m] = plan.mean_aligned[:m]
@@ -948,9 +1118,7 @@ def _write_per_trial(
         (h, w),
         activity_index,
     )
-    peaks = (
-        plan.trial_peaks if result.trial_peaks is None else result.trial_peaks
-    )
+    peaks = plan.trial_peaks if result.trial_peaks is None else result.trial_peaks
     if any(p is not None for p in peaks):
         n_peaks = np.zeros(n_trials, dtype=np.int32)
         for t in range(min(n_trials, len(peaks))):
@@ -976,20 +1144,28 @@ def _write_per_trial(
     coords[:, :, 0] = 0
     for t, fp in per_trial_fp.items():
         coords[t] = _centroids(fp, rows, cols, zero_if_empty=False)
-    _write_trial_profiles(
-        pw, name, per_trial_fp, rows, cols, (h, w), n_trials, n_kept
-    )
+    _write_trial_profiles(pw, name, per_trial_fp, rows, cols, (h, w), n_trials, n_kept)
     pw.put(f"{name}/sources/spatial/per_trial_coords", coords)
     pw.put(f"{name}/sources/temporal/per_trial_SNR", snr.T.copy())
 
 
 def _write_trial_profiles(
-    pw: _Writer, name, per_trial_fp, rows, cols, shape, n_trials, n_kept
+    pw: _Writer,
+    name: str,
+    per_trial_fp: dict,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    shape: tuple[int, int],
+    n_trials: int,
+    n_kept: int,
 ) -> None:
-    """The per-trial summary's ``per_trial_profiles``: each trial's
-    footprints ``per_trial_fp`` (pixels x kept sources, at the selected
-    pixels ``rows``, ``cols``; their NaN are set to 0 here, in place) as
-    images of ``shape``, NaN for trials without."""
+    """Write the per-trial summary's per_trial_profiles.
+
+    Each trial's
+    footprints per_trial_fp (pixels x kept sources, at the selected
+    pixels rows, cols; their NaN are set to 0 here, in place) as
+    images of shape, NaN for trials without.
+    """
     h, w = shape
     # every trial's footprints as images: almost all zeros, and trials x
     # sources x rows x cols values (100 GB per path for 200 trials of a
@@ -1011,11 +1187,19 @@ def _write_trial_profiles(
     fill = np.full(n_trials, np.nan, np.float32)
     fill[list(fp32)] = 0
 
-    def block(c0, c1):
-        """Columns ``c0:c1`` of every trial's profiles, in the file's
-        orientation ``(cols, rows, 1, sources, trials)``: MATLAB's ``(trials,
-        sources, 1, rows, cols)`` reversed, built in place rather than
-        transposed (a block of a long session is GBs)."""
+    def block(c0: int, c1: int) -> np.ndarray:
+        """Return columns c0:c1 of every trial's profiles.
+
+        They are in the file's
+        orientation (cols, rows, 1, sources, trials): MATLAB's (trials,
+        sources, 1, rows, cols) reversed, built in place rather than
+        transposed (a block of a long session is GBs).
+
+        Returns
+        -------
+        ndarray
+            The block of profiles in the file's orientation.
+        """
         out = np.empty((c1 - c0, h, 1, n_kept, n_trials), np.float32)
         out[...] = fill  # 0 in the trials with profiles, NaN in the others
         sel = (cols >= c0) & (cols < c1)
@@ -1028,17 +1212,17 @@ def _write_trial_profiles(
 
 
 def write_summaries(
-    experiment_path,
-    per_trial_path,
-    paths: Sequence[Optional[PathResult]],
+    experiment_path: str | Path,
+    per_trial_path: str | Path,
+    paths: Sequence[PathResult | None],
     params: dict,
     n_trials: int,
     num_channels: int,
     activity_channel: int,
 ) -> None:
-    """Write ``experiment_summary.h5`` and ``per_trial_summary.h5``.
+    """Write experiment_summary.h5 and per_trial_summary.h5.
 
-    Ports of ``saveExperimentSummaryH5.m`` and ``savePerTrialSummaryH5.m``;
+    Ports of saveExperimentSummaryH5.m and savePerTrialSummaryH5.m;
     both files are written under temporary names and moved into place when
     complete. Run :func:`kinetics_test` on each path first (a path without
     it keeps every source and gets no kinetics fields).
@@ -1051,7 +1235,7 @@ def write_summaries(
         One entry per imaging path of the trial table; None for a path
         without valid trials (it is left out, as in MATLAB).
     params : dict
-        The ``params`` struct (:meth:`SiloParams.to_matlab`).
+        The params struct (:meth:`SiloParams.to_matlab`).
     n_trials : int
         Trials of the trial table (the trial axis of the per-trial file).
     num_channels : int

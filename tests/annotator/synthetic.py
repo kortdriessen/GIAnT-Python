@@ -1,7 +1,10 @@
-"""A synthetic registered raster session for the annotator's tests: a
-trial table and alignment files in GIAnT-MATLAB's layout, whose mean
-images are one scene moved, dimmed or blurred by known amounts."""
+"""A synthetic registered raster session for the annotator's tests.
 
+The session is a trial table and alignment files in GIAnT-MATLAB's layout, whose mean
+images are one scene moved, dimmed or blurred by known amounts.
+"""
+
+from collections.abc import Sequence
 from pathlib import Path
 
 import h5py
@@ -13,19 +16,57 @@ MARGIN = 8  # unimaged border of the frame
 
 
 def scene(seed: int = 0) -> np.ndarray:
-    """A smooth positive image, ``(rows + 40, cols + 40)``, from which the
-    trials' frames are cut."""
+    """Return a smooth positive image from which the trials' frames are cut.
+
+    Parameters
+    ----------
+    seed : int
+        Seed of the random generator.
+
+    Returns
+    -------
+    np.ndarray
+        The image, (rows + 40, cols + 40).
+    """
     rng = np.random.default_rng(seed)
     big = rng.random((FRAME[0] + 40, FRAME[1] + 40))
     return 2.0 + 20.0 * ndimage.gaussian_filter(big, 1.5)
 
 
-def frame(base, shift=(0, 0), origin=(0, 0), shape=FRAME, gain=1.0, blur=0.0):
-    """One trial's two-channel mean image, ``(rows, cols, 2)``.
+def frame(
+    base: np.ndarray,
+    shift: tuple[int, int] = (0, 0),
+    origin: tuple[int, int] = (0, 0),
+    shape: tuple[int, int] = FRAME,
+    gain: float = 1.0,
+    blur: float = 0.0,
+) -> np.ndarray:
+    """Return one trial's two-channel mean image, (rows, cols, 2).
 
-    The frame shows the scene from ``origin`` on, moved by ``shift``
-    (``image[r, c] = scene[20 + origin + r - shift]``), NaN in a border of
+    The frame shows the scene from origin on, moved by shift
+    (image[r, c] = scene[20 + origin + r - shift]), NaN in a border of
     :data:`MARGIN` px.
+
+    Parameters
+    ----------
+    base : np.ndarray
+        The scene the frame is cut from.
+    shift : tuple[int, int]
+        Row and column shift of the scene.
+    origin : tuple[int, int]
+        Row and column of the frame's top left corner in the scene.
+    shape : tuple[int, int]
+        Rows and columns of the frame.
+    gain : float
+        Factor the image is multiplied by.
+    blur : float
+        Standard deviation of the Gaussian blur in px; no blur if zero.
+
+    Returns
+    -------
+    np.ndarray
+        The float32 mean image, (rows, cols, 2), with the second channel half
+        the first and NaN in a border of :data:`MARGIN` px.
     """
     r0 = 20 + origin[0] - shift[0]
     c0 = 20 + origin[1] - shift[1]
@@ -40,15 +81,19 @@ def frame(base, shift=(0, 0), origin=(0, 0), shape=FRAME, gain=1.0, blur=0.0):
     return out
 
 
-def _strings(f, name, grid):
-    """A paths x trials grid of strings, column-major as MATLAB writes."""
-    f.create_dataset(
-        name, data=np.array(grid, dtype=object).T, dtype=h5py.string_dtype()
-    )
+def _strings(f: h5py.File, name: str, grid: list[list[str]]) -> None:
+    """Write a paths x trials grid of strings, column-major as MATLAB writes."""
+    f.create_dataset(name, data=np.array(grid, dtype=object).T, dtype=h5py.string_dtype())
 
 
-def write_alignment(path, mean, crop=(0, 0), failed=False, motion=None):
-    """An alignment file with the fields the annotator reads."""
+def write_alignment(
+    path: str | Path,
+    mean: np.ndarray,
+    crop: tuple[float, float] = (0, 0),
+    failed: bool = False,
+    motion: np.ndarray | None = None,
+) -> None:
+    """Write an alignment file with the fields the annotator reads."""
     n = 160
     rng = np.random.default_rng(abs(hash(Path(path).name)) % 2**32)
     motion = 0.3 * rng.standard_normal((2, n)) if motion is None else motion
@@ -67,21 +112,26 @@ def write_alignment(path, mean, crop=(0, 0), failed=False, motion=None):
             g[f"onlineMotion{k}shift"] = np.full((1, n), v)
 
 
-def make_session(tmp, trials, n_paths=1, failed=()):
+def make_session(
+    tmp: str | Path,
+    trials: Sequence[dict[str, object] | None],
+    n_paths: int = 1,
+    failed: Sequence[int] = (),
+) -> Path:
     """Write a session and return its trial table's path.
 
     Parameters
     ----------
     tmp : Path
-        Folder to write into (``savedr``).
+        Folder to write into (savedr).
     trials : list of dict
-        One entry per trial: keyword arguments of :func:`frame` (``shift``,
-        ``origin``, ``shape``, ``gain``, ``blur``); None for a trial
+        One entry per trial: keyword arguments of :func:`frame` (shift,
+        origin, shape, gain, blur); None for a trial
         without files.
     n_paths : int
         Paths, all with the same trials.
     failed : sequence of int
-        Zero-based trials flagged in the table's ``registration_failed``.
+        Zero-based trials flagged in the table's registration_failed.
 
     Returns
     -------
@@ -118,7 +168,5 @@ def make_session(tmp, trials, n_paths=1, failed=()):
         flags[:, list(failed)] = 1
         f["motion_correction/registration_failed"] = flags.T
         f.create_dataset("savedr", data=str(tmp), dtype=h5py.string_dtype())
-        f["slap2_info/trial_start_time_inferred"] = (
-            730000.0 + np.arange(n) * 20 / 86400
-        )[None]
+        f["slap2_info/trial_start_time_inferred"] = (730000.0 + np.arange(n) * 20 / 86400)[None]
     return table

@@ -1,10 +1,10 @@
 """Audit the public WMF call against every checkpoint in the full MATLAB H5.
 
-Generate the fixture with ``make_matlab_wmf.m`` and GIAnT-MATLAB e61873b.
-The generator includes ``close_pair`` and ``close_pair_no_deblend`` by
-default. For the two real-crop cases, copy the ``actT`` and ``excludeMask``
-datasets from ``real_crop/in`` in the checked-in fixture to the root of
-``fixtures/real_crop_input.h5`` beside the MATLAB script.
+Generate the fixture with make_matlab_wmf.m and GIAnT-MATLAB e61873b.
+The generator includes close_pair and close_pair_no_deblend by
+default. For the two real-crop cases, copy the actT and excludeMask
+datasets from real_crop/in in the checked-in fixture to the root of
+fixtures/real_crop_input.h5 beside the MATLAB script.
 
 Run from the repository root with the source tree on PYTHONPATH:
 python -m tests.raster.data.compare_matlab_wmf /path/to/matlab_wmf_full.h5
@@ -12,13 +12,15 @@ python -m tests.raster.data.compare_matlab_wmf /path/to/matlab_wmf_full.h5
 
 import argparse
 from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import h5py
 import numpy as np
+from tests.raster.wmf_reference import load_case
 
 from giant_python.extraction.raster import wmf
-from tests.raster.wmf_reference import load_case
 
 # Group columns by stage to keep the generated Markdown tables readable.
 _TABLES = (
@@ -30,19 +32,31 @@ _TABLES = (
 )
 
 
-def _trace(act, mask, params):
-    """Observe the actual implementation, including paths that skip the fit."""
-    with ExitStack() as stack:
+def _trace(act: np.ndarray, mask: np.ndarray, params: dict[str, float]) -> dict[str, Any]:
+    """Observe the actual implementation, including paths that skip the fit.
 
+    Returns
+    -------
+    dict[str, Any]
+        The implementation's diagnostics, extended with its seeds and the intermediate
+        results of each stage, keyed by the MATLAB fixture's checkpoint names.
+    """
+    with ExitStack() as stack:
         outputs = {}
 
-        def record(name):
+        def record(name: str) -> None:
             """Capture this helper's results in the order the port calls it."""
             results = outputs[name] = []
             original = getattr(wmf, name)
 
-            def run(*args, **kwargs):
-                """Observe the unmodified stage result."""
+            def run(*args: object, **kwargs: object) -> object:
+                """Observe the unmodified stage result.
+
+                Returns
+                -------
+                object
+                    The wrapped helper's result, unchanged.
+                """
                 result = original(*args, **kwargs)
                 results.append(result)
                 return result
@@ -60,8 +74,20 @@ def _trace(act, mask, params):
             record(name)
         before_final = {}
 
-        def finish(seeds, values, added, anchors, *rest):
-            """Capture fit results before anchor repair and activity checks."""
+        def finish(
+            seeds: np.ndarray,
+            values: np.ndarray,
+            added: np.ndarray,
+            anchors: np.ndarray,
+            *rest: object,
+        ) -> object:
+            """Capture fit results before anchor repair and activity checks.
+
+            Returns
+            -------
+            object
+                The result of the wrapped `_finish_seeds`, unchanged.
+            """
             before_final.update(
                 seeds_deblend=seeds.copy(),
                 v_deblend=values.copy(),
@@ -92,8 +118,15 @@ def _trace(act, mask, params):
     return got
 
 
-def _compare(key, got, ref):
-    """Check shape, non-finite locations, discrete fields and tolerances."""
+def _compare(key: str, got: np.ndarray, ref: np.ndarray) -> tuple[float, float]:
+    """Check shape, non-finite locations, discrete fields and tolerances.
+
+    Returns
+    -------
+    tuple[float, float]
+        The maximum absolute error and the maximum pointwise relative error over the finite
+        reference values.
+    """
     assert got.shape == ref.shape, key
     for flag in (np.isnan, np.isposinf, np.isneginf):
         np.testing.assert_array_equal(flag(got), flag(ref), err_msg=key)
@@ -114,8 +147,22 @@ def _compare(key, got, ref):
     return diff.max(initial=0), (diff[nonzero] / mag[nonzero]).max(initial=0)
 
 
-def compare_case(group):
-    """Compare every supplied field and return the errors and seed counts."""
+def compare_case(
+    group: h5py.Group,
+) -> tuple[dict[str, tuple[float, float]], tuple[int, int, float]]:
+    """Compare every supplied field and return the errors and seed counts.
+
+    Returns
+    -------
+    tuple[dict[str, tuple[float, float]], tuple[int, int, float]]
+        The maximum absolute and relative errors by checkpoint name, then the number of seeds,
+        the number of added seeds and the maximum seed displacement in pixels.
+
+    Raises
+    ------
+    ValueError
+        If the group lacks the `dbg/added` checkpoint.
+    """
     act, mask, params, out, dbg = load_case(group)
     if "added" not in dbg:
         raise ValueError(
@@ -136,7 +183,7 @@ def compare_case(group):
     )
 
 
-def print_tables(path):
+def print_tables(path: str | Path) -> None:
     """Print per-case absolute and pointwise relative maxima as Markdown."""
     with h5py.File(path, "r") as f:
         cases = {name: compare_case(group) for name, group in f.items()}

@@ -4,6 +4,8 @@ Accepts prepared band reference geometry and returns in-memory records/masks.
 There is no file IO here, and tkinter/cv2 are imported only on drawing paths.
 """
 
+from types import ModuleType
+
 import numpy as np
 
 from ..extraction.band.rois import user_roi_superpixel_lists_from_masks
@@ -14,7 +16,14 @@ def _ask_roi_label(
     path_num: int,
     plane_num: int,
 ) -> str:
-    """Prompt for one ROI label, defaulting to ROI{n} on cancel or failure."""
+    """Prompt for one ROI label, defaulting to ROI{n} on cancel or failure.
+
+    Returns
+    -------
+    str
+        The stripped label the user typed, or ROI{roi_num} when the prompt
+        is cancelled, left blank or fails.
+    """
     import tkinter as tk
     from tkinter import simpledialog
 
@@ -25,8 +34,7 @@ def _ask_roi_label(
         root.attributes("-topmost", True)
         text = simpledialog.askstring(
             "ROI label",
-            f"Label for ROI {roi_num} "
-            f"(Path {path_num}, fast-Z plane {plane_num}):",
+            f"Label for ROI {roi_num} (Path {path_num}, fast-Z plane {plane_num}):",
             parent=root,
         )
         root.destroy()
@@ -38,7 +46,15 @@ def _ask_roi_label(
 
 
 def run_user_roi_selection(user_roi_geo: dict, n_dmds: int) -> dict:
-    """Select ROIs on reference images and return per-DMD selections."""
+    """Select ROIs on reference images and return per-DMD selections.
+
+    Returns
+    -------
+    dict
+        Keys user_roi_masks, user_roi_superpixels, user_roi_labels and
+        roi_records, each a dict keyed by "DMD<n>" holding that DMD's
+        selected masks, superpixel lists, labels and ROI records.
+    """
     import cv2
 
     out = {
@@ -52,14 +68,10 @@ def run_user_roi_selection(user_roi_geo: dict, n_dmds: int) -> dict:
         geo = user_roi_geo[key]
         roi_masks, roi_records = _select_rois_for_dmd(cv2, dmd_ix, geo)
         out["user_roi_masks"][key] = roi_masks
-        out["user_roi_superpixels"][key] = (
-            user_roi_superpixel_lists_from_masks(
-                roi_masks, geo["sp_fastz"], geo["sp_rows"], geo["sp_cols"]
-            )
+        out["user_roi_superpixels"][key] = user_roi_superpixel_lists_from_masks(
+            roi_masks, geo["sp_fastz"], geo["sp_rows"], geo["sp_cols"]
         )
-        out["user_roi_labels"][key] = [
-            record["label"] for record in roi_records
-        ]
+        out["user_roi_labels"][key] = [record["label"] for record in roi_records]
         out["roi_records"][key] = roi_records
     return out
 
@@ -67,7 +79,13 @@ def run_user_roi_selection(user_roi_geo: dict, n_dmds: int) -> dict:
 def _normalize_plane(
     plane: np.ndarray,
 ) -> np.ndarray:
-    """Percentile-normalize a reference plane to an 8-bit image."""
+    """Percentile-normalize a reference plane to an 8-bit image.
+
+    Returns
+    -------
+    np.ndarray
+        The plane scaled between its 1st and 99.5th percentiles, as uint8.
+    """
     im = np.nan_to_num(plane, nan=0.0)
     vmin = np.percentile(im, 1)
     vmax = np.percentile(im, 99.5)
@@ -81,8 +99,18 @@ def _normalize_plane(
     return (im8 * 255).astype(np.uint8)
 
 
-def _select_rois_for_dmd(cv2, dmd_ix: int, g: dict):
-    """Run the per-DMD interactive loop, returning masks and records."""
+def _select_rois_for_dmd(
+    cv2: ModuleType, dmd_ix: int, g: dict
+) -> tuple[list[np.ndarray], list[dict]]:
+    """Run the per-DMD interactive loop, returning masks and records.
+
+    Returns
+    -------
+    roi_masks : list of np.ndarray
+        One boolean mask per selected ROI, of shape ``(num_fast_z, *yx_shape)``.
+    roi_records : list of dict
+        One polygon record (type, label, position) per selected ROI.
+    """
     ref = g["ref"]
     num_ref_z = g["num_ref_z"]
     yx_shape = g["yx_shape"]
@@ -102,11 +130,7 @@ def _select_rois_for_dmd(cv2, dmd_ix: int, g: dict):
     curr_fz = 0
     while True:
         if has_z_trackbar:
-            curr_fz = int(
-                np.clip(
-                    cv2.getTrackbarPos("z", window_name), 0, num_fast_z - 1
-                )
-            )
+            curr_fz = int(np.clip(cv2.getTrackbarPos("z", window_name), 0, num_fast_z - 1))
         refz = int(np.clip(z_map[curr_fz], 0, max(0, num_ref_z - 1)))
         im8 = _normalize_plane(ref[best_ch, refz])
         disp = _compose_display(cv2, im8, sp_mask[curr_fz], roi_union[curr_fz])
@@ -139,8 +163,16 @@ def _select_rois_for_dmd(cv2, dmd_ix: int, g: dict):
     return roi_masks, roi_records
 
 
-def _compose_display(cv2, im8, sp_plane, roi_plane):
-    """Overlay the superpixel mask in green and ROI union in red."""
+def _compose_display(
+    cv2: ModuleType, im8: np.ndarray, sp_plane: np.ndarray, roi_plane: np.ndarray
+) -> np.ndarray:
+    """Overlay the superpixel mask in green and ROI union in red.
+
+    Returns
+    -------
+    np.ndarray
+        The BGR display image.
+    """
     disp = cv2.cvtColor(im8, cv2.COLOR_GRAY2BGR)
     if np.any(sp_plane):
         sp_color = np.zeros_like(disp)
@@ -154,25 +186,21 @@ def _compose_display(cv2, im8, sp_plane, roi_plane):
 
 
 def _edit_rois(
-    cv2,
-    im8,
-    sp_plane,
-    curr_fz,
-    dmd_ix,
-    num_fast_z,
-    yx_shape,
-    roi_masks,
-    roi_union,
-    roi_records,
-):
+    cv2: ModuleType,
+    im8: np.ndarray,
+    sp_plane: np.ndarray,
+    curr_fz: int,
+    dmd_ix: int,
+    num_fast_z: int,
+    yx_shape: tuple[int, int],
+    roi_masks: list[np.ndarray],
+    roi_union: np.ndarray,
+    roi_records: list[dict],
+) -> None:
     """Append selected rectangles as polygon records and overlapping masks."""
     edit_name = f"Edit ROIs z={curr_fz + 1}"
-    edit_disp = _compose_display(
-        cv2, im8, sp_plane, np.zeros(yx_shape, dtype=bool)
-    )
-    rois = cv2.selectROIs(
-        edit_name, edit_disp, showCrosshair=True, fromCenter=False
-    )
+    edit_disp = _compose_display(cv2, im8, sp_plane, np.zeros(yx_shape, dtype=bool))
+    rois = cv2.selectROIs(edit_name, edit_disp, showCrosshair=True, fromCenter=False)
     cv2.resizeWindow(edit_name, 800, 500)
     if rois is not None and len(rois) > 0:
         for x, y, w, h in rois:
@@ -187,8 +215,6 @@ def _edit_rois(
                 [[y, x], [y, x + w], [y + h, x + w], [y + h, x]],
                 dtype=np.float64,
             )
-            roi_records.append(
-                {"type": "polygon", "label": label, "position": position}
-            )
+            roi_records.append({"type": "polygon", "label": label, "position": position})
         print(f"Added {len(rois)} ROI(s) at fast-Z {curr_fz + 1}")
     cv2.destroyWindow(edit_name)

@@ -1,7 +1,8 @@
-"""The ``spine_summary`` file: everything the spine-size viewer and later
-analyses need from one run, in one compact HDF5 file.
+"""The spine_summary file: everything the spine-size viewer and later analyses need.
 
-Layout (row-major, numpy orientation; images ``(trials, rows, cols)`` in the
+Everything comes from one run, in one compact HDF5 file.
+
+Layout (row-major, numpy orientation; images (trials, rows, cols) in the
 run's consensus frame, zero-based coordinates)::
 
     /                     attrs: format, format_version, code_version,
@@ -24,10 +25,10 @@ run's consensus frame, zero-based coordinates)::
                           'fitted': values only at the pixels SILo
                           fitted); n_frames (T,) where known; for f0_net
                           untrimmed (T,): trials averaged whole, too short
-                          for the trim. ``mean_ch<c>``
-                          and ``f0_silo_ch<c>`` are of file channel <c>
+                          for the trim. mean_ch<c>
+                          and f0_silo_ch<c> are of file channel <c>
                           (one-based; the activity channel is the group's
-                          activity_channel); ``f0_net`` and ``f0_gain`` are
+                          activity_channel); f0_net and f0_gain are
                           of the channel the baselines were predicted from
       unimaged            (T, H, W) uint8 pixels a trial did not image although
                           its images had values there (left out of
@@ -48,11 +49,11 @@ run's consensus frame, zero-based coordinates)::
                                 user_rois/per_trial_F0 (every pixel with a
                                 value in the trial)
       readout/user_any/coverage_<name>  (T, R) share of the ROI's pixels
-      normalized/<set>/<name>   (T, R) ``norm_log`` of the readout, over
+      normalized/<set>/<name>   (T, R) norm_log of the readout, over
                                 the trials in which the image has values;
                                 its per-trial median is over the windows
-                                in ``ok`` that the image covers in all of
-                                them (all of ``ok`` unless the image has
+                                in ok that the image covers in all of
+                                them (all of ok unless the image has
                                 values only at the fitted pixels)
       normalized/<set>/ok       (R,) windows in the per-trial median:
                                 positive readouts in every trial used, in
@@ -68,7 +69,7 @@ run's consensus frame, zero-based coordinates)::
                                 image's trials with values)
         blocks                  (T,) block of consecutive acquisition
                                 numbers (-1: not tested)
-        tested                  (R,) sources tested (in ``ok`` and
+        tested                  (R,) sources tested (in ok and
                                 covered in every trial tested)
         step_t, step_d          (R,) step statistic and size (log units)
         step_after              (R,) zero-based trial after which the
@@ -100,6 +101,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -113,7 +115,14 @@ _IMAGE_OPTS = {"compression": "gzip", "compression_opts": 4, "shuffle": True}
 
 
 def _code_version() -> str:
-    """The installed GIAnT-Python version."""
+    """Return the installed GIAnT-Python version.
+
+    Returns
+    -------
+    str
+        The installed giant-python version, "unknown" if it is not installed as a
+        package.
+    """
     try:
         from importlib.metadata import version
 
@@ -136,10 +145,14 @@ def write_roiset(g: h5py.Group, rois: RoiSet) -> None:
 
 
 def read_roiset(g: h5py.Group, shape: tuple) -> RoiSet:
-    """Read an :class:`RoiSet` stored by :func:`write_roiset`."""
-    labels = [
-        x.decode() if isinstance(x, bytes) else str(x) for x in g["labels"][()]
-    ]
+    """Read an :class:`RoiSet` stored by :func:`write_roiset`.
+
+    Returns
+    -------
+    RoiSet
+        The ROI set stored in the group, on the image shape.
+    """
+    labels = [x.decode() if isinstance(x, bytes) else str(x) for x in g["labels"][()]]
     return RoiSet(
         kind=str(g.attrs["kind"]),
         shape=tuple(shape),
@@ -154,16 +167,30 @@ def read_roiset(g: h5py.Group, shape: tuple) -> RoiSet:
     )
 
 
-def _attr_str(v) -> str | None:
-    """A string attribute as str (None when absent)."""
+def _attr_str(v: object) -> str | None:
+    """Decode a string attribute as str (None when absent).
+
+    Returns
+    -------
+    str or None
+        The decoded string, None when the attribute is absent.
+    """
     if v is None:
         return None
     return v.decode() if isinstance(v, bytes) else str(v)
 
 
-def _write_root_attrs(f, settings, inputs, run_dir, report) -> None:
-    """The file's attributes (format, provenance, settings, inputs and the
-    readout's report)."""
+def _write_root_attrs(
+    f: h5py.File,
+    settings: dict,
+    inputs: dict,
+    run_dir: str | Path,
+    report: dict | None,
+) -> None:
+    """Write the file's attributes.
+
+    Format, provenance, settings, inputs and the readout's report.
+    """
     f.attrs["format"] = FORMAT
     f.attrs["format_version"] = FORMAT_VERSION
     f.attrs["code_version"] = _code_version()
@@ -187,8 +214,10 @@ def _write_trends(g: h5py.Group, trends: dict) -> None:
 
 
 def _write_path_attrs(g: h5py.Group, p: dict) -> None:
-    """A path group's attributes (frame size, trials, activity channel and
-    default image)."""
+    """Write a path group's attributes.
+
+    Frame size, trials, activity channel and default image.
+    """
     g.attrs["rows"], g.attrs["cols"] = p["shape"]
     g.attrs["n_trials"] = len(p["trials"]["table_index"])
     g.attrs["activity_channel"] = int(p.get("activity_channel", 1))
@@ -196,33 +225,36 @@ def _write_path_attrs(g: h5py.Group, p: dict) -> None:
         g.attrs["primary_image"] = str(p["primary_image"])
 
 
-def _write_unimaged(g: h5py.Group, unimaged) -> None:
+def _write_unimaged(g: h5py.Group, unimaged: np.ndarray | None) -> None:
     """Store a path's not-imaged pixels (nothing when not looked for)."""
     if unimaged is None:
         return
     un = np.asarray(unimaged, np.uint8)
-    g.create_dataset(
-        "unimaged", data=un, chunks=(1,) + un.shape[1:], **_IMAGE_OPTS
-    )
+    g.create_dataset("unimaged", data=un, chunks=(1,) + un.shape[1:], **_IMAGE_OPTS)
 
 
 def write_product(
-    path, paths: dict, settings: dict, inputs: dict, run_dir, report=None
-):
-    """Write a ``spine_summary`` file.
+    path: str | Path,
+    paths: dict,
+    settings: dict,
+    inputs: dict,
+    run_dir: str | Path,
+    report: dict | None = None,
+) -> None:
+    """Write a spine_summary file.
 
     Parameters
     ----------
     path : str or Path
         Output file (overwritten).
     paths : dict
-        Per imaging path number, a dict with ``shape``, ``trials`` (dict of
-        arrays), ``reference`` (dict), ``images`` (name -> (stack, attrs)),
-        ``valid``, ``rois`` (set -> RoiSet), ``readout`` (set -> name ->
-        array), ``normalized`` (set -> name -> array, plus ``ok``),
-        ``activity`` (set -> name -> array) and optionally ``trends``
-        (set -> name -> {``arrays``: name -> array, ``attrs``: dict}),
-        ``activity_channel`` and ``primary_image``.
+        Per imaging path number, a dict with shape, trials (dict of
+        arrays), reference (dict), images (name -> (stack, attrs)),
+        valid, rois (set -> RoiSet), readout (set -> name ->
+        array), normalized (set -> name -> array, plus ok),
+        activity (set -> name -> array) and optionally trends
+        (set -> name -> {arrays: name -> array, attrs: dict}),
+        activity_channel and primary_image.
     settings, inputs : dict
         JSON-serializable records of the settings and the input files.
     run_dir : str or Path
@@ -252,12 +284,8 @@ def write_product(
                     **_IMAGE_OPTS,
                 )
                 for ak, av in attrs.items():
-                    d.attrs[ak] = (
-                        av if not isinstance(av, dict) else json.dumps(av)
-                    )
-            g.create_dataset(
-                "valid", data=np.asarray(p["valid"], np.uint8), **_IMAGE_OPTS
-            )
+                    d.attrs[ak] = av if not isinstance(av, dict) else json.dumps(av)
+            g.create_dataset("valid", data=np.asarray(p["valid"], np.uint8), **_IMAGE_OPTS)
             _write_unimaged(g, p.get("unimaged"))
             for set_name, rois in p["rois"].items():
                 write_roiset(g.create_group(f"rois/{set_name}"), rois)
@@ -268,16 +296,21 @@ def write_product(
             _write_trends(g, p.get("trends", {}))
 
 
-def read_product(path) -> dict:
-    """Read a ``spine_summary`` file into nested dicts (images included).
+def read_product(path: str | Path) -> dict:
+    """Read a spine_summary file into nested dicts (images included).
 
     Returns
     -------
     dict
-        ``attrs`` (with ``settings`` and ``inputs`` decoded) and, per path
-        number, the groups of :func:`write_product` (``rois`` as
-        :class:`RoiSet`; ``trends`` as set -> name -> arrays, with the
-        group's attributes under ``attrs``).
+        attrs (with settings and inputs decoded) and, per path
+        number, the groups of :func:`write_product` (rois as
+        :class:`RoiSet`; trends as set -> name -> arrays, with the
+        group's attributes under attrs).
+
+    Raises
+    ------
+    ValueError
+        If the file is not a spine_summary file.
     """
     out: dict = {"paths": {}}
     with h5py.File(path, "r") as f:
@@ -288,7 +321,7 @@ def read_product(path) -> dict:
         attrs["inputs"] = json.loads(attrs.get("inputs", "{}"))
         attrs["report"] = json.loads(attrs.get("report", "{}"))
         out["attrs"] = attrs
-        for key in f.keys():
+        for key in f:
             if not key.startswith("Path"):
                 continue
             g = f[key]
@@ -300,20 +333,13 @@ def read_product(path) -> dict:
             }
             for grp in ("trials", "reference", "images"):
                 p[grp] = {k: g[grp][k][()] for k in g.get(grp, {})}
-            p["image_attrs"] = {
-                k: dict(g["images"][k].attrs) for k in g.get("images", {})
-            }
+            p["image_attrs"] = {k: dict(g["images"][k].attrs) for k in g.get("images", {})}
             p["valid"] = g["valid"][()].astype(bool)
             if "unimaged" in g:
                 p["unimaged"] = g["unimaged"][()].astype(bool)
-            p["rois"] = {
-                k: read_roiset(g["rois"][k], shape) for k in g.get("rois", {})
-            }
+            p["rois"] = {k: read_roiset(g["rois"][k], shape) for k in g.get("rois", {})}
             for grp in ("readout", "normalized", "activity"):
-                p[grp] = {
-                    s: {k: g[grp][s][k][()] for k in g[grp][s]}
-                    for s in g.get(grp, {})
-                }
+                p[grp] = {s: {k: g[grp][s][k][()] for k in g[grp][s]} for s in g.get(grp, {})}
             p["trends"] = {
                 s: {
                     name: dict({k: t[k][()] for k in t}, attrs=dict(t.attrs))

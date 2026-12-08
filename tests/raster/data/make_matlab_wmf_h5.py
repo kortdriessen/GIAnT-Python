@@ -15,7 +15,7 @@ import h5py
 CASES = ("fallback_kernel", "islands_nan", "three_trials", "real_crop")
 
 
-def main(src, dst):
+def main(src: str, dst: str) -> None:
     """Keep each case's inputs, final seed results and selected images."""
     with h5py.File(src, "r") as full, h5py.File(dst, "w") as small:
         small.attrs["source"] = "make_matlab_wmf.m (GIAnT-MATLAB e61873b)"

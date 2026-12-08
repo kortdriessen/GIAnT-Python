@@ -1,34 +1,38 @@
 """Project per-trial images on fixed windows: the spine-size readout.
 
-For window weights ``h`` (a source's mean footprint) restricted to the
+For window weights h (a source's mean footprint) restricted to the
 pixels valid in every trial and normalized to sum 1, and a trial's image
-``x``::
+x::
 
-    F = (h . x) / (h . h)
+    F = (h.x) / (h.h)
 
-as GIAnT-MATLAB's ``spineTrends.m``. Restricting ``h`` to pixels valid in
+as GIAnT-MATLAB's spineTrends.m. Restricting h to pixels valid in
 all trials keeps the window identical across trials, so a pixel that drops
 out of one trial cannot change the readout of the others.
 
 User ROIs (masks) are read out as the mean over the mask's pixels, either
 restricted to the same valid pixels as the footprints (identical windows in
-every trial and image), or as GIAnT-MATLAB's ``user_rois/per_trial_F0``
+every trial and image), or as GIAnT-MATLAB's user_rois/per_trial_F0
 does: every mask pixel that has a value in that trial, with the share of
 such pixels as the coverage.
 
-:func:`norm_log` is ``spineTrends.m``'s bleaching normalization: the log of
+:func:`norm_log` is spineTrends.m's bleaching normalization: the log of
 the size, minus each trial's median over the sources taken into account,
 minus each source's own mean.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 
 from .rois import RoiSet
 
 
-def common_valid(stacks, trials=None) -> np.ndarray:
+def common_valid(
+    stacks: Sequence[np.ndarray], trials: Sequence[int] | np.ndarray | None = None
+) -> np.ndarray:
     """Pixels with a value in every given trial of every stack.
 
     Parameters
@@ -47,9 +51,7 @@ def common_valid(stacks, trials=None) -> np.ndarray:
     stacks = [np.asarray(s) for s in stacks]
     if trials is None:
         first = stacks[0]
-        trials = np.flatnonzero(
-            np.isfinite(first.reshape(first.shape[0], -1)).any(axis=1)
-        )
+        trials = np.flatnonzero(np.isfinite(first.reshape(first.shape[0], -1)).any(axis=1))
     trials = np.asarray(trials, dtype=np.int64)
     if trials.size == 0:
         return np.zeros(stacks[0].shape[1:], bool)
@@ -59,7 +61,7 @@ def common_valid(stacks, trials=None) -> np.ndarray:
     return ok
 
 
-def project(images: np.ndarray, rois: RoiSet, valid: np.ndarray):
+def project(images: np.ndarray, rois: RoiSet, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Footprint-weighted readout of each ROI in each trial.
 
     Parameters
@@ -74,7 +76,7 @@ def project(images: np.ndarray, rois: RoiSet, valid: np.ndarray):
     Returns
     -------
     values : ndarray of float64, shape (trials, rois)
-        ``(h . x) / (h . h)`` with ``h`` the ROI's weights on ``valid``,
+        (h . x) / (h . h) with h the ROI's weights on valid,
         normalized to sum 1; NaN for an ROI without valid pixels.
     n_pixels : ndarray of int, shape (rois,)
         Valid pixels per ROI.
@@ -97,12 +99,14 @@ def project(images: np.ndarray, rois: RoiSet, valid: np.ndarray):
     return out, n_pix
 
 
-def mask_mean(images: np.ndarray, rois: RoiSet, valid=None):
+def mask_mean(
+    images: np.ndarray, rois: RoiSet, valid: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Mean of each ROI's pixels with a value, per trial.
 
-    Without ``valid`` this is GIAnT-MATLAB's ``user_rois/per_trial_F0``:
+    Without valid this is GIAnT-MATLAB's user_rois/per_trial_F0:
     every pixel with a value in that trial, so the window can change
-    between trials and images. With ``valid`` (:func:`common_valid`) the
+    between trials and images. With valid (:func:`common_valid`) the
     ROI's valid pixels are averaged, the same windows in every trial and
     image: a trial in which the image has no value at one of them gives
     NaN, as :func:`project` does.
@@ -144,15 +148,15 @@ def mask_mean(images: np.ndarray, rois: RoiSet, valid=None):
 
 
 def norm_log(values: np.ndarray, ok: np.ndarray | None = None) -> np.ndarray:
-    """``spineTrends.m``'s bleaching normalization.
+    """spineTrends.m's bleaching normalization.
 
-    ``log F``, minus each trial's median over the ROIs in ``ok``, minus
+    log F, minus each trial's median over the ROIs in ok, minus
     each ROI's mean over trials.
 
     Parameters
     ----------
     values : ndarray of shape (trials, rois)
-        Readouts ``F`` (positive).
+        Readouts F (positive).
     ok : ndarray of bool, shape (rois,), optional
         ROIs that enter the per-trial median (default: those with a finite,
         positive value in every trial).

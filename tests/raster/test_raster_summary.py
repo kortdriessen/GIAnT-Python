@@ -1,8 +1,14 @@
-"""Tests of SILo's summaries in GIAnT-MATLAB's schema
-(saveExperimentSummaryH5, savePerTrialSummaryH5)."""
+"""Tests of SILo's summaries in GIAnT-MATLAB's schema.
+
+The summaries are saveExperimentSummaryH5, savePerTrialSummaryH5.
+"""
+
+from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from giant_python.extraction.raster.alignment import TrialWarp
@@ -30,8 +36,14 @@ FRAMES = {1: 30, 2: 40}  # trial 0 is not valid
 SHIFTS = np.array([[np.nan, np.nan], [0.0, 0.0], [1.0, -2.0]])
 
 
-def make_plan():
-    """A plan of four sources on a 14 x 18 frame, three trials."""
+def make_plan() -> ExtractionPlan:
+    """Build a plan of four sources on a 14 x 18 frame, three trials.
+
+    Returns
+    -------
+    ExtractionPlan
+        The plan.
+    """
     rng = np.random.default_rng(0)
     rows, cols = np.array([3, 4, 9, 10]), np.array([3, 5, 12, 15])
     sel = np.zeros((H, W), bool)
@@ -78,8 +90,14 @@ def make_plan():
     )
 
 
-def outcome(t, n_px, extracted=True):
-    """A trial's outcome with distinct values per source and channel."""
+def outcome(t: int, n_px: int, extracted: bool = True) -> TrialOutcome:
+    """Build a trial's outcome with distinct values per source and channel.
+
+    Returns
+    -------
+    TrialOutcome
+        The outcome; without activity when extracted is False.
+    """
     n = FRAMES[t]
     rng = np.random.default_rng(t)
     rec = TrialRecord(
@@ -106,8 +124,14 @@ def outcome(t, n_px, extracted=True):
     return TrialOutcome(rec, act)
 
 
-def alignment(t):
-    """A registration record with 5 registered frames over the trial."""
+def alignment(t: int) -> AlignmentRecord:
+    """Build a registration record with 5 registered frames over the trial.
+
+    Returns
+    -------
+    AlignmentRecord
+        The record.
+    """
     ds = np.linspace(100 * t + 1, 100 * t + 1 + FRAMES[t] * 8, 5)
     return AlignmentRecord(
         ds_frames=ds,
@@ -121,8 +145,14 @@ def alignment(t):
 
 
 @pytest.fixture
-def written(tmp_path):
-    """Both summaries of one path (activity channel 2)."""
+def written(tmp_path: Path) -> tuple[Path, Path, PathResult]:
+    """Write both summaries of one path (activity channel 2).
+
+    Returns
+    -------
+    tuple of (Path, Path, PathResult)
+        The experiment summary's file, the per-trial summary's file and the path's result.
+    """
     plan = make_plan()
     n_px = plan.n_pixels
     result = PathResult(
@@ -155,12 +185,18 @@ def written(tmp_path):
     return exp, per, result
 
 
-def sizes(path):
-    """Every dataset's MATLAB size and class."""
+def sizes(path: Path) -> dict[str, tuple]:
+    """Return every dataset's MATLAB size and class.
+
+    Returns
+    -------
+    dict of str to tuple
+        For each dataset's name, its MATLAB size, dtype kind and item size.
+    """
     out = {}
     with h5py.File(path, "r") as f:
 
-        def visit(name, obj):
+        def visit(name: str, obj: object) -> None:
             """Record a dataset."""
             if isinstance(obj, h5py.Dataset):
                 out[name] = (
@@ -173,7 +209,7 @@ def sizes(path):
     return out
 
 
-def test_experiment_summary_schema(written):
+def test_experiment_summary_schema(written: tuple[Path, Path, PathResult]) -> None:
     """Names, MATLAB sizes and classes of saveExperimentSummaryH5."""
     exp, _, _ = written
     s = sizes(exp)
@@ -216,9 +252,11 @@ def test_experiment_summary_schema(written):
     assert {k: v for k, v in s.items() if k not in params} == want
 
 
-def test_experiment_summary_values(written):
-    """Traces at their trials' frames in file channel order; kept sources
-    only; frame records; ROI traces reordered; profiles averaged."""
+def test_experiment_summary_values(written: tuple[Path, Path, PathResult]) -> None:
+    """Check traces at their trials' frames in file channel order.
+
+    Kept sources only; frame records; ROI traces reordered; profiles averaged.
+    """
     exp, _, result = written
     e = load_struct_h5(exp)["Path1"]
     o1, o2 = result.trials[1], result.trials[2]()
@@ -233,12 +271,8 @@ def test_experiment_summary_values(written):
     np.testing.assert_array_equal(
         e["sources"]["temporal"]["kinetic_score"].ravel(), [0.9, np.nan, 0.5]
     )
-    np.testing.assert_array_equal(
-        e["sources"]["temporal"]["SNR"].ravel(), [1.5, np.nan, 6.0]
-    )
-    np.testing.assert_array_equal(
-        e["sources"]["rejected"]["seed_coords"], [[0, 4, 5]]
-    )
+    np.testing.assert_array_equal(e["sources"]["temporal"]["SNR"].ravel(), [1.5, np.nan, 6.0])
+    np.testing.assert_array_equal(e["sources"]["rejected"]["seed_coords"], [[0, 4, 5]])
     np.testing.assert_array_equal(
         e["visualizations"]["act_im_peaks"],
         [[0, 3, 3], [0, 9, 12], [0, 10, 15]],
@@ -258,9 +292,7 @@ def test_experiment_summary_values(written):
     first = np.interp(o2.record.frame_lines[0], a.ds_frames, a.motion_c)
     assert fi["offlineXshifts"].ravel()[30] == pytest.approx(first - 2.0)
     assert "offlineZshifts" not in fi
-    np.testing.assert_array_equal(
-        fi["trial_alignment_affine"][2], [[1, 0, 1], [0, 1, -2]]
-    )
+    np.testing.assert_array_equal(fi["trial_alignment_affine"][2], [[1, 0, 1], [0, 1, -2]])
     np.testing.assert_array_equal(e["global"]["F"][:, :30], o1.record.global_f)
     roi_f = e["user_rois"]["F"]
     np.testing.assert_array_equal(roi_f[:, 1, :30], o1.record.roi_f[:, 0])
@@ -285,7 +317,7 @@ def test_experiment_summary_values(written):
     )
 
 
-def test_per_trial_summary(written):
+def test_per_trial_summary(written: tuple[Path, Path, PathResult]) -> None:
     """Per-trial images, peaks in the consensus frame, footprints."""
     _, per, result = written
     s = sizes(per)
@@ -340,23 +372,30 @@ def test_per_trial_summary(written):
     assert (coords[:, :, 0] == 0).all() and np.isnan(coords[0, :, 1:]).all()
 
 
-def test_compressed_dataset_splits_large_columns(tmp_path):
+def test_compressed_dataset_splits_large_columns(tmp_path: Path) -> None:
     """A column of images above 1 GiB is split along the last axis."""
     from giant_python.extraction.raster.summary import _Writer
 
     with h5py.File(tmp_path / "big.h5", "w") as f:
-        ds = _Writer(f).create(
-            "a/profiles", (3000, 400, 1, 800, 9), np.float32, compressed=True
-        )
+        ds = _Writer(f).create("a/profiles", (3000, 400, 1, 800, 9), np.float32, compressed=True)
         assert ds.shape == (9, 800, 1, 400, 3000)
         assert ds.chunks == (1, 800, 1, 400, 750)
         plain = _Writer(f).create("a/plain", (2, 3), np.float32)
         assert plain.chunks is None and plain.compression is None
 
 
-def _profile_data(dtype=np.float32, shape=(10, 6, 1, 4, 7)):
-    """A block of per-trial profiles, the file's orientation (cols, rows,
-    1, sources, trials): mostly zeros, NaN for a trial."""
+def _profile_data(
+    dtype: npt.DTypeLike = np.float32, shape: tuple[int, ...] = (10, 6, 1, 4, 7)
+) -> np.ndarray:
+    """Build a block of per-trial profiles, in the file's orientation.
+
+    The orientation is (cols, rows, 1, sources, trials): mostly zeros, NaN for a trial.
+
+    Returns
+    -------
+    ndarray
+        The block of profiles.
+    """
     rng = np.random.default_rng(5)
     data = rng.random(shape).astype(dtype)
     data[data < 0.6] = 0
@@ -364,8 +403,14 @@ def _profile_data(dtype=np.float32, shape=(10, 6, 1, 4, 7)):
     return data
 
 
-def _stored(ds):
-    """Every chunk of a dataset as stored: ``{offset: (mask, bytes)}``."""
+def _stored(ds: h5py.Dataset) -> dict[tuple[int, ...], tuple[int, bytes]]:
+    """Return every chunk of a dataset as stored: {offset: (mask, bytes)}.
+
+    Returns
+    -------
+    dict of tuple to tuple
+        For each chunk's offset, its filter mask and its stored bytes.
+    """
     out = {}
     for i in range(ds.id.get_num_chunks()):
         info = ds.id.get_chunk_info(i)
@@ -376,20 +421,20 @@ def _stored(ds):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("depth", [None, 3, 7])
 def test_deflated_columns_store_what_hdf5_stores(
-    tmp_path, monkeypatch, depth, dtype
-):
-    """A shuffled and deflated dataset written chunk by chunk (deflated in
-    threads) stores, chunk for chunk, the bytes that writing the same data
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int | None, dtype: type[np.generic]
+) -> None:
+    """A shuffled and deflated dataset written chunk by chunk (deflated in threads).
+
+    It stores, chunk for chunk, the bytes that writing the same data
     through h5py's filters stores, and reads back the same values: whole
     chunks, chunks that split the last axis, and a last chunk that
-    overhangs it (completed with the zero fill value)."""
+    overhangs it (completed with the zero fill value).
+    """
     from giant_python.extraction.raster import summary
 
     data = _profile_data(dtype)
     chunks = (1, 6, 1, 4, depth or 7)
-    opts = dict(
-        chunks=chunks, compression="gzip", compression_opts=1, shuffle=True
-    )
+    opts = {"chunks": chunks, "compression": "gzip", "compression_opts": 1, "shuffle": True}
     direct = []
     write = summary._write_deflated
     monkeypatch.setattr(
@@ -419,9 +464,24 @@ def test_deflated_columns_store_what_hdf5_stores(
         assert summary._deflated_by_column(plain, data, 10) is None
 
 
-def _filtered(f, name, shape, chunks, filters, dtype=np.float32, **kw):
-    """A chunked dataset with the filters in the given order (h5py's
-    ``create_dataset`` puts shuffle first)."""
+def _filtered(
+    f: h5py.File,
+    name: str,
+    shape: tuple[int, ...],
+    chunks: tuple[int, ...],
+    filters: list[str],
+    dtype: npt.DTypeLike = np.float32,
+    **kw: Any,  # noqa: ANN401
+) -> h5py.Dataset:
+    """Create a chunked dataset with the filters in the given order.
+
+    (h5py's create_dataset puts shuffle first.)
+
+    Returns
+    -------
+    h5py.Dataset
+        The new dataset.
+    """
     dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
     dcpl.set_chunk(chunks)
     for name_ in filters:
@@ -435,10 +495,7 @@ def _filtered(f, name, shape, chunks, filters, dtype=np.float32, **kw):
         dcpl.set_fill_value(np.array(kw["fillvalue"], dtype))
     if "fill_time" in kw:
         dcpl.set_fill_time(kw["fill_time"])
-    maxshape = tuple(
-        h5py.h5s.UNLIMITED if m is None else m
-        for m in kw.get("maxshape", shape)
-    )
+    maxshape = tuple(h5py.h5s.UNLIMITED if m is None else m for m in kw.get("maxshape", shape))
     space = h5py.h5s.create_simple(shape, maxshape)
     tid = h5py.h5t.py_create(np.dtype(dtype))
     h5py.h5d.create(f.id, name.encode(), tid, space, dcpl=dcpl)
@@ -449,34 +506,32 @@ def _filtered(f, name, shape, chunks, filters, dtype=np.float32, **kw):
 # type or shape, the filters, the chunks, the fill (the dataset's last
 # chunk overhangs its last axis, 7 by 3)
 _GUARDS = {
-    "block of another type": dict(block=lambda d: d.astype(np.float64)),
-    "block to broadcast": dict(block=lambda d: d[:, :, :, :1]),
-    "deflate then shuffle": dict(filters=["gzip", "shuffle"]),
-    "shuffle only": dict(filters=["shuffle"]),
-    "deflate only": dict(filters=["gzip"]),
-    "with a checksum": dict(filters=["shuffle", "gzip", "fletcher32"]),
-    "chunks of several columns": dict(chunks=(2, 6, 1, 4, 3)),
-    "chunks split in the middle": dict(chunks=(1, 3, 1, 4, 3)),
-    "nonzero fill, overhanging chunk": dict(kw=dict(fillvalue=5.0)),
-    "nonzero fill, resized": dict(
-        kw=dict(fillvalue=5.0, maxshape=(10, 6, 1, 4, None))
-    ),
-    "fill never written, overhanging chunk": dict(
-        kw=dict(fill_time=h5py.h5d.FILL_TIME_NEVER)
-    ),
+    "block of another type": {"block": lambda d: d.astype(np.float64)},
+    "block to broadcast": {"block": lambda d: d[:, :, :, :1]},
+    "deflate then shuffle": {"filters": ["gzip", "shuffle"]},
+    "shuffle only": {"filters": ["shuffle"]},
+    "deflate only": {"filters": ["gzip"]},
+    "with a checksum": {"filters": ["shuffle", "gzip", "fletcher32"]},
+    "chunks of several columns": {"chunks": (2, 6, 1, 4, 3)},
+    "chunks split in the middle": {"chunks": (1, 3, 1, 4, 3)},
+    "nonzero fill, overhanging chunk": {"kw": {"fillvalue": 5.0}},
+    "nonzero fill, resized": {"kw": {"fillvalue": 5.0, "maxshape": (10, 6, 1, 4, None)}},
+    "fill never written, overhanging chunk": {"kw": {"fill_time": h5py.h5d.FILL_TIME_NEVER}},
 }
 
 
 @pytest.mark.parametrize("case", list(_GUARDS))
 def test_deflated_columns_only_where_the_bytes_are_hdf5s(
-    tmp_path, monkeypatch, case
-):
-    """Blocks are written chunk by chunk only into a dataset stored as the
-    writer makes it (shuffle then deflate, chunks of one column, whole in
-    the middle axes), of its own type and shape, and, where the last chunk
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Blocks are written chunk by chunk only into a dataset stored as the writer makes it.
+
+    That is shuffle then deflate, chunks of one column, whole in
+    the middle axes, of its own type and shape, and, where the last chunk
     overhangs the last axis, with a zero fill value that is written; any
     other is written through h5py and reads back (and extends) as h5py
-    writes it."""
+    writes it.
+    """
     from giant_python.extraction.raster import summary
 
     data = _profile_data()
@@ -486,17 +541,13 @@ def test_deflated_columns_only_where_the_bytes_are_hdf5s(
     chunks = guard.get("chunks", (1, 6, 1, 4, 3))
     kw = guard.get("kw", {})
     direct = []
-    monkeypatch.setattr(
-        summary, "_write_deflated", lambda *a: direct.append(a[1])
-    )
+    monkeypatch.setattr(summary, "_write_deflated", lambda *a: direct.append(a[1]))
     with h5py.File(tmp_path / "a.h5", "w") as f:
         ref = _filtered(f, "ref", data.shape, chunks, filters, **kw)
         ref[()] = block
         ds = _filtered(f, "x", data.shape, chunks, filters, **kw)
         assert summary._deflated_by_column(ds, block, 10) is None
-        summary._profile_blocks(
-            ds, lambda c0, c1: block[c0:c1], reversed_order=True
-        )
+        summary._profile_blocks(ds, lambda c0, c1: block[c0:c1], reversed_order=True)
         assert not direct
         assert ds[()].tobytes() == ref[()].tobytes()
         if "maxshape" in kw:
@@ -507,19 +558,19 @@ def test_deflated_columns_only_where_the_bytes_are_hdf5s(
     # the same fill with chunks that do not overhang is written directly
     if "kw" in guard:
         with h5py.File(tmp_path / "b.h5", "w") as f:
-            whole = _filtered(
-                f, "w", data.shape, (1, 6, 1, 4, 7), filters, **kw
-            )
+            whole = _filtered(f, "w", data.shape, (1, 6, 1, 4, 7), filters, **kw)
             assert summary._deflated_by_column(whole, data, 10) == 1
 
 
 @pytest.mark.parametrize("kind", ["one-dimensional", "strings"])
 def test_deflated_columns_only_of_images_of_numbers(
-    tmp_path, monkeypatch, kind
-):
-    """A one-dimensional dataset and one of variable-length strings, even
-    shuffled and deflated in chunks of one index, are written through h5py
-    (same values), not chunk by chunk."""
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A one-dimensional dataset and one of variable-length strings are written through h5py.
+
+    Even shuffled and deflated in chunks of one index, they are written through h5py
+    (same values), not chunk by chunk.
+    """
     from giant_python.extraction.raster import summary
 
     if kind == "one-dimensional":
@@ -529,9 +580,7 @@ def test_deflated_columns_only_of_images_of_numbers(
         dtype = h5py.string_dtype()
         block = np.array([f"s{i}" for i in range(10)], dtype=dtype)
     direct = []
-    monkeypatch.setattr(
-        summary, "_write_deflated", lambda *a: direct.append(a[1])
-    )
+    monkeypatch.setattr(summary, "_write_deflated", lambda *a: direct.append(a[1]))
     with h5py.File(tmp_path / "a.h5", "w") as f:
         ds = f.create_dataset(
             "x",
@@ -543,22 +592,22 @@ def test_deflated_columns_only_of_images_of_numbers(
             shuffle=True,
         )
         assert summary._deflated_by_column(ds, block, 10) is None
-        summary._profile_blocks(
-            ds, lambda c0, c1: block[c0:c1], reversed_order=True
-        )
+        summary._profile_blocks(ds, lambda c0, c1: block[c0:c1], reversed_order=True)
         assert not direct
         got = ds.asstr()[()] if kind == "strings" else ds[()]
         assert list(got) == list(block)
 
 
 def test_deflating_threads_sizing_rule_and_chunks_in_flight(
-    tmp_path, monkeypatch
-):
-    """The sizing rule: the deflating threads are chosen from the chunk's
-    size so that the estimate of four chunk sizes per thread fits the 4
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sizing rule: the deflating threads are chosen from the chunk's size.
+
+    They are chosen so that the estimate of four chunk sizes per thread fits the 4
     GiB target (an estimate the scheduling aims at; buffers are not
     measured here). The chunks in flight: no more than 2 x threads chunks
-    are deflated ahead of a slow write."""
+    are deflated ahead of a slow write.
+    """
     import threading
     import time
 
@@ -578,8 +627,14 @@ def test_deflating_threads_sizing_rule_and_chunks_in_flight(
     shuffled = summary._shuffled
     lock = threading.Lock()
 
-    def count(*a):
-        """Count the chunks given to zlib."""
+    def count(*a: Any) -> np.ndarray:  # noqa: ANN401
+        """Count the chunks given to zlib.
+
+        Returns
+        -------
+        ndarray
+            What the original _shuffled returns for the same arguments.
+        """
         with lock:
             deflated.append(1)
         return shuffled(*a)
@@ -590,7 +645,7 @@ def test_deflating_threads_sizing_rule_and_chunks_in_flight(
     class SlowID:
         """Stands for a dataset's id: its first write is slow."""
 
-        def write_direct_chunk(self, offset, stored):
+        def write_direct_chunk(self, offset: tuple[int, ...], stored: bytes) -> None:
             """Note the chunks deflated by the end of the write."""
             if not seen:
                 time.sleep(0.3)
@@ -608,9 +663,12 @@ def test_deflating_threads_sizing_rule_and_chunks_in_flight(
     assert len(seen) == 64 and len(deflated) == 64
 
 
-def test_short_trial_and_no_peaks(tmp_path):
-    """A trial loaded but not extracted adds frames, no sources; without
-    per-trial peaks the peak fields are left out."""
+def test_short_trial_and_no_peaks(tmp_path: Path) -> None:
+    """A trial loaded but not extracted adds frames, no sources.
+
+    Without
+    per-trial peaks the peak fields are left out.
+    """
     plan = make_plan()
     result = PathResult(
         plan=plan,
@@ -635,9 +693,11 @@ def test_short_trial_and_no_peaks(tmp_path):
     assert "sources" not in p
 
 
-def test_trial_without_sources_is_nan(tmp_path):
-    """Frames of a trial loaded but not extracted are NaN in the sources'
-    traces when other trials have sources."""
+def test_trial_without_sources_is_nan(tmp_path: Path) -> None:
+    """Frames of a trial loaded but not extracted are NaN in the sources' traces.
+
+    That is when other trials have sources.
+    """
     plan = make_plan()
     result = PathResult(
         plan=plan,
@@ -659,20 +719,21 @@ def test_trial_without_sources_is_nan(tmp_path):
     assert np.isnan(snr[1]).all()
 
 
-def test_nearest_interpolation():
+def test_nearest_interpolation() -> None:
     """MATLAB's interp1 'nearest' with 'extrap': ties go right."""
     ds = np.array([1.0, 5.0, 9.0])
     v = np.array([10.0, 20.0, 30.0])
-    np.testing.assert_array_equal(
-        _nearest(ds, v, [0, 2, 3, 4, 7, 12]), [10, 10, 20, 20, 30, 30]
-    )
+    np.testing.assert_array_equal(_nearest(ds, v, [0, 2, 3, 4, 7, 12]), [10, 10, 20, 20, 30, 30])
     np.testing.assert_array_equal(_nearest(ds[:1], v[:1], [0, 4]), [10, 10])
 
 
-def test_evidence_test_removes_weak_sources(tmp_path):
-    """With min_snr the sources whose SNR averaged over trials is below it
-    are removed with the kinetics test's, and marked in the summary; the
-    SNR of a source without one (NaN) does not judge it."""
+def test_evidence_test_removes_weak_sources(tmp_path: Path) -> None:
+    """With min_snr the weak sources are removed with the kinetics test's.
+
+    Those are the sources whose SNR averaged over trials is below it,
+    and they are marked in the summary; the
+    SNR of a source without one (NaN) does not judge it.
+    """
     plan = make_plan()
     result = PathResult(
         plan=plan,
@@ -693,10 +754,12 @@ def test_evidence_test_removes_weak_sources(tmp_path):
     assert off.weak is None and off.keep.all()
 
 
-def test_evidence_test_event_rate(tmp_path):
-    """min_event_rate compares each source's kinetics events per minute of
-    its frames with the rate, and the summary records the rejected
-    sources' rates."""
+def test_evidence_test_event_rate(tmp_path: Path) -> None:
+    """The min_event_rate compares each source's kinetics events per minute with the rate.
+
+    The events per minute are of its frames, and the summary records the rejected
+    sources' rates.
+    """
     plan = make_plan()
     result = PathResult(
         plan=plan,
@@ -716,9 +779,12 @@ def test_evidence_test_event_rate(tmp_path):
     np.testing.assert_array_equal(kin.weak, kin.n_events == 0)
 
 
-def test_evidence_test_judges_weak_seeds_only():
-    """With judge_below the evidence test judges only the sources whose
-    seed height in the plan's combined image is below it."""
+def test_evidence_test_judges_weak_seeds_only() -> None:
+    """With judge_below the evidence test judges only the weaker sources.
+
+    Those are the sources whose
+    seed height in the plan's combined image is below it.
+    """
     from giant_python.extraction.raster.seeding import seed_heights
 
     plan = make_plan()
@@ -729,9 +795,7 @@ def test_evidence_test_judges_weak_seeds_only():
     )
     h = seed_heights(plan.act_im, plan.source_rows, plan.source_cols)
     cut = float(np.median(h))
-    kin = kinetics_test(
-        result, 0.024, 200.0, 0.0, min_event_rate=1e6, judge_below=cut
-    )
+    kin = kinetics_test(result, 0.024, 200.0, 0.0, min_event_rate=1e6, judge_below=cut)
     np.testing.assert_allclose(kin.seed_height, h)
     np.testing.assert_array_equal(kin.weak, ~(h >= cut))
     assert kin.weak.any() and not kin.weak.all()
@@ -740,9 +804,11 @@ def test_evidence_test_judges_weak_seeds_only():
     assert every.weak.all() and every.seed_height is None
 
 
-def test_evidence_events_skipped_without_counts():
-    """The event criterion judges nothing when the kinetics test cannot
-    count events (decay under 3 frames); the SNR criterion still does."""
+def test_evidence_events_skipped_without_counts() -> None:
+    """The event criterion judges nothing when the kinetics test cannot count events.
+
+    That is with a decay under 3 frames; the SNR criterion still does.
+    """
     plan = make_plan()
     result = PathResult(
         plan=plan,
@@ -756,16 +822,24 @@ def test_evidence_events_skipped_without_counts():
     np.testing.assert_array_equal(kin.weak, [True, True, False, False])
 
 
-def test_frame_offset_is_written_and_added_to_the_offline_shifts(tmp_path):
-    """With trials that start at different raster positions (the ROIs
-    changed), the summary holds each trial's offset, the typed reader
+def test_frame_offset_is_written_and_added_to_the_offline_shifts(tmp_path: Path) -> None:
+    """With trials that start at different raster positions, the summary holds their offsets.
+
+    The ROIs changed, the summary holds each trial's offset, the typed reader
     returns it, and the offline motion of a trial is its registration's
     motion plus the plan's shift plus the offset; without an offset the
-    dataset is left out and the reader gives None."""
+    dataset is left out and the reader gives None.
+    """
     from giant_python.models.experiment_summary import ExperimentSummary
 
-    def write(offset, name):
-        """The summary of one path whose plan has this frame offset."""
+    def write(offset: np.ndarray | None, name: str) -> tuple[Path, PathResult]:
+        """Write the summary of one path whose plan has this frame offset.
+
+        Returns
+        -------
+        tuple of (Path, PathResult)
+            The experiment summary's file and the path's result.
+        """
         plan = make_plan()
         plan.frame_offset = offset
         result = PathResult(

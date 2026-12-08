@@ -1,12 +1,17 @@
-"""Tests of SILo's per-trial F0 images (``f0_im_trim_s``): the frames they
-average, the solver's per-subproblem image, results files, assembly over
-subproblems and the summaries (GIAnT-MATLAB's spine-size branch)."""
+"""Tests of SILo's per-trial F0 images (f0_im_trim_s).
+
+Covers the frames they average, the solver's per-subproblem image, results
+files, assembly over subproblems and the summaries (GIAnT-MATLAB's spine-size
+branch).
+"""
 
 import argparse
 from dataclasses import replace
+from pathlib import Path
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from giant_python.cli_silo import params_from_args
@@ -23,20 +28,26 @@ from giant_python.extraction.raster.solver import (
     assemble_results,
     solve_subproblem,
 )
-from giant_python.extraction.raster.solver_setup import f0_image_frames
+from giant_python.extraction.raster.solver_setup import Subproblem, f0_image_frames
 from giant_python.extraction.raster.summary import PathResult, write_summaries
 from giant_python.models.params import SiloParams
 from giant_python.spine.summary_io import RunSummary
 
-from .test_raster_solver import PARAMS, _placed, _result
-from .test_raster_solver import fixture  # noqa: F401 (a pytest fixture)
-from .test_raster_summary import C, H, N_TRIALS, W, alignment, make_plan
+from .test_raster_solver import (
+    PARAMS,
+    _placed,
+    _result,
+    fixture,  # noqa: F401 (a pytest fixture)
+)
+from .test_raster_summary import N_TRIALS, C, H, W, alignment, make_plan
 from .test_raster_summary import outcome as summary_outcome
 
 
-def test_f0_image_frames_trim_the_kept_frames():
-    """Kept frames less the trim at each end; all kept frames when the
-    trim leaves none; no trim keeps every kept frame."""
+def test_f0_image_frames_trim_the_kept_frames() -> None:
+    """Kept frames less the trim at each end.
+
+    All kept frames when the trim leaves none; no trim keeps every kept frame.
+    """
     discard = np.zeros(20, bool)
     discard[[5, 6]] = True
     fr = f0_image_frames(discard, 0.02, 200.0)  # 4 frames each end
@@ -52,9 +63,14 @@ def test_f0_image_frames_trim_the_kept_frames():
     assert fr[3:17].all() and not fr[:3].any() and not fr[17:].any()
 
 
-def test_solver_averages_its_final_baseline(fixture):  # noqa: F811
-    """The F0 image is the final baseline (as kept with keep_baseline)
-    averaged over the given frames, per channel and pixel."""
+def test_solver_averages_its_final_baseline(
+    fixture: tuple[Subproblem, dict[str, np.ndarray]],  # noqa: F811
+) -> None:
+    """The F0 image is the final baseline averaged over the given frames.
+
+    The final baseline is as kept with keep_baseline; averaged per channel and
+    pixel.
+    """
     sub, _ = fixture
     n_t = sub.y.shape[2]
     frames = np.zeros(n_t, bool)
@@ -66,23 +82,29 @@ def test_solver_averages_its_final_baseline(fixture):  # noqa: F811
         SolverOptions(keep_baseline=True),
     )
     assert r.f0_image.shape == (sub.y.shape[0], sub.y.shape[1])
-    np.testing.assert_allclose(
-        r.f0_image, r.baseline[:, :, frames].mean(axis=2), rtol=1e-12
-    )
+    np.testing.assert_allclose(r.f0_image, r.baseline[:, :, frames].mean(axis=2), rtol=1e-12)
     assert solve_subproblem(sub, PARAMS).f0_image is None
     with pytest.raises(ValueError, match="f0_frames has"):
         solve_subproblem(replace(sub, f0_frames=frames[:-1]), PARAMS)
 
 
-def _with_image(result, image):
-    """``result`` with an F0 image."""
+def _with_image(result: SubproblemResult, image: npt.ArrayLike) -> SubproblemResult:
+    """Return result with an F0 image.
+
+    Returns
+    -------
+    SubproblemResult
+        A copy of result whose f0_image is image as a float array.
+    """
     return replace(result, f0_image=np.asarray(image, float))
 
 
-def test_assembly_averages_shared_pixels():
-    """Pixels held by several subproblems get the mean of their images, in
-    movie units; pixels held by none are NaN; without an image in every
-    subproblem there is none."""
+def test_assembly_averages_shared_pixels() -> None:
+    """Pixels held by several subproblems get the mean of their images.
+
+    In movie units; pixels held by none are NaN; without an image in every
+    subproblem there is none.
+    """
     subs = [_placed([0, 1, 4], [2], 6), _placed([2, 4], [0, 3], 6)]
     a = _with_image(_result(3, 1, 6, 1.0), [[1, 2, 3], [4, 5, 6]])
     b = _with_image(_result(2, 2, 6, 2.0), [[10, 20], [30, 40]])
@@ -92,18 +114,20 @@ def test_assembly_averages_shared_pixels():
     want[:, 2] = [10, 30]
     want[:, 4] = [(3 + 20) / 2, (6 + 40) / 2]
     np.testing.assert_allclose(t.f0_image, 25.0 * want)
-    t2 = assemble_results(
-        subs, [a, _result(2, 2, 6, 2.0)], 6, 5, photon_scale=25.0
-    )
+    t2 = assemble_results(subs, [a, _result(2, 2, 6, 2.0)], 6, 5, photon_scale=25.0)
     assert t2.f0_image is None
     with pytest.raises(ValueError, match="f0_image is"):
-        assemble_results(
-            subs, [a, _with_image(b, [[1, 2, 3]])], 6, 5, photon_scale=25.0
-        )
+        assemble_results(subs, [a, _with_image(b, [[1, 2, 3]])], 6, 5, photon_scale=25.0)
 
 
-def _record(n_t=6):
-    """A trial record of ``n_t`` frames."""
+def _record(n_t: int = 6) -> TrialRecord:
+    """Build a trial record of n_t frames.
+
+    Returns
+    -------
+    TrialRecord
+        A record of n_t frames with zero fluorescence, no ROIs and no discarded frames.
+    """
     return TrialRecord(
         frame_lines=np.arange(n_t) + 1,
         discard=np.zeros(n_t, bool),
@@ -113,9 +137,12 @@ def _record(n_t=6):
     )
 
 
-def test_results_files_keep_the_image(tmp_path):
-    """The image goes into the results file and back; a result without one
-    reads back without one, and the two do not count as equal."""
+def test_results_files_keep_the_image(tmp_path: Path) -> None:
+    """The image goes into the results file and back.
+
+    A result without one reads back without one, and the two do not count as
+    equal.
+    """
     a = _with_image(_result(3, 1, 6, 1.0), [[1, 2, 3], [4, 5, 6]])
     b = _result(3, 1, 6, 1.0)
     attrs = {"n_subproblems": 2, "n_pixels": 6, "n_sources": 5}
@@ -135,22 +162,31 @@ def test_results_files_keep_the_image(tmp_path):
     assert not _same(back[0], (np.array([0, 1, 4]), np.array([2]), b))
 
 
-def _f0_outcome(t, n_px, scale):
-    """The summary tests' trial outcome with an F0 image: the analysis
-    channel ``c`` of pixel ``p`` holds ``scale * (100 c + p + 1)``."""
+def _f0_outcome(t: int, n_px: int, scale: float) -> TrialOutcome:
+    """Build the summary tests' trial outcome with an F0 image.
+
+    The analysis channel c of pixel p holds scale * (100 c + p + 1).
+
+    Returns
+    -------
+    TrialOutcome
+        The summary tests' outcome for trial t and n_px pixels, with that F0 image
+        set on its activity.
+    """
     out = summary_outcome(t, n_px)
-    img = scale * (
-        100.0 * np.arange(C)[:, None] + np.arange(n_px)[None, :] + 1
-    )
+    img = scale * (100.0 * np.arange(C)[:, None] + np.arange(n_px)[None, :] + 1)
     out.activity.f0_image = img
     return out
 
 
-def test_summaries_hold_the_f0_images(tmp_path):
-    """The per-trial F0 images (file channel order, NaN outside the
-    selected pixels and for trials without one), their mean over trials
-    and the user ROIs' F0 with coverage, in MATLAB's layout, read back by
-    the spine readout's reader."""
+def test_summaries_hold_the_f0_images(tmp_path: Path) -> None:
+    """The summaries hold the per-trial F0 images and the user ROIs' F0.
+
+    The per-trial F0 images (file channel order, NaN outside the selected
+    pixels and for trials without one), their mean over trials and the user
+    ROIs' F0 with coverage, in MATLAB's layout, read back by the spine
+    readout's reader.
+    """
     plan = make_plan()
     n_px = plan.n_pixels
     result = PathResult(
@@ -175,9 +211,7 @@ def test_summaries_hold_the_f0_images(tmp_path):
         raw = g["visualizations/per_trial_F0_im"]
         assert raw.dtype == np.float32
         assert raw.shape == g["visualizations/per_trial_mean_im"].shape
-        np.testing.assert_allclose(
-            raw[()].T[:, :, 0].transpose(0, 2, 3, 1), want
-        )
+        np.testing.assert_allclose(raw[()].T[:, :, 0].transpose(0, 2, 3, 1), want)
         roi = g["user_rois/per_trial_F0"][()].T  # rois, channels, trials
         cov = g["user_rois/per_trial_F0_coverage"][()].T  # rois, trials
     with h5py.File(exp) as f:
@@ -196,12 +230,10 @@ def test_summaries_hold_the_f0_images(tmp_path):
             assert cov[r, t] == pytest.approx(np.isfinite(vals[:, 1]).mean())
     run = RunSummary(tmp_path)
     for c in range(C):
-        np.testing.assert_allclose(
-            run.per_trial_images(1, "per_trial_F0_im", c), want[..., c]
-        )
+        np.testing.assert_allclose(run.per_trial_images(1, "per_trial_F0_im", c), want[..., c])
 
 
-def test_no_f0_images_without_them(tmp_path):
+def test_no_f0_images_without_them(tmp_path: Path) -> None:
     """Trials without F0 images give no F0 datasets."""
     plan = make_plan()
     n_px = plan.n_pixels
@@ -222,28 +254,28 @@ def test_no_f0_images_without_them(tmp_path):
         assert "F0imTrim_s" not in g["params"]
 
 
-def test_trial_outcome_carries_the_image():
+def test_trial_outcome_carries_the_image() -> None:
     """A trial's processed activity keeps the assembled F0 image."""
     from giant_python.extraction.raster.results import trial_outcome
 
     class File:
         """A results file in memory."""
 
-        def __init__(self, results, attrs):
+        def __init__(self, results: dict, attrs: dict) -> None:
             """Hold the parts :func:`trial_outcome` reads."""
             self.record = _record()
             self.results = results
             self.attrs = attrs
 
     a = _with_image(_result(3, 1, 6, 1.0), [[1, 2, 3], [4, 5, 6]])
-    attrs = dict(
-        n_subproblems=1,
-        n_pixels=3,
-        n_sources=1,
-        photon_scale=2.0,
-        container="c",
-        container_hash="h",
-    )
+    attrs = {
+        "n_subproblems": 1,
+        "n_pixels": 3,
+        "n_sources": 1,
+        "photon_scale": 2.0,
+        "container": "c",
+        "container_hash": "h",
+    }
     out = trial_outcome(
         [File({0: (np.arange(3), np.array([0]), a)}, attrs)],
         replace(PARAMS),
@@ -252,23 +284,28 @@ def test_trial_outcome_carries_the_image():
     np.testing.assert_allclose(out.activity.f0_image, 2.0 * a.f0_image)
 
 
-def test_settings_and_options():
-    """The trim is a solve-stage setting recorded only when F0 images are
-    made (results files made without them stay current then); the command
-    line turns them off or sets the trim, not both."""
-    assert "f0_im_trim_s" not in SiloParams(f0_im_trim_s=None).stage_settings(
-        "solve"
-    )
+def test_settings_and_options() -> None:
+    """The trim is a solve-stage setting recorded only when F0 images are made.
+
+    Results files made without them stay current then; the command line turns
+    them off or sets the trim, not both.
+    """
+    assert "f0_im_trim_s" not in SiloParams(f0_im_trim_s=None).stage_settings("solve")
     assert SiloParams().stage_settings("solve")["f0_im_trim_s"] == 1.0
     assert SiloParams().to_matlab(2, 80.0)["F0imTrim_s"] == 1.0
     with pytest.raises(ValueError, match="f0_im_trim_s"):
         SiloParams(f0_im_trim_s=-1.0)
 
-    def args(**kw):
-        """A namespace with the F0-image options."""
-        return argparse.Namespace(
-            **{"f0_im_trim_s": None, "no_f0_images": False, **kw}
-        )
+    def args(**kw: object) -> argparse.Namespace:
+        """Build a namespace with the F0-image options.
+
+        Returns
+        -------
+        argparse.Namespace
+            The options f0_im_trim_s (None) and no_f0_images (False), overridden by
+            kw.
+        """
+        return argparse.Namespace(**{"f0_im_trim_s": None, "no_f0_images": False, **kw})
 
     assert params_from_args(args()).f0_im_trim_s == 1.0
     assert params_from_args(args(no_f0_images=True)).f0_im_trim_s is None
@@ -277,9 +314,11 @@ def test_settings_and_options():
         params_from_args(args(f0_im_trim_s=0.5, no_f0_images=True))
 
 
-def test_results_without_images_assemble_without(tmp_path):
-    """Results of a run without F0 images (or older files) give a trial
-    without an image."""
+def test_results_without_images_assemble_without(tmp_path: Path) -> None:
+    """Results of a run without F0 images give a trial without an image.
+
+    Also for older files.
+    """
     r = SubproblemResult(
         footprints=np.ones((2, 1)),
         events=np.zeros((2, 1, 6)),

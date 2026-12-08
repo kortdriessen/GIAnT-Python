@@ -59,19 +59,22 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import itertools
 import json
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Sequence, Union
+from typing import Any, Optional, Sequence, Union
 
 import h5py
 import numpy as np
+from numpy.typing import ArrayLike
 
 from ... import __version__
 from .baseline_map import TrialBaseline, subproblem_baseline
-from .solver_setup import Subproblem
+from .solver_setup import SolverParams, Subproblem
 from .trial_data import TrialData
 
 __all__ = [
@@ -94,8 +97,14 @@ CHUNK_PIXELS = 16
 """Pixels per chunk of the data (a chunk holds all frames)."""
 
 
-def _jsonable(value):
-    """A value as JSON types: NumPy to Python, dataclasses to dicts."""
+def _jsonable(value: object) -> object:
+    """Convert a value to JSON types: NumPy to Python, dataclasses to dicts.
+
+    Returns
+    -------
+    object
+        The value made of JSON types (dicts with string keys, lists, Python scalars and strings).
+    """
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         value = dataclasses.asdict(value)
     if isinstance(value, dict):
@@ -111,7 +120,7 @@ def _jsonable(value):
     return value
 
 
-def settings_hash(params) -> str:
+def settings_hash(params: object) -> str:
     """SHA-256 of settings, independent of the order of their keys.
 
     Parameters
@@ -145,29 +154,29 @@ class Container:
     motion_r, motion_c : ndarray
         Motion applied at each frame.
     pixel_rc : ndarray of int
-        ``(pixels, 2)`` consensus row and column of each pixel.
+        (pixels, 2) consensus row and column of each pixel.
     trial_rc : ndarray
-        ``(pixels, 2)`` position of each pixel in the registered frame.
+        (pixels, 2) position of each pixel in the registered frame.
     sources_rc : ndarray
-        ``(sources, 2)`` consensus row and column of the path's sources.
+        (sources, 2) consensus row and column of the path's sources.
     subproblem_pixels, subproblem_sources : list of ndarray
         Each subproblem's pixels and sources, as indices into the lists.
     crops : ndarray of int
-        ``(subproblems, 4)`` row0, col0, rows, cols of each crop.
+        (subproblems, 4) row0, col0, rows, cols of each crop.
     consensus_shape : tuple
-        ``(rows, cols)`` of the consensus frame.
+        (rows, cols) of the consensus frame.
     global_f, roi_f, roi_fsvd : ndarray
-        The trial's global and user-ROI traces (see ``TrialData``).
+        The trial's global and user-ROI traces (see TrialData).
     photon_scale : float
-        Counts per unit of ``y``.
+        Counts per unit of y.
     params, source : dict
         The settings and the caller's record of where the data came from.
     code_version, settings_hash : str
-        Version of the package that wrote the file; hash of ``params``.
+        Version of the package that wrote the file; hash of params.
     baseline_filled : bool
         Whether the network's baseline has been written.
     baseline_values : ndarray or None
-        ``(pixels, registered frames)`` float32: the network's baseline
+        (pixels, registered frames) float32: the network's baseline
         (read with the data, when filled).
     baseline_lines : ndarray or None
         Lines of the registered frames (when filled).
@@ -216,8 +225,8 @@ class Container:
     code_version: str = ""
     settings_hash: str = ""
     baseline_filled: bool = False
-    baseline_values: Optional[np.ndarray] = None
-    baseline_lines: Optional[np.ndarray] = None
+    baseline_values: np.ndarray | None = None
+    baseline_lines: np.ndarray | None = None
     baseline_identity: dict = field(default_factory=dict)
     noise_slope: Optional[float] = None
     noise_intercept: Optional[float] = None
@@ -233,17 +242,29 @@ class Container:
         """Number of subproblems."""
         return len(self.subproblem_pixels)
 
-    def subproblem(self, k: int, solver_params=None) -> Subproblem:
-        """Subproblem ``k`` (zero-based) of a container read with its data.
+    def subproblem(self, k: int, solver_params: SolverParams | None = None) -> Subproblem:
+        """Subproblem k (zero-based) of a container read with its data.
 
         Parameters
         ----------
         k : int
         solver_params : SolverParams, optional
-            The solver's parameters. When their ``baseline_mode`` uses an
+            The solver's parameters. When their baseline_mode uses an
             external baseline, the subproblem gets the network's
             (:func:`~.baseline_map.subproblem_baseline`) and the slope of
             its noise law (:attr:`noise_slope`).
+
+        Returns
+        -------
+        Subproblem
+            The subproblem's data, pixels and sources, with the network's baseline when the solver
+            parameters need one.
+
+        Returns
+        -------
+        Subproblem
+            The subproblem's data, pixels and sources, with the network's baseline when the solver
+            parameters need one.
 
         Raises
         ------
@@ -304,22 +325,37 @@ _NO_BASELINE = (
 )
 
 
-def _uses_baseline(solver_params) -> bool:
-    """Whether a solver's baseline mode reads ``Subproblem.baseline``."""
-    return (
-        solver_params is not None
-        and getattr(solver_params, "baseline_mode", "fit") != "fit"
-    )
+def _uses_baseline(solver_params: SolverParams | None) -> bool:
+    """Whether a solver's baseline mode reads Subproblem.baseline.
+
+    Returns
+    -------
+    bool
+        True when solver_params is given and its baseline_mode is not "fit".
+    """
+    return solver_params is not None and getattr(solver_params, "baseline_mode", "fit") != "fit"
 
 
 def _check_index(k: int, n: int) -> None:
-    """Reject an index that is not one of ``n`` subproblems."""
+    """Reject an index that is not one of n subproblems.
+
+    Raises
+    ------
+    IndexError
+        If k is not in 0..n - 1.
+    """
     if not 0 <= k < n:
         raise IndexError(f"subproblem {k} is not one of {n}")
 
 
 def crop_of(pixel_rc: np.ndarray) -> np.ndarray:
-    """Bounding box ``[row0, col0, rows, cols]`` of pixels."""
+    """Bounding box [row0, col0, rows, cols] of pixels.
+
+    Returns
+    -------
+    np.ndarray
+        The four values [row0, col0, rows, cols]; zeros for no pixels.
+    """
     if pixel_rc.shape[0] == 0:
         return np.zeros(4, dtype=np.int64)
     lo, hi = pixel_rc.min(0), pixel_rc.max(0)
@@ -358,14 +394,14 @@ def _build_finv_ch2(
 
 
 def _subproblem(
-    y,
-    finv,
-    pixel_rc,
-    sources_rc,
-    pixels,
-    sources,
-    crop,
-    baseline=None,
+    y: np.ndarray,
+    finv: np.ndarray,
+    pixel_rc: np.ndarray,
+    sources_rc: np.ndarray,
+    pixels: np.ndarray,
+    sources: np.ndarray,
+    crop: np.ndarray,
+    baseline: np.ndarray | None = None,
     noise_slope=None,
     *,
     noise_intercept=None,
@@ -374,8 +410,15 @@ def _subproblem(
     pulse_skew=None,
     dt_lines=None,
     lines_per_cycle=None,
-):
-    """Assemble a :class:`Subproblem` from its rows and index lists."""
+) -> Subproblem:
+    """Assemble a :class:`Subproblem` from its rows and index lists.
+
+    Returns
+    -------
+    Subproblem
+        The subproblem, with sel the mask of its pixels in the crop and the sources' positions
+        relative to the crop's corner.
+    """
     row0, col0, rows, cols = (int(v) for v in crop)
     sel = np.zeros((rows, cols), dtype=bool)
     sel[pixel_rc[:, 0] - row0, pixel_rc[:, 1] - col0] = True
@@ -428,8 +471,19 @@ def _read_intercept(g) -> Optional[float]:
     return val if math.isfinite(val) and val >= 0.0 else None
 
 
-def _index_list(values, k: int, what: str) -> np.ndarray:
-    """One subproblem's indices as integers; whole numbers only."""
+def _index_list(values: ArrayLike, k: int, what: str) -> np.ndarray:
+    """One subproblem's indices as integers; whole numbers only.
+
+    Returns
+    -------
+    np.ndarray
+        The indices as a flat int64 array.
+
+    Raises
+    ------
+    ValueError
+        If the values are not whole numbers.
+    """
     a = np.asarray(values).ravel()
     if a.size == 0:
         return np.zeros(0, dtype=np.int64)
@@ -441,8 +495,21 @@ def _index_list(values, k: int, what: str) -> np.ndarray:
     return a.astype(np.int64)
 
 
-def _ragged(lists, n_max: int, what: str):
-    """Concatenated index lists and their offsets, checked."""
+def _ragged(lists: Sequence[ArrayLike], n_max: int, what: str) -> tuple[np.ndarray, np.ndarray]:
+    """Concatenated index lists and their offsets, checked.
+
+    Returns
+    -------
+    flat : np.ndarray
+        The index lists concatenated (int32).
+    offsets : np.ndarray
+        Where each list starts in flat, and the total length (int64, one more than lists).
+
+    Raises
+    ------
+    ValueError
+        If a list has an index outside 0..n_max - 1 or does not strictly increase.
+    """
     lists = [_index_list(v, k, what) for k, v in enumerate(lists)]
     for k, v in enumerate(lists):
         if v.size and (v.min() < 0 or v.max() >= n_max):
@@ -454,15 +521,23 @@ def _ragged(lists, n_max: int, what: str):
     return flat.astype(np.int32), offsets.astype(np.int64)
 
 
-def _data_kwargs(shape, chunk_pixels, compression, compression_opts):
-    """Chunking and filter of a ``(..., pixels, frames)`` dataset."""
+def _data_kwargs(
+    shape: tuple[int, ...],
+    chunk_pixels: int,
+    compression: str | None,
+    compression_opts: int | None,
+) -> dict[str, Any]:
+    """Chunking and filter of a (..., pixels, frames) dataset.
+
+    Returns
+    -------
+    dict
+        The h5py dataset keywords (chunks and, with a filter, compression,
+        compression_opts and shuffle); empty for a dataset without pixels or frames.
+    """
     if shape[-2] == 0 or shape[-1] == 0:
         return {}
-    chunks = (
-        (1,) * (len(shape) - 2)
-        + (min(chunk_pixels, shape[-2]),)
-        + (shape[-1],)
-    )
+    chunks = (1,) * (len(shape) - 2) + (min(chunk_pixels, shape[-2]),) + (shape[-1],)
     kwargs = {"chunks": chunks}
     if compression:
         kwargs.update(
@@ -529,16 +604,16 @@ def _write_trial_extras(
 
 
 def write_container(
-    path,
+    path: str | Path,
     trial: TrialData,
-    sources_rc,
+    sources_rc: ArrayLike,
     subproblem_pixels: Sequence,
     subproblem_sources: Sequence,
-    consensus_shape,
-    params=None,
-    source: Optional[dict] = None,
-    compression: Optional[str] = COMPRESSION,
-    compression_opts=None,
+    consensus_shape: Sequence[int],
+    params: object | None = None,
+    source: dict | None = None,
+    compression: str | None = COMPRESSION,
+    compression_opts: int | None = None,
     chunk_pixels: int = CHUNK_PIXELS,
     baseline: Optional[TrialBaseline] = None,
     sources_rc_sub: Optional[np.ndarray] = None,
@@ -556,11 +631,11 @@ def write_container(
     trial : TrialData
         The trial's data from :func:`~.trial_data.load_trial`.
     sources_rc : array_like
-        ``(sources, 2)`` zero-based consensus row and column of the path's
+        (sources, 2) zero-based consensus row and column of the path's
         sources.
     subproblem_pixels, subproblem_sources : sequence of array_like
         Each subproblem's pixels (increasing indices into the trial's
-        selected-pixel list) and sources (indices into ``sources_rc``).
+        selected-pixel list) and sources (indices into sources_rc).
     consensus_shape : (int, int)
         Rows and columns of the consensus frame.
     params : dict or dataclass, optional
@@ -571,10 +646,10 @@ def write_container(
     compression : {"lzf", "gzip", None}
         Filter of the data (with byte shuffling). On a 780125 trial-path
         (13909 pixels, 5633 frames, 897 MB in memory) the default, LZF,
-        gives 597 MB in 4 s; ``"gzip"`` (level ``compression_opts`` 1 to 4)
+        gives 597 MB in 4 s; "gzip" (level compression_opts 1 to 4)
         544 to 528 MB in 17 to 23 s; None 901 MB in 1 s.
     compression_opts : int, optional
-        Level for ``"gzip"``.
+        Level for "gzip".
     chunk_pixels : int
         Pixels per chunk; a chunk holds all frames of its pixels, so a
         subproblem is read as the few chunks around its pixels (small
@@ -606,18 +681,12 @@ def write_container(
         raise ValueError("one source list is needed per subproblem")
     if baseline is not None and baseline.values.shape[0] != n_px:
         raise ValueError(
-            f"the baseline has {baseline.values.shape[0]} pixels; the trial "
-            f"has {n_px}"
+            f"the baseline has {baseline.values.shape[0]} pixels; the trial has {n_px}"
         )
     pix_flat, pix_off = _ragged(subproblem_pixels, n_px, "pixels")
-    src_flat, src_off = _ragged(
-        subproblem_sources, sources_rc.shape[0], "sources"
-    )
+    src_flat, src_off = _ragged(subproblem_sources, sources_rc.shape[0], "sources")
     crops = np.array(
-        [
-            crop_of(trial.pixel_rc[pix_flat[a:b]])
-            for a, b in zip(pix_off[:-1], pix_off[1:])
-        ],
+        [crop_of(trial.pixel_rc[pix_flat[a:b]]) for a, b in itertools.pairwise(pix_off)],
         dtype=np.int32,
     ).reshape(-1, 4)
     params = _jsonable(params or {})
@@ -629,9 +698,7 @@ def write_container(
             f.attrs["code_version"] = __version__
             f.attrs["settings_hash"] = settings_hash(params)
             f.attrs["params"] = json.dumps(params, sort_keys=True)
-            f.attrs["source"] = json.dumps(
-                _jsonable(source or {}), sort_keys=True
-            )
+            f.attrs["source"] = json.dumps(_jsonable(source or {}), sort_keys=True)
             f.attrs["photon_scale"] = float(trial.photon_scale)
             f.attrs["consensus_shape"] = np.asarray(consensus_shape, np.int64)
             for name, a in (("y", trial.y), ("finv", trial.finv)):
@@ -662,9 +729,7 @@ def write_container(
             f["traces/global_f"] = trial.global_f
             f["traces/roi_f"] = trial.roi_f
             f["traces/roi_fsvd"] = trial.roi_fsvd
-            _reserve_baseline(
-                f, n_px, chunk_pixels, compression, compression_opts
-            )
+            _reserve_baseline(f, n_px, chunk_pixels, compression, compression_opts)
             if baseline is not None:
                 _write_baseline(f["baseline"], baseline)
         os.replace(tmp, path)
@@ -675,7 +740,13 @@ def write_container(
     return path
 
 
-def _reserve_baseline(f, n_px, chunk_pixels, compression, compression_opts):
+def _reserve_baseline(
+    f: h5py.File,
+    n_px: int,
+    chunk_pixels: int,
+    compression: str | None,
+    compression_opts: int | None,
+) -> None:
     """Create the empty, resizable datasets of the network's baseline."""
     g = f.create_group("baseline")
     kwargs = {}
@@ -696,22 +767,23 @@ def _reserve_baseline(f, n_px, chunk_pixels, compression, compression_opts):
         fillvalue=np.nan,
         **kwargs,
     )
-    g.create_dataset(
-        "frame_lines", shape=(0,), maxshape=(None,), dtype=np.float64
-    )
+    g.create_dataset("frame_lines", shape=(0,), maxshape=(None,), dtype=np.float64)
     g.attrs["filled"] = 0
     g.attrs["units"] = "counts / photon_scale"
 
 
-def _write_baseline(g, baseline: TrialBaseline) -> None:
-    """Fill the reserved datasets with the network's baseline."""
+def _write_baseline(g: h5py.Group, baseline: TrialBaseline) -> None:
+    """Fill the reserved datasets with the network's baseline.
+
+    Raises
+    ------
+    ValueError
+        If the baseline's frame count differs from its number of lines.
+    """
     values = np.asarray(baseline.values, dtype=np.float32)
     lines = np.asarray(baseline.lines, dtype=np.float64).ravel()
     if values.shape[1] != lines.size:
-        raise ValueError(
-            f"the baseline has {values.shape[1]} frames and {lines.size} "
-            "lines"
-        )
+        raise ValueError(f"the baseline has {values.shape[1]} frames and {lines.size} lines")
     g["values"].resize(values.shape)
     g["values"][...] = values
     g["frame_lines"].resize(lines.shape)
@@ -733,23 +805,32 @@ def _write_baseline(g, baseline: TrialBaseline) -> None:
         g.attrs["noise_intercept"] = float(intercept)
 
 
-def _check_format(f) -> None:
-    """Reject files that are not containers of a version this code reads."""
+def _check_format(f: h5py.File) -> None:
+    """Reject files that are not containers of a version this code reads.
+
+    Raises
+    ------
+    ValueError
+        If the file is not a SILo container or its format version is newer than this code reads.
+    """
     if f.attrs.get("format") != FORMAT:
         raise ValueError(f"{f.filename} is not a SILo container")
     version = int(f.attrs["format_version"])
     if version > FORMAT_VERSION:
         raise ValueError(
-            f"{f.filename} has container format {version}; this code reads "
-            f"up to {FORMAT_VERSION}"
+            f"{f.filename} has container format {version}; this code reads up to {FORMAT_VERSION}"
         )
 
 
 def _split(flat: np.ndarray, offsets: np.ndarray) -> list:
-    """The index lists of concatenated lists and their offsets."""
-    return [
-        flat[a:b].astype(np.int64) for a, b in zip(offsets[:-1], offsets[1:])
-    ]
+    """Split concatenated lists into index lists by their offsets.
+
+    Returns
+    -------
+    list
+        One int64 index array per list.
+    """
+    return [flat[a:b].astype(np.int64) for a, b in itertools.pairwise(offsets)]
 
 
 def _opt_root_attrs(f: h5py.File) -> dict:
@@ -781,7 +862,36 @@ def _read_ch2_meta(
     return arr, fv
 
 
-def read_container(path, data: bool = True) -> Container:
+def _opt_root_attrs(f: h5py.File) -> dict:
+    """Read optional trial attributes stored on the container root."""
+    return {
+        "pulse_skew": (
+            float(f.attrs["pulse_skew"]) if "pulse_skew" in f.attrs else None
+        ),
+        "dt_lines": (
+            float(f.attrs["dt_lines"]) if "dt_lines" in f.attrs else None
+        ),
+        "lines_per_cycle": (
+            int(f.attrs["lines_per_cycle"])
+            if "lines_per_cycle" in f.attrs
+            else None
+        ),
+    }
+
+
+def _read_ch2_meta(
+    f: h5py.File, data: bool
+) -> tuple[Optional[np.ndarray], Optional[float]]:
+    """Read ``ch2_filled`` (when ``data``) and ``fill_finv`` from ``f``."""
+    if "data/ch2_filled" not in f:
+        return None, None
+    ds = f["data/ch2_filled"]
+    fv = float(ds.attrs["fill_finv"]) if "fill_finv" in ds.attrs else None
+    arr = ds[()].astype(bool) if data else None
+    return arr, fv
+
+
+def read_container(path: str | Path, data: bool = True) -> Container:
     """Read a container.
 
     Parameters
@@ -789,7 +899,7 @@ def read_container(path, data: bool = True) -> Container:
     path : str or Path
         The container.
     data : bool
-        Read ``y`` and ``finv`` too (they are most of the file). Without
+        Read y and finv too (they are most of the file). Without
         them, :func:`read_subproblem` reads single subproblems from the
         file.
 
@@ -818,12 +928,8 @@ def read_container(path, data: bool = True) -> Container:
             pixel_rc=f["pixels/consensus_rc"][()].astype(np.int64),
             trial_rc=f["pixels/trial_rc"][()],
             sources_rc=f["sources/rc"][()],
-            subproblem_pixels=_split(
-                sub["pixel_index"][()], sub["pixel_offset"][()]
-            ),
-            subproblem_sources=_split(
-                sub["source_index"][()], sub["source_offset"][()]
-            ),
+            subproblem_pixels=_split(sub["pixel_index"][()], sub["pixel_offset"][()]),
+            subproblem_sources=_split(sub["source_index"][()], sub["source_offset"][()]),
             crops=sub["crop"][()].astype(np.int64),
             consensus_shape=tuple(int(v) for v in f.attrs["consensus_shape"]),
             global_f=f["traces/global_f"][()],
@@ -838,9 +944,7 @@ def read_container(path, data: bool = True) -> Container:
             baseline_values=g["values"][()] if filled and data else None,
             baseline_lines=g["frame_lines"][()] if filled else None,
             baseline_identity=(
-                json.loads(g.attrs["identity"])
-                if filled and "identity" in g.attrs
-                else {}
+                json.loads(g.attrs["identity"]) if filled and "identity" in g.attrs else {}
             ),
             noise_slope=_read_slope(g),
             noise_intercept=_read_intercept(g),
@@ -851,12 +955,17 @@ def read_container(path, data: bool = True) -> Container:
         )
 
 
-def _read_rows(ds, rows: np.ndarray) -> np.ndarray:
+def _read_rows(ds: h5py.Dataset, rows: np.ndarray) -> np.ndarray:
     """Rows of the pixel axis (second to last) of a dataset.
 
     The span of the rows is read in one piece and indexed in memory: a
     subproblem's pixels lie close together in the list, and HDF5 reads a
     contiguous span much faster than a list of rows.
+
+    Returns
+    -------
+    np.ndarray
+        The dataset's data at rows of the pixel axis.
     """
     if rows.size == 0:
         return ds[..., :0, :]
@@ -881,11 +990,11 @@ def _read_file_finv_ch2(
 
 
 def read_subproblem(
-    container: Union[Container, str, Path, h5py.File],
+    container: Container | str | Path | h5py.File,
     k: int,
-    solver_params=None,
+    solver_params: SolverParams | None = None,
 ) -> Subproblem:
-    """Subproblem ``k`` of a container, in the shared convention.
+    """Subproblem k of a container, in the shared convention.
 
     Parameters
     ----------
@@ -900,6 +1009,11 @@ def read_subproblem(
     Returns
     -------
     Subproblem
+
+    Raises
+    ------
+    ValueError
+        If the solver's baseline mode needs a network baseline that the container does not have.
     """
     if isinstance(container, Container):
         return container.subproblem(k, solver_params)
