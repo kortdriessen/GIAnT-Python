@@ -200,8 +200,11 @@ class TemplateState:
         self.count = self.count + sign * sel.sum(0)
         self.template = self._template()
 
-    def matching_template(self) -> torch.Tensor:
+    def matching_template(self, part: tuple[slice, slice] | None = None) -> torch.Tensor:
         """Mean of the initial and running templates, ignoring NaNs.
+
+        ``part`` (a pair of slices, rows and columns) gives that part of
+        it only, without forming the rest.
 
         Returns
         -------
@@ -209,6 +212,8 @@ class TemplateState:
             The mean of the two templates; where one is NaN, the other.
         """
         a, b = self.initial, self.template
+        if part is not None:
+            a, b = a[part], b[part]
         both = (a + b) / 2
         out = torch.where(torch.isnan(a), b, both)
         return torch.where(torch.isnan(b), a, out)

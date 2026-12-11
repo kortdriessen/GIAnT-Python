@@ -34,7 +34,13 @@ from .compensation import compensation_record
 from .frames import FrameFormer
 from .growth import FrameCache, Grower, GrowthQC, seeds_from_consensus
 from .interpolation import interp_frame
-from .matching import RegistrationError, match_maps
+from .matching import (
+    RegistrationError,
+    correlation_map,
+    peak_motion,
+    shift_index,
+    shift_tables,
+)
 from .outputs import (
     AlignmentFile,
     MovieWriter,
@@ -249,6 +255,11 @@ def build_template(
     return state, cons
 
 
+DS_HELD = 32
+"""Downsampled frames an :class:`OutputSink` keeps on the device before
+copying them to memory together."""
+
+
 class OutputSink:
     """Accumulate per-frame outputs: movie pages, variance factors, means.
 
@@ -299,7 +310,8 @@ class OutputSink:
         self.n_frames = int(n_frames)
         self.sum = torch.zeros(n_channels, ho, wo, device=device)
         self.count = torch.zeros(n_channels, ho, wo, device=device)
-        self.movie_ds = np.full((n_frames, ho // 4, wo // 4), np.nan, dtype=np.float32)
+        self._movie_ds = np.full((n_frames, ho // 4, wo // 4), np.nan, dtype=np.float32)
+        self._ds_held = []  # (frame, downsampled sum) still on the device
         self.movie = MovieWriter(
             movie_path,
             out_shape,
@@ -322,34 +334,67 @@ class OutputSink:
     def add(
         self,
         k: int,
-        regs: Sequence[torch.Tensor],
+        regs: torch.Tensor | Sequence[torch.Tensor],
         var_factor: torch.Tensor,
         motion: tuple[float, float] | np.ndarray | None = None,
     ) -> torch.Tensor:
-        """Record frame k's registered channels; return their sum.
+        """Record frame ``k``'s registered channels; return their sum.
 
-        motion (row, column) is the frame's motion, which the summary
-        statistics need.
+        ``regs`` is the frame's channels, ``(channels, rows, cols)`` or a
+        sequence of ``(rows, cols)`` images. ``motion`` (row, column) is
+        the frame's motion, which the summary statistics need.
+
+        The frame's pages leave the device in one copy, and its
+        downsampled sum (for ``recNegErr``) stays there until
+        :data:`DS_HELD` frames have gathered: each copy waits for the
+        device, and several processes that share one wait for each other.
 
         Returns
         -------
         torch.Tensor
             The sum of the frame's registered channels.
         """
-        self.adata.write_var_factor(k, var_factor.cpu().numpy())
-        total = None
-        for ch, reg in enumerate(regs):
-            self.movie.write(reg.cpu().numpy())
-            good = ~torch.isnan(reg)
-            self.sum[ch] += torch.where(good, reg, 0.0)
-            self.count[ch] += good
-            total = reg if total is None else total + reg
-        self.movie_ds[k] = downsample2(downsample2(total)).cpu().numpy()
+        if not torch.is_tensor(regs):
+            regs = torch.stack(list(regs))
+        if regs.is_cuda:
+            pages = torch.cat([var_factor[None], regs]).cpu().numpy()
+            var_page, reg_pages = pages[0], pages[1:]
+        else:  # in memory already: no copy
+            var_page, reg_pages = var_factor.numpy(), regs.numpy()
+        self.adata.write_var_factor(k, var_page)
+        for page in reg_pages:
+            self.movie.write(page)
+        good = ~torch.isnan(regs)
+        self.sum += torch.where(good, regs, 0.0)
+        self.count += good
+        total = regs[0]
+        for ch in range(1, regs.shape[0]):
+            total = total + regs[ch]
+        self._ds_held.append((k, downsample2(downsample2(total))))
+        if len(self._ds_held) >= DS_HELD:
+            self._release_ds()
         if self.stats is not None:
             self.stats.add(k, regs, var_factor, motion)
             if k == self.n_frames - 1:  # maps while the files are completed
                 self.stats.finish()
         return total
+
+    def _release_ds(self) -> None:
+        """Copy the downsampled frames held on the device to memory."""
+        if self._ds_held:
+            frames = [k for k, _ in self._ds_held]
+            block = torch.stack([d for _, d in self._ds_held])
+            self._movie_ds[frames] = block.cpu().numpy()
+            self._ds_held = []
+
+    @property
+    def movie_ds(self) -> np.ndarray:
+        """``(frames, rows // 4, cols // 4)`` 4 x 4 block sums of each frame's summed channels.
+
+        NaN for frames not added.
+        """
+        self._release_ds()
+        return self._movie_ds
 
     @property
     def stats_seconds(self) -> float:
@@ -466,6 +511,12 @@ def register_sequential(
     motion = np.zeros((3, n))
     init_r = init_c = 0
     prev = (0.0, 0.0)
+    # the pixels' shifted positions for the usual search radius: the same
+    # for every frame matched with it, so formed once, at the first such
+    # frame (wider searches, as many numbers again as the tables they
+    # index, are formed when needed)
+    usual = int(round(params.clip_shift))
+    usual_index = None
     for a in range(0, n, chunk):
         b = min(n, a + chunk)
         vals, fresh = source.frames(ds[a:b])
@@ -476,19 +527,33 @@ def register_sequential(
                 motion[:, a + i] = np.nan
                 sink.add_missing(a + i)
                 continue
-            tmpl = state.matching_template()[
-                m - init_r : m - init_r + h, m - init_c : m - init_c + w
-            ]
-            search = max(abs(init_c), abs(init_r), params.clip_shift)
-            mot, pk, _ = match_maps(
+            # the part of the template that the frame is matched to
+            tmpl = state.matching_template((
+                slice(m - init_r, m - init_r + h),
+                slice(m - init_c, m - init_c + w),
+            ))
+            search = int(round(max(abs(init_c), abs(init_r), params.clip_shift)))
+            if usual_index is None and search == usual:
+                usual_index = shift_index(window.rows, window.cols, w, usual)
+            # the tables are this call's only (wide searches make them
+            # large): none is kept while the next frame's are formed
+            corr = correlation_map(
                 mov[i : i + 1],
                 fresh[i : i + 1],
-                tmpl,
-                window.rows,
-                window.cols,
+                shift_tables(
+                    tmpl,
+                    window.rows,
+                    window.cols,
+                    search,
+                    dtype,
+                    usual_index if search == usual else None,
+                ),
                 search,
-                dtype,
             )
+            # the peak is found in memory: one copy from the device
+            # instead of one for each number read from it
+            mot, pk = peak_motion(corr.cpu(), search)
+            del corr, tmpl
             if torch.isnan(pk[0]):
                 mr, mc = prev
             elif torch.isnan(mot).any():
@@ -497,12 +562,16 @@ def register_sequential(
                 mr, mc = init_r + float(mot[0, 0]), init_c + float(mot[0, 1])
             motion[:, a + i] = mr, mc, float(pk[0])
             prev = (mr, mc)
-            fimg = window.image(fresh[i], 0.0)
-            regs = []
-            for ch in range(vals.shape[0]):
-                img = window.image(vals[ch, i], float("nan"))
-                regs.append(interp_frame(img, fimg, mr, mc, m))
-            state.add(sink.add(a + i, [r for r, _ in regs], regs[0][1], (mr, mc)))
+            # every channel is resampled in one pass, with the weights
+            # (the same for all of them) formed once
+            regs, var_factor = interp_frame(
+                window.image(vals[:, i], float("nan")),
+                window.image(fresh[i], 0.0),
+                mr,
+                mc,
+                m,
+            )
+            state.add(sink.add(a + i, regs, var_factor, (mr, mc)))
             init_r = int(np.clip(matlab_round(mr), -m, m))
             init_c = int(np.clip(matlab_round(mc), -m, m))
         log.info("%d of %d frames", b, n)

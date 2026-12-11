@@ -15,15 +15,15 @@ import torch
 
 
 def _corner(x: torch.Tensor, ri: torch.Tensor, ci: torch.Tensor) -> torch.Tensor:
-    """Values at rows ri and columns ci, NaN outside x.
+    """Values at rows ``ri`` and columns ``ci`` of the last two axes, NaN outside ``x``.
 
     Returns
     -------
     torch.Tensor
-        (len(ri), len(ci)) values of x, NaN where a row or column is outside it.
+        ``(..., len(ri), len(ci))`` values of ``x``, NaN where a row or column is outside it.
     """
-    h, w = x.shape
-    out = x.index_select(0, ri.clamp(0, h - 1)).index_select(1, ci.clamp(0, w - 1))
+    h, w = x.shape[-2:]
+    out = x.index_select(-2, ri.clamp(0, h - 1)).index_select(-1, ci.clamp(0, w - 1))
     bad_r = (ri < 0) | (ri >= h)
     bad_c = (ci < 0) | (ci >= w)
     out = out.masked_fill(bad_r[:, None], float("nan"))
@@ -42,7 +42,9 @@ def interp_frame(
     Parameters
     ----------
     frame : torch.Tensor
-        (H, W) float32 frame, NaN where unsampled.
+        ``(H, W)`` float32 frame, NaN where unsampled, or ``(..., H, W)``:
+        several images of the frame (its channels) resampled alike, each
+        as if alone, with the weights formed once.
     freshness : torch.Tensor
         (H, W) float32 freshness, 0 where unsampled.
     motion_r, motion_c : float
@@ -53,12 +55,12 @@ def interp_frame(
     Returns
     -------
     image : torch.Tensor
-        (H + 2m, W + 2m) resampled frame.
+        ``(..., H + 2m, W + 2m)`` resampled frame.
     var_factor : torch.Tensor
-        Same shape: 1 / sum(coefficient * freshness), NaN where that sum
-        is 0 or undefined.
+        ``(H + 2m, W + 2m)``: ``1 / sum(coefficient * freshness)``, NaN
+        where that sum is 0 or undefined.
     """
-    h, w = frame.shape
+    h, w = frame.shape[-2:]
     # one-based sample positions, as MATLAB's viewR(:,1) + motion; index
     # arithmetic stays on the CPU (no device synchronization)
     view_r = np.arange(1, h + 2 * margin + 1) - margin + float(motion_r)
@@ -101,7 +103,7 @@ def interp_frame(
                 The (len(ri), len(ci)) slice of the NaN-padded frame or freshness.
             """
             r0, c0 = int(ri[0]) + pr, int(ci[0]) + pc
-            return pads[which][r0 : r0 + ri.size, c0 : c0 + ci.size]
+            return pads[which][..., r0 : r0 + ri.size, c0 : c0 + ci.size]
 
     else:
         dev = frame.device

@@ -377,6 +377,14 @@ class ExecutionOptions:
         device's memory, and a trial that still runs out of it is
         registered again alone. On a 48 GB card, 6 were 1.7 times as fast
         as 1 on 20 s trials, with the same results.
+    gpu_mps : str
+        Whether several ``gpu_workers`` share the device through NVIDIA's
+        Multi-Process Service, so that their calls run side by side
+        instead of taking turns (see
+        :mod:`giant_python.registration.mps`): ``'auto'`` (default) uses it
+        where it can be started and goes on without it otherwise,
+        ``'on'`` requires it, ``'off'`` never starts it. The results do
+        not depend on it. Ignored with one worker and on the CPU.
     """
 
     max_workers: int = 6
@@ -384,6 +392,7 @@ class ExecutionOptions:
     max_trials: int | None = None
     device: str = "auto"
     gpu_workers: int = 1
+    gpu_mps: str = "auto"
 
     def __post_init__(self) -> None:
         """Validate scheduling and debug limits.
@@ -393,6 +402,8 @@ class ExecutionOptions:
         ValueError
             If a setting is invalid.
         """
+        if self.gpu_mps not in ("auto", "on", "off"):
+            raise ValueError("gpu_mps must be 'auto', 'on' or 'off'")
         _positive("max_workers", self.max_workers, integer=True)
         _positive("gpu_workers", self.gpu_workers, integer=True)
         if self.max_trials is not None:

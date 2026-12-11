@@ -24,6 +24,10 @@ import torch
 
 from ..io.slap2_raster import INVALID_SAMPLE, RasterLayout
 
+LINE_BYTES = 2**26
+"""Most bytes of double-precision samples that :meth:`FrameFormer._line_sums`
+weights in one batch of matrix products."""
+
 
 def _bands(lo: np.ndarray, hi: np.ndarray, band: int) -> list[np.ndarray]:
     """Split frames into groups whose cycle ranges span at most band.
@@ -303,16 +307,10 @@ class FrameFormer:
         fi, li, ki = np.nonzero(used)
         weights[fi, li, local[fi, li, ki] - c0] = w[fi, li, ki]
         wt = torch.from_numpy(weights).to(dev).permute(1, 0, 2)  # P, F, C
-        pad = (self._line_slots >= 0)[:, :, None]
         rows = torch.from_numpy(group).to(dev)
+        line_bytes = LINE_BYTES if dev.type == "cuda" else None
         for k, ch in enumerate(channels):
-            x = self._samples[ch][:, c0:c1][self._line_slots.clamp(min=0)]
-            valid = (x != INVALID_SAMPLE) & pad
-            xv = torch.where(valid, x, 0).to(torch.float64)
-            s_num = torch.bmm(wt, xv.transpose(1, 2))  # P, F, slots
-            s_den = torch.bmm(wt, valid.to(torch.float64).transpose(1, 2))
-            s_num = s_num.permute(1, 0, 2).reshape(nf, -1)
-            s_den = s_den.permute(1, 0, 2).reshape(nf, -1)
+            s_num, s_den = self._line_sums(wt, self._samples[ch][:, c0:c1], line_bytes=line_bytes)
             add_n = torch.zeros(nf, self.n_pixels, dtype=torch.float64, device=dev)
             add_d = torch.zeros_like(add_n)
             for j in range(self._pix_flat.shape[1]):
@@ -322,6 +320,87 @@ class FrameFormer:
                 add_d += s_den[:, pos.clamp(min=0)] * has
             num[k].index_add_(0, rows, add_n)
             den[k].index_add_(0, rows, add_d)
+
+    def _line_sums(
+        self,
+        wt: torch.Tensor,
+        samples: torch.Tensor,
+        *,
+        line_bytes: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Weighted sums of every line's slots, for one channel.
+
+        Each line index has its own matrix product (its frames x cycles
+        weights times its cycles x slots samples), so on a CUDA device the
+        lines are taken in groups whose double-precision samples take at
+        most ``line_bytes`` (:data:`LINE_BYTES`; one line alone may take
+        more). The 40 initial frames of a trial reach all its cycles, and
+        with 1,001 lines of up to 652 slots and 200 cycles the samples and
+        their validity took 1 GB each in double precision, next to the
+        int16 samples and the sums' own copies. A group's sums can differ
+        from those of all lines at once in the last bits of float64: the
+        BLAS may order a product's additions differently for another
+        number of matrices in a batch (on a GPU this depends on the
+        shapes; on the CPU on the number of threads). On the CPU all lines
+        are therefore taken at once (``line_bytes`` None), as before.
+
+        Parameters
+        ----------
+        wt : torch.Tensor of float64
+            ``(P, frames, cycles)`` weights.
+        samples : torch.Tensor of int16
+            ``(slots, cycles)`` samples of the band's cycles.
+        line_bytes : int, optional
+            Most bytes of one group's double-precision samples; None takes
+            all lines in one group.
+
+        Returns
+        -------
+        s_num, s_den : torch.Tensor of float64
+            ``(frames, P * widest line)`` sums of the weighted valid
+            samples and of their weights, in the padded line layout.
+        """
+        p, nf, n_c = wt.shape
+        width = self._line_width
+        n_groups = 1
+        if line_bytes is not None:
+            per_line = 8 * width * max(1, n_c)
+            n_groups = -(-p // max(1, line_bytes // per_line))
+        if n_groups == 1:
+            return self._group_sums(wt, samples, 0, p)
+        s_num = torch.empty(nf, p * width, dtype=torch.float64, device=self.device)
+        s_den = torch.empty_like(s_num)
+        # groups of equal size to within one line
+        edges = np.linspace(0, p, n_groups + 1).round().astype(int)
+        for a, b in zip(edges[:-1], edges[1:]):
+            cols = slice(a * width, b * width)
+            s_num[:, cols], s_den[:, cols] = self._group_sums(wt, samples, a, b)
+        return s_num, s_den
+
+    def _group_sums(
+        self, wt: torch.Tensor, samples: torch.Tensor, a: int, b: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """:meth:`_line_sums` of the lines ``a`` to ``b`` (exclusive).
+
+        Returns
+        -------
+        s_num, s_den : torch.Tensor of float64
+            ``(frames, (b - a) * widest line)`` sums of the weighted valid samples and of their
+            weights.
+        """
+        nf = wt.shape[1]
+        slots = self._line_slots[a:b]
+        x = samples[slots.clamp(min=0)]  # lines, widest line, cycles
+        valid = (x != INVALID_SAMPLE) & (slots >= 0)[:, :, None]
+        xv = torch.where(valid, x, 0).to(torch.float64)
+        del x
+        s_num = torch.bmm(wt[a:b], xv.transpose(1, 2))  # lines, F, slots
+        del xv
+        s_num = s_num.permute(1, 0, 2).reshape(nf, -1)
+        xv = valid.to(torch.float64)
+        del valid
+        s_den = torch.bmm(wt[a:b], xv.transpose(1, 2))
+        return s_num, s_den.permute(1, 0, 2).reshape(nf, -1)
 
     def sums(
         self,

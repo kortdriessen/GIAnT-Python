@@ -13,6 +13,7 @@ from giant_python.registration.matching import (
     correlation_map,
     match,
     match_maps,
+    shift_index,
     shift_tables,
 )
 from giant_python.registration.multiroi import matlab_colon
@@ -287,3 +288,59 @@ def test_template_state_matches_matlab_rules() -> None:
     np.testing.assert_allclose(state.matching_template().numpy(), [[1.5, 3], [3, 1]])
     state.add(torch.tensor([[float("nan"), 7.0], [4.0, 3.0]]))
     np.testing.assert_allclose(state.template.numpy(), [[2, np.sqrt(8)], [2, np.sqrt(2)]])
+
+
+@pytest.mark.parametrize("mr, mc", [(0.0, 0.0), (0.3, -1.6), (-2.0, 1.25)])
+def test_interp_frame_resamples_channels_as_if_alone(mr: float, mc: float) -> None:
+    """Resample a frame's channels together as if each were alone.
+
+    The channels resampled together are, bit for bit, the channels resampled one at a time,
+    with one variance factor.
+    """
+    rng = np.random.default_rng(5)
+    frames = []
+    for _ in range(2):
+        frame, fresh, _ = random_frame(rng)
+        frames.append(frame.astype(np.float32))
+    stack = torch.from_numpy(np.stack(frames))
+    fresh = torch.from_numpy(fresh.astype(np.float32))
+    images, var = interp_frame(stack, fresh, mr, mc, 3)
+    assert images.shape[0] == 2 and var.shape == images.shape[1:]
+    for ch in range(2):
+        alone, var_alone = interp_frame(stack[ch], fresh, mr, mc, 3)
+        np.testing.assert_array_equal(images[ch].numpy(), alone.numpy())
+        np.testing.assert_array_equal(var.numpy(), var_alone.numpy())
+
+
+def test_shift_tables_take_a_ready_index() -> None:
+    """Form the same shift tables with the shifted positions given.
+
+    The tables formed with the pixels' shifted positions given are those formed without, and the
+    positions do not depend on the template's values.
+    """
+    rng = np.random.default_rng(6)
+    frame, _, template = random_frame(rng)
+    rows, cols = (torch.from_numpy(x) for x in np.nonzero(~np.isnan(frame)))
+    index = shift_index(rows, cols, template.shape[1], 2)
+    assert index.shape == (rows.numel(), 25)
+    for tmpl in (template, template[::-1].copy() * 3):
+        t = torch.from_numpy(tmpl)
+        want = shift_tables(t, rows, cols, 2)
+        got = shift_tables(t, rows, cols, 2, index=index)
+        for a, b in zip(got, want):
+            np.testing.assert_array_equal(a.numpy(), b.numpy())
+
+
+def test_matching_template_of_a_part() -> None:
+    """A part of the matching template is that part of the whole."""
+    rng = np.random.default_rng(7)
+    total = torch.from_numpy(rng.random((9, 11)) * 50)
+    count = torch.from_numpy(rng.integers(0, 4, (9, 11)).astype(float))
+    initial = torch.from_numpy(rng.random((9, 11)))
+    initial[2, 3] = initial[5, 5] = float("nan")
+    state = TemplateState(total, count, initial, min_samples=2)
+    part = (slice(2, 8), slice(1, 7))
+    np.testing.assert_array_equal(
+        state.matching_template(part).numpy(),
+        state.matching_template()[part].numpy(),
+    )

@@ -17,7 +17,7 @@ MultiRoiRegistration's getImageWrapper does after trimming:
   the trial's samples reach.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -55,6 +55,8 @@ def has_samples(values: torch.Tensor) -> np.ndarray:
 class Window:
     """The trimmed raster window that frames are registered in.
 
+    Pixel positions are fixed once the window is made.
+
     Attributes
     ----------
     trim_rows, trim_cols : ndarray of int
@@ -68,6 +70,7 @@ class Window:
     trim_cols: np.ndarray
     rows: torch.Tensor
     cols: torch.Tensor
+    _flat: torch.Tensor | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def shape(self) -> tuple:
@@ -75,7 +78,7 @@ class Window:
         return self.trim_rows.size, self.trim_cols.size
 
     def image(self, values: torch.Tensor, fill: float) -> torch.Tensor:
-        """Place per-pixel values (..., pixels) into window images.
+        """Place per-pixel values ``(..., pixels)`` into window images.
 
         Returns
         -------
@@ -83,8 +86,9 @@ class Window:
             The values scattered into images of the window's shape, with fill where the
             window has no pixel.
         """
-        flat = self.rows * self.shape[1] + self.cols
-        return window_image(values, flat, self.shape, fill)
+        if self._flat is None:  # formed once: the same for every frame
+            self._flat = self.rows * self.shape[1] + self.cols
+        return window_image(values, self._flat, self.shape, fill)
 
 
 class PlainFrames:
