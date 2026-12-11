@@ -35,10 +35,10 @@ File layout (HDF5, row-major, zero-based indices)::
     /subproblems/<k>/snr    (sources,)
     /subproblems/<k>/f0_image   (channels, pixels) the final baseline
                             averaged over the trial's kept frames, when
-                            the run makes F0 images (``f0_im_trim_s``)
+                            the run makes F0 images (f0_im_trim_s)
     /subproblems/<k>/f0_core    (channels, sources, frames) each source's
                             core baseline in footprint units
-                            (``SubproblemResult.f0_core``); absent in
+                            (SubproblemResult.f0_core); absent in
                             files written before it existed
     /subproblems/<k>        attribute info (JSON: each fit's iterations,
                             loss, convergence and seconds)
@@ -48,15 +48,17 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 
 from ... import __version__
+from .container import Container
 from .solver import (
     SubproblemResult,
     TrialActivity,
@@ -67,6 +69,7 @@ from .solver import (
     process_result,
 )
 from .solver_setup import SolverParams, Subproblem
+from .trial_data import TrialData
 
 FORMAT = "giant-silo-results"
 FORMAT_VERSION = 1
@@ -81,9 +84,9 @@ class TrialRecord:
     frame_lines : ndarray of int, shape (frames,)
     discard : ndarray of bool, shape (frames,)
     global_f : ndarray of shape (channels, frames)
-        File channel order (MATLAB's ``CD.global.F``).
+        File channel order (MATLAB's CD.global.F).
     roi_f, roi_fsvd : ndarray of shape (rois, channels, frames)
-        Analysis channel order (``CD.ROIs.F``, ``Fsvd``).
+        Analysis channel order (CD.ROIs.F, Fsvd).
     """
 
     frame_lines: np.ndarray
@@ -98,9 +101,17 @@ class TrialRecord:
         return int(np.asarray(self.frame_lines).size)
 
     @classmethod
-    def from_trial(cls, trial) -> "TrialRecord":
-        """From a loaded trial or a container (``TrialData``,
-        ``Container``)."""
+    def from_trial(cls, trial: TrialData | Container) -> TrialRecord:
+        """Build the record from a loaded trial or a container.
+
+        The trial is a TrialData or a Container.
+
+        Returns
+        -------
+        TrialRecord
+            The trial's frame lines, discards, and global and user-ROI
+            traces.
+        """
         return cls(
             frame_lines=np.asarray(trial.frame_lines),
             discard=np.asarray(trial.discard, dtype=bool),
@@ -112,7 +123,7 @@ class TrialRecord:
 
 @dataclass
 class TrialOutcome:
-    """One trial-path's extraction (MATLAB's ``E{t}``).
+    """One trial-path's extraction (MATLAB's E{t}).
 
     Attributes
     ----------
@@ -123,7 +134,7 @@ class TrialOutcome:
     """
 
     record: TrialRecord
-    activity: Optional[TrialActivity] = None
+    activity: TrialActivity | None = None
 
 
 @dataclass
@@ -134,8 +145,8 @@ class ResultsFile:
     ----------
     record : TrialRecord
     results : dict
-        Subproblem index (in its container) to ``(pixels, sources,
-        SubproblemResult)``, or to None when read without data.
+        Subproblem index (in its container) to (pixels, sources,
+        SubproblemResult), or to None when read without data.
     attrs : dict
         The file's attributes.
     """
@@ -145,9 +156,21 @@ class ResultsFile:
     attrs: dict
 
 
-def _json_default(value):
-    """NumPy values in a solver's info as JSON types (the baseline modes'
-    per-pixel gains are arrays)."""
+def _json_default(value: object) -> object:
+    """Convert NumPy values in a solver's info to JSON types.
+
+    The baseline modes' per-pixel gains are arrays.
+
+    Returns
+    -------
+    object
+        A list for an array, a Python scalar for a NumPy scalar.
+
+    Raises
+    ------
+    TypeError
+        If the value is neither.
+    """
     if isinstance(value, np.ndarray):
         return value.tolist()
     if isinstance(value, np.generic):
@@ -156,7 +179,7 @@ def _json_default(value):
 
 
 def write_results(
-    path,
+    path: str | Path,
     record: TrialRecord,
     results: dict,
     attrs: dict,
@@ -173,12 +196,12 @@ def write_results(
     record : TrialRecord
         The trial's record.
     results : dict
-        Subproblem index to ``(pixels, sources, SubproblemResult)``.
+        Subproblem index to (pixels, sources, SubproblemResult).
     attrs : dict
-        Attributes (``container``, ``path``, ``trial``, ``n_subproblems``,
-        ``n_pixels``, ``n_sources``, ``photon_scale``, ``extracted``,
-        ``settings_hash``, ...); ``format``, ``format_version`` and
-        ``code_version`` are added.
+        Attributes (container, path, trial, n_subproblems,
+        n_pixels, n_sources, photon_scale, extracted,
+        settings_hash, ...); format, format_version and
+        code_version are added.
 
     Returns
     -------
@@ -216,9 +239,7 @@ def write_results(
                     g["f0_image"] = np.asarray(r.f0_image, np.float64)
                 if r.f0_core is not None:
                     g["f0_core"] = np.asarray(r.f0_core)
-                g.attrs["info"] = json.dumps(
-                    r.info, sort_keys=True, default=_json_default
-                )
+                g.attrs["info"] = json.dumps(r.info, sort_keys=True, default=_json_default)
         os.replace(tmp, path)
     except BaseException:
         if tmp.exists():
@@ -227,8 +248,15 @@ def write_results(
     return path
 
 
-def _attr(value):
-    """An HDF5 attribute as a Python value."""
+def _attr(value: object) -> object:
+    """Convert an HDF5 attribute to a Python value.
+
+    Returns
+    -------
+    object
+        A str for bytes, a Python scalar for a NumPy scalar; anything else
+        unchanged.
+    """
     if isinstance(value, bytes):
         return value.decode()
     if isinstance(value, np.generic):
@@ -236,9 +264,16 @@ def _attr(value):
     return value
 
 
-def _check_format(path, f) -> None:
-    """Raise ValueError unless the open file ``f`` is a results file of a
-    version this code reads."""
+def _check_format(path: str | Path, f: h5py.File) -> None:
+    """Raise ValueError unless the open file f is a results file.
+
+    It must be of a version this code reads.
+
+    Raises
+    ------
+    ValueError
+        If f is not a SILo results file, or is of a newer version.
+    """
     if _attr(f.attrs.get("format")) != FORMAT:
         raise ValueError(f"{path} is not a SILo results file")
     if int(f.attrs["format_version"]) > FORMAT_VERSION:
@@ -248,7 +283,7 @@ def _check_format(path, f) -> None:
         )
 
 
-def read_results(path, data: bool = True) -> ResultsFile:
+def read_results(path: str | Path, data: bool = True) -> ResultsFile:
     """Read a results file.
 
     Parameters
@@ -257,7 +292,7 @@ def read_results(path, data: bool = True) -> ResultsFile:
         The file.
     data : bool
         Read the subproblems' results too (otherwise only the record,
-        the attributes and the subproblems' indices: ``results`` maps each
+        the attributes and the subproblems' indices: results maps each
         index to None).
 
     Returns
@@ -268,7 +303,7 @@ def read_results(path, data: bool = True) -> ResultsFile:
     ------
     ValueError
         If the file is not a results file of a version this code reads.
-    """
+    """  # noqa: DOC502
     with h5py.File(path, "r") as f:
         _check_format(path, f)
         attrs = {k: _attr(v) for k, v in f.attrs.items()}
@@ -303,16 +338,14 @@ def read_results(path, data: bool = True) -> ResultsFile:
         return ResultsFile(record=record, results=results, attrs=attrs)
 
 
-def trial_outcome(
-    files: Sequence[ResultsFile], params: SolverParams
-) -> TrialOutcome:
+def trial_outcome(files: Sequence[ResultsFile], params: SolverParams) -> TrialOutcome:
     """Assemble one trial-path from the results files that cover it.
 
     Each of the container's subproblems must be in exactly one file (or in
     several with equal placement and results), and all files must have
-    been solved with the same settings (``solve_settings``). Footprints
-    and traces are assembled (``assembleResults``) and processed
-    (``processResult``) as MATLAB does after the trial's subproblems are
+    been solved with the same settings (solve_settings). Footprints
+    and traces are assembled (assembleResults) and processed
+    (processResult) as MATLAB does after the trial's subproblems are
     solved.
 
     Parameters
@@ -361,7 +394,19 @@ def trial_outcome(
 
 
 def _merge(files: Sequence[ResultsFile]) -> dict:
-    """The subproblems of one container's results files, checked."""
+    """Check and merge the subproblems of one container's results files.
+
+    Returns
+    -------
+    dict
+        Subproblem index to (pixels, sources, result).
+
+    Raises
+    ------
+    ValueError
+        If a subproblem has two different results, or from
+        :func:`_check_one_container` and :func:`_check_complete`.
+    """
     _check_one_container([f.attrs for f in files])
     merged: dict = {}
     for f in files:
@@ -374,26 +419,41 @@ def _merge(files: Sequence[ResultsFile]) -> dict:
 
 
 def _check_one_container(attrs: Sequence[dict]) -> None:
-    """Raise ValueError unless results files (their attributes ``attrs``)
-    are of one container and were solved with the same settings."""
+    """Raise ValueError unless results files are of one container.
+
+    The files (their attributes attrs) must also have been solved with
+    the same settings.
+
+    Raises
+    ------
+    ValueError
+        If the files are of different containers or were solved with
+        different settings.
+    """
     first = attrs[0]
     for a in attrs[1:]:
         for key in ("container", "container_hash", "n_subproblems"):
             if a.get(key) != first.get(key):
                 raise ValueError(
-                    f"results of different containers ({key}): "
-                    f"{first.get(key)} and {a.get(key)}"
+                    f"results of different containers ({key}): {first.get(key)} and {a.get(key)}"
                 )
         if _solve_settings(a) != _solve_settings(first):
             raise ValueError(
-                f"results of {first.get('container')} were solved with "
-                "different settings"
+                f"results of {first.get('container')} were solved with different settings"
             )
 
 
-def _check_complete(first: dict, present) -> None:
-    """Raise ValueError if a subproblem of an extracted container (its
-    first file's attributes ``first``) is not among ``present``."""
+def _check_complete(first: dict, present: Iterable[int]) -> None:
+    """Raise ValueError if a subproblem of an extracted container is missing.
+
+    The container's first file's attributes are first; a subproblem is
+    missing if it is not among present.
+
+    Raises
+    ------
+    ValueError
+        If a subproblem of an extracted container is not among present.
+    """
     n_sub = int(first["n_subproblems"])
     missing = sorted(set(range(n_sub)) - set(present))
     if missing and int(first.get("extracted", 1)):
@@ -405,90 +465,102 @@ def _check_complete(first: dict, present) -> None:
 
 @dataclass
 class TrialShape:
-    """A trial's sizes, as the summaries need them before they write any
-    trial (:func:`trial_shape`, :meth:`of`).
+    """A trial's sizes, as the summaries need them before they write any trial.
+
+    See :func:`trial_shape` and :meth:`of`.
 
     Attributes
     ----------
     n_frames : int
         Frames of the trial's record.
     n_global : int
-        Rows of its global traces (``global_f``).
+        Rows of its global traces (global_f).
     trace_shape : tuple or None
-        ``(channels, frames)`` of its sources' traces; None when the trial
+        (channels, frames) of its sources' traces; None when the trial
         has no activity (not extracted, or no subproblems), as
-        :func:`trial_outcome`'s ``activity``.
+        :func:`trial_outcome`'s activity.
     has_core : bool
-        Whether its activity has core baselines (``f0_core``; results
+        Whether its activity has core baselines (f0_core; results
         written before they existed have none).
     """
 
     n_frames: int
     n_global: int
-    trace_shape: Optional[tuple] = None
+    trace_shape: tuple | None = None
     has_core: bool = False
 
     @classmethod
-    def of(cls, outcome: TrialOutcome) -> "TrialShape":
-        """The sizes of an assembled trial."""
+    def of(cls, outcome: TrialOutcome) -> TrialShape:
+        """Return the sizes of an assembled trial.
+
+        Returns
+        -------
+        TrialShape
+            The frames, global rows, trace shape and core baselines of the
+            outcome.
+        """
         act = outcome.activity
         return cls(
             n_frames=outcome.record.n_frames,
             n_global=int(np.shape(outcome.record.global_f)[0]),
-            trace_shape=(
-                None
-                if act is None
-                else (int(act.ls.shape[0]), int(act.ls.shape[-1]))
-            ),
+            trace_shape=(None if act is None else (int(act.ls.shape[0]), int(act.ls.shape[-1]))),
             has_core=act is not None and act.f0_core is not None,
         )
 
 
 _RECORD = ("frame_lines", "discard", "global_f", "roi_f", "roi_fsvd")
-"""The record's datasets (``/trial``) that :func:`read_results` reads."""
+"""The record's datasets (/trial) that :func:`read_results` reads."""
 _RESULT = ("footprints", "events", "ls", "f0", "snr")
 """A subproblem's datasets that :func:`read_results` reads, besides its
-placement and its optional ``f0_image`` and ``f0_core``."""
+placement and its optional f0_image and f0_core."""
 
 
 @dataclass
 class _Layout:
-    """A trial's results files as far as :func:`trial_shape` and
-    :func:`trial_ls` need them, checked (:func:`_layout`).
+    """A trial's results files as far as :func:`trial_shape` and :func:`trial_ls` need them.
+
+    The files are checked (:func:`_layout`).
 
     Attributes
     ----------
     attrs : dict
         The first file's attributes.
     record : dict
-        The shapes of the first file's record datasets (``_RECORD``).
+        The shapes of the first file's record datasets (_RECORD).
     files : list
-        ``(file, indices)``: each file, open (the handle that was
-        checked), and the subproblems ``0 .. n_subproblems - 1`` it holds
+        (file, indices): each file, open (the handle that was
+        checked), and the subproblems 0 .. n_subproblems - 1 it holds
         (each in one file).
     sources : dict
         Subproblem index to its sources.
     channels_frames : tuple or None
-        ``(channels, frames)`` of the trial's traces; None when the trial
+        (channels, frames) of the trial's traces; None when the trial
         has no activity.
     has_core : bool
-        Whether every subproblem has core baselines (``f0_core``).
+        Whether every subproblem has core baselines (f0_core).
     """
 
     attrs: dict
     record: dict
     files: list
     sources: dict
-    channels_frames: Optional[tuple] = None
+    channels_frames: tuple | None = None
     has_core: bool = False
 
 
-def _scan_file(f) -> Optional[tuple]:
-    """``(attrs, record shapes, {index: (pixels, sources, shapes)})`` of
-    an open results file: what :func:`read_results` reads, but of the
-    datasets other than the placement only the shapes. None when a
-    dataset or attribute that :func:`read_results` reads is missing or
-    its ``info`` is not JSON."""
+def _scan_file(f: h5py.File) -> tuple | None:
+    """Scan an open results file.
+
+    The result is (attrs, record shapes, {index: (pixels, sources,
+    shapes)}) of the file: what :func:`read_results` reads, but of the
+    datasets other than the placement only the shapes.
+
+    Returns
+    -------
+    tuple or None
+        The scan; None when a dataset or attribute that
+        :func:`read_results` reads is missing or its info is not JSON.
+    """
     try:
         attrs = {k: _attr(v) for k, v in f.attrs.items()}
         t = f["trial"]
@@ -506,19 +578,26 @@ def _scan_file(f) -> Optional[tuple]:
     return attrs, record, subs
 
 
-def _integers(index) -> bool:
-    """Whether placement indices are integers (as written)."""
+def _integers(index: npt.ArrayLike) -> bool:
+    """Whether placement indices are integers (as written).
+
+    Returns
+    -------
+    bool
+        True if the indices have an integer dtype.
+    """
     return np.issubdtype(np.asarray(index).dtype, np.integer)
 
 
-def _layout(paths: Sequence, stack: ExitStack) -> Optional[_Layout]:
-    """A trial's results files checked as :func:`trial_outcome` checks
-    them, in the same order and with the same errors, without reading
-    their traces: format and version, one container and one setting,
-    every subproblem present, each subproblem's placement and the shapes
-    of its datasets, the discard mask's length.
+def _layout(paths: Sequence, stack: ExitStack) -> _Layout | None:
+    """Check a trial's results files as :func:`trial_outcome` checks them.
 
-    The files are opened in ``stack`` and stay open in the layout, so that
+    The checks are in the same order and with the same errors, without
+    reading their traces: format and version, one container and one
+    setting, every subproblem present, each subproblem's placement and the
+    shapes of its datasets, the discard mask's length.
+
+    The files are opened in stack and stay open in the layout, so that
     what is read of them afterwards is of the versions checked (a shard
     the solve stage replaces meanwhile is not mixed in).
 
@@ -527,7 +606,7 @@ def _layout(paths: Sequence, stack: ExitStack) -> Optional[_Layout]:
     _Layout or None
         None where the files cannot be judged without their data: a
         subproblem in more than one file (:func:`trial_outcome` compares
-        the results), a dataset or attribute missing, an ``info`` that is
+        the results), a dataset or attribute missing, an info that is
         not JSON, a layout that the solve stage does not write
         (:func:`_check_entries`). The caller then assembles the trial,
         which raises what it raises.
@@ -573,10 +652,15 @@ def _layout(paths: Sequence, stack: ExitStack) -> Optional[_Layout]:
     return out
 
 
-def _owners(held: list) -> Optional[dict]:
-    """Each subproblem's file (its index in ``held``, the files'
-    subproblems); None when one is in several files (:func:`trial_outcome`
-    compares their results)."""
+def _owners(held: list) -> dict | None:
+    """Return each subproblem's file, from the files' subproblems held.
+
+    Returns
+    -------
+    dict or None
+        Subproblem index to its file's index in held; None when one is
+        in several files (:func:`trial_outcome` compares their results).
+    """
     where: dict = {}
     for i, subs in enumerate(held):
         for k in subs:
@@ -586,17 +670,23 @@ def _owners(held: list) -> Optional[dict]:
     return where
 
 
-def _check_entries(first: dict, entries: list, record: dict):
-    """``(channels, frames)`` of a trial whose subproblems ``entries``
-    (``(pixels, sources, shapes)`` of each, in order) and record (its
-    datasets' shapes) pass the checks of :func:`assemble_results` and
-    :func:`process_result`, which raise what they raise.
+def _check_entries(first: dict, entries: list, record: dict) -> tuple[int, int] | None:
+    """Check a trial's subproblems and record and return its (channels, frames).
 
-    None, to leave them to the assembly, for layouts that the solve stage
-    does not write and where the assembly fails elsewhere than in its
-    checks: no channels, no frames or no sources, a negative count of
-    pixels, footprints that are not two-dimensional, placement indices
-    that are not integers."""
+    The trial's subproblems entries ((pixels, sources, shapes) of
+    each, in order) and record (its datasets' shapes) pass the checks of
+    :func:`assemble_results` and :func:`process_result`, which raise what
+    they raise.
+
+    Returns
+    -------
+    tuple of int or None
+        (channels, frames); None, to leave them to the assembly, for
+        layouts that the solve stage does not write and where the assembly
+        fails elsewhere than in its checks: no channels, no frames or no
+        sources, a negative count of pixels, footprints that are not
+        two-dimensional, placement indices that are not integers.
+    """
     # in trial_outcome's order: its arguments, then subproblem by
     # subproblem, then the discard mask
     n_pixels, n_sources = int(first["n_pixels"]), int(first["n_sources"])
@@ -620,27 +710,34 @@ def _check_entries(first: dict, entries: list, record: dict):
     return int(n_ch), int(n_t)
 
 
-def _assembled(paths: Sequence, params: Optional[SolverParams]):
-    """The trial assembled from its results files (:func:`trial_outcome`;
-    default solver parameters, which only the denoised traces depend
-    on)."""
+def _assembled(paths: Sequence, params: SolverParams | None) -> TrialOutcome:
+    """Assemble the trial from its results files (:func:`trial_outcome`).
+
+    The solver parameters are the defaults, which only the denoised traces
+    depend on.
+
+    Returns
+    -------
+    TrialOutcome
+        The assembled trial.
+    """
     return trial_outcome(
         [read_results(p) for p in paths],
         params if params is not None else SolverParams(),
     )
 
 
-def trial_shape(
-    paths: Sequence, params: Optional[SolverParams] = None
-) -> TrialShape:
-    """A trial's sizes from its results files, without assembling it: the
-    :class:`TrialShape` of :func:`trial_outcome`'s result, or its error.
+def trial_shape(paths: Sequence, params: SolverParams | None = None) -> TrialShape:
+    """Return a trial's sizes from its results files, without assembling it.
+
+    The result is the :class:`TrialShape` of :func:`trial_outcome`'s
+    result, or its error.
 
     Read are the files' attributes, the subproblems' indices, pixels,
-    sources and ``info``, and the other datasets' shapes; no traces, no
+    sources and info, and the other datasets' shapes; no traces, no
     footprints and none of the record's data. The files are checked as
     :func:`trial_outcome` checks them, and raise what it raises, for
-    results files as ``silo-solve`` writes them. Where the check needs
+    results files as silo-solve writes them. Where the check needs
     the data (a subproblem in several files, whose results must be
     equal), a file lacks a dataset, or the layout is one the solve stage
     does not write (no channels, frames or sources, footprints that are
@@ -663,7 +760,7 @@ def trial_shape(
     ------
     ValueError
         Where :func:`trial_outcome` raises it.
-    """
+    """  # noqa: DOC502
     with ExitStack() as stack:
         layout = _layout(paths, stack)
     if layout is None:
@@ -678,19 +775,20 @@ def trial_shape(
 
 
 def trial_ls(
-    paths: Sequence, channel: int = 0, params: Optional[SolverParams] = None
-):
-    """A trial's least-squares traces of one channel and its SNR, without
-    assembling the rest of it.
+    paths: Sequence, channel: int = 0, params: SolverParams | None = None
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return a trial's least-squares traces of one channel and its SNR.
+
+    The rest of the trial is not assembled.
 
     The values are, bit for bit, :func:`trial_outcome`'s
-    ``activity.ls[channel]`` (placed, in movie units, NaN at the discarded
-    frames) and ``activity.snr``. Read are what :func:`trial_shape` reads,
-    the first file's discard mask, and of each subproblem its ``ls`` of
-    ``channel`` and its ``snr``, from the same open files that were
+    activity.ls[channel] (placed, in movie units, NaN at the discarded
+    frames) and activity.snr. Read are what :func:`trial_shape` reads,
+    the first file's discard mask, and of each subproblem its ls of
+    channel and its snr, from the same open files that were
     checked (a shard replaced meanwhile is not mixed in). The files are
     checked as :func:`trial_shape` says, with the same errors as
-    :func:`trial_outcome` for results files as ``silo-solve`` writes them;
+    :func:`trial_outcome` for results files as silo-solve writes them;
     where it assembles the trial, the traces are taken from it.
 
     Parameters
@@ -706,14 +804,14 @@ def trial_ls(
     Returns
     -------
     tuple or None
-        ``(ls, snr)``: ``ls`` of shape (sources, frames), float64, and
-        ``snr`` of shape (sources,); None when the trial has no activity.
+        (ls, snr): ls of shape (sources, frames), float64, and
+        snr of shape (sources,); None when the trial has no activity.
 
     Raises
     ------
     ValueError
         Where :func:`trial_outcome` raises it.
-    """
+    """  # noqa: DOC502
     with ExitStack() as stack:
         layout = _layout(paths, stack)
         if layout is not None and layout.channels_frames is not None:
@@ -728,8 +826,14 @@ def trial_ls(
 
 
 def _read_ls(layout: _Layout, channel: int) -> tuple:
-    """:func:`trial_ls` of a checked trial with activity, from its open
-    files."""
+    """Return :func:`trial_ls` of a checked trial with activity, from its open files.
+
+    Returns
+    -------
+    tuple
+        (ls, snr): ls of shape (sources, frames), placed, in movie
+        units, NaN at the discarded frames, and snr of shape (sources,).
+    """
     n_ch, n_t = layout.channels_frames
     channel = range(n_ch)[channel]  # numpy's indexing of the channels
     attrs = layout.attrs
@@ -756,22 +860,39 @@ def _read_ls(layout: _Layout, channel: int) -> tuple:
 
 @dataclass
 class _Placement:
-    """Where a subproblem's results go (what ``assemble_results`` reads of
-    a :class:`Subproblem`)."""
+    """Where a subproblem's results go.
+
+    This is what assemble_results reads of a :class:`Subproblem`.
+    """
 
     pixels: np.ndarray
     sources: np.ndarray
 
 
-def _solve_settings(attrs: dict):
-    """The hash of how a results file was solved, without its subproblem
-    range (``solve_settings``; None if the file does not record it)."""
+def _solve_settings(attrs: dict) -> object:
+    """Return the hash of how a results file was solved.
+
+    The hash is without its subproblem range (solve_settings).
+
+    Returns
+    -------
+    object
+        The solve_settings attribute; None if the file does not record
+        it.
+    """
     return attrs.get("solve_settings")
 
 
 def _same(a: tuple, b: tuple) -> bool:
-    """Whether two entries ``(pixels, sources, result)`` of one subproblem
-    are equal: placement and results (NaN equal)."""
+    """Whether two entries (pixels, sources, result) of one subproblem are equal.
+
+    The placement and the results (NaN equal) are compared.
+
+    Returns
+    -------
+    bool
+        True if the entries are equal.
+    """
     if not (np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])):
         return False
     for name in ("f0_image", "f0_core"):
@@ -789,14 +910,14 @@ def _same(a: tuple, b: tuple) -> bool:
 def subproblem_results(
     subs: Sequence[Subproblem],
     results: Sequence[SubproblemResult],
-    indices: Optional[Sequence[int]] = None,
+    indices: Sequence[int] | None = None,
 ) -> dict:
     """Solved subproblems in the form :func:`write_results` takes.
 
     Parameters
     ----------
     subs : sequence of Subproblem
-        The subproblems (with ``pixels`` and ``sources``).
+        The subproblems (with pixels and sources).
     results : sequence of SubproblemResult
         Their results.
     indices : sequence of int, optional
@@ -805,13 +926,15 @@ def subproblem_results(
     Returns
     -------
     dict
-        Index to ``(pixels, sources, result)``.
+        Index to (pixels, sources, result).
+
+    Raises
+    ------
+    ValueError
+        If there is not one result and one index per subproblem.
     """
     if indices is None:
         indices = range(len(subs))
     if not len(subs) == len(results) == len(indices):
         raise ValueError("one result and one index are needed per subproblem")
-    return {
-        int(k): (s.pixels, s.sources, r)
-        for k, s, r in zip(indices, subs, results)
-    }
+    return {int(k): (s.pixels, s.sources, r) for k, s, r in zip(indices, subs, results)}

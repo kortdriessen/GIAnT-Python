@@ -1,8 +1,8 @@
 """``giant annotate-raster``: draw the ROIs of a raster session in the browser.
 
-``giant annotate-raster TRIAL_TABLE`` reads a registered raster session's
+giant annotate-raster TRIAL_TABLE reads a registered raster session's
 alignment files (:mod:`.session`), serves http://127.0.0.1:8791 (one
-page, :data:`PAGE`) and writes ``<savedr>/annotations/annotations.h5``
+page, :data:`PAGE`) and writes <savedr>/annotations/annotations.h5
 (:mod:`.files`) whenever the page changes something:
 
 * **the image**: the session's mean image (all good trials, or a range of
@@ -15,26 +15,27 @@ page, :data:`PAGE`) and writes ``<savedr>/annotations/annotations.h5``
   template, sharpness, motion, discarded frames and online z, which points
   out the trials that look unusual.
 
-API (used by the page): GET ``/api/meta``; ``/api/pixels?path=`` (uint32
+API (used by the page): GET /api/meta; /api/pixels?path= (uint32
 flat canvas indices of the path's imaged pixels); ``/api/image?path=&kind=
-session|range|trial&trial=&first=&last=`` (float32 ``channels x pixels``
-at those pixels, shape in ``X-Shape``; ``path`` and trials one-based);
-``/api/coverage?path=`` (uint8 per imaged pixel: the share of the session
-image's trials that imaged it, 255 = all); ``/api/traces?path=&trial=``
-(JSON); ``/api/browse?dir=&find=1`` (a
+session|range|trial&trial=&first=&last=`` (float32 channels x pixels
+at those pixels, shape in X-Shape; path and trials one-based);
+/api/coverage?path= (uint8 per imaged pixel: the share of the session
+image's trials that imaged it, 255 = all); /api/traces?path=&trial=
+(JSON); /api/browse?dir=&find=1 (a
 folder's subfolders and trial tables, for the Open dialog); POST
-``/api/state`` (JSON state and its revision; answers the new revision,
-cleaned state and each path's soma brightness), ``/api/open``
-(``{"table": path}``; answers the new session's meta) and ``/api/close``.
-Each POST includes the session ID from ``/api/meta``.
+/api/state (JSON state and its revision; answers the new revision,
+cleaned state and each path's soma brightness), /api/open
+({"table": path}; answers the new session's meta) and /api/close.
+Each POST includes the session ID from /api/meta.
 
-``giant annotate-raster`` without a table starts with the Open dialog, and
+giant annotate-raster without a table starts with the Open dialog, and
 the page's Open button switches sessions, so that several acquisitions can
 be annotated one after another without restarting.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import threading
@@ -42,54 +43,93 @@ import time
 import webbrowser
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import numpy as np
+import numpy.typing as npt
 
-from ..spine.view.server import _bracket
+from ..spine.view.server import _bracket, _Server6, allowed_hosts
 from ..spine.view.server import _Handler as _BaseHandler
-from ..spine.view.server import _Server6, allowed_hosts
 from .files import _read_state_and_labels, anchor_stems, write_annotations
-from .session import MOTION_SD_FLAG, STAT_NAMES, AnnotatorSession
+from .session import MOTION_SD_FLAG, STAT_NAMES, AnnotatorSession, PathData
 from .state import clean_state, polygon_mask
 
 PAGE = Path(__file__).with_name("page.html")
 DEFAULT_PORT = 8791
 
 
-def _round(a, nd: int = 4) -> list:
-    """An array as a list rounded to ``nd`` decimals (NaN stays NaN; the
-    handler sends it as null)."""
+def _round(a: npt.ArrayLike, nd: int = 4) -> list:
+    """Return an array as a list rounded to nd decimals.
+
+    NaN stays NaN; the handler sends it as null.
+
+    Parameters
+    ----------
+    a : array_like
+        The values.
+    nd : int
+        Decimals to round to.
+
+    Returns
+    -------
+    list
+        The rounded values as nested lists.
+    """
     return np.round(np.asarray(a, np.float64), nd).tolist()
 
 
 #: Folders the search for trial tables does not enter.
-SKIP_DIRS = frozenset(
-    {
-        "motion_correction",
-        "source_extraction",
-        "annotations",
-        "cache",
-        "raw_dat",
-        "ref",
-        "__pycache__",
-    }
-)
+SKIP_DIRS = frozenset({
+    "motion_correction",
+    "source_extraction",
+    "annotations",
+    "cache",
+    "raw_dat",
+    "ref",
+    "__pycache__",
+})
 FIND_DEPTH, FIND_LIMIT, FIND_SECONDS = 5, 300, 8.0
 
 
-def session_label(table) -> str:
-    """A short name for a session: the last two folders above its table
-    (``<acquisition>/<output folder>``)."""
+def session_label(table: str | Path) -> str:
+    """Return a short name for a session.
+
+    It is the last two folders above its table
+    (<acquisition>/<output folder>).
+
+    Parameters
+    ----------
+    table : str or Path
+        The session's trial table.
+
+    Returns
+    -------
+    str
+        The folder names joined by /.
+    """
     parts = Path(table).resolve().parent.parts[-2:]
     return "/".join(p for p in parts if p not in ("/", ""))
 
 
 def _table_entry(path: Path, base: Path) -> dict:
-    """A trial table for the page's list: where it is and whether its
-    folder already holds annotations."""
+    """Return a trial table for the page's list.
+
+    The entry says where the table is and whether its
+    folder already holds annotations.
+
+    Parameters
+    ----------
+    path : Path
+        The trial table.
+    base : Path
+        The folder the table is shown relative to, if it is below it.
+
+    Returns
+    -------
+    dict
+        path, name (relative to base where possible) and annotated.
+    """
     try:
         shown = str(path.relative_to(base))
     except ValueError:
@@ -101,13 +141,13 @@ def _table_entry(path: Path, base: Path) -> dict:
     }
 
 
-def browse(directory, find: bool = False) -> dict:  # noqa: C901
-    """What the page's Open dialog lists for a folder.
+def browse(directory: str | Path | None, find: bool = False) -> dict:
+    """List what the page's Open dialog shows for a folder.
 
     Parameters
     ----------
     directory : str or Path
-        The folder (``~`` is expanded; a file gives its folder).
+        The folder (~ is expanded; a file gives its folder).
     find : bool
         Also search the folders below it for trial tables (at most
         :data:`FIND_DEPTH` levels, :data:`FIND_LIMIT` tables and
@@ -117,10 +157,10 @@ def browse(directory, find: bool = False) -> dict:  # noqa: C901
     Returns
     -------
     dict
-        ``dir``, ``parent`` (None at the root), ``dirs`` (subfolder names),
-        ``tables`` (``trial_table*.h5`` in the folder) and, with ``find``,
-        ``found`` and ``truncated``; each table as ``path``, ``name`` and
-        ``annotated``.
+        dir, parent (None at the root), dirs (subfolder names),
+        tables (trial_table*.h5 in the folder) and, with find,
+        found and truncated; each table as path, name and
+        annotated.
 
     Raises
     ------
@@ -157,9 +197,7 @@ def browse(directory, find: bool = False) -> dict:  # noqa: C901
             subdirs[:] = sorted(
                 x
                 for x in subdirs
-                if depth < FIND_DEPTH
-                and x not in SKIP_DIRS
-                and not x.startswith(".")
+                if depth < FIND_DEPTH and x not in SKIP_DIRS and not x.startswith(".")
             )
             for name in sorted(names):
                 if name.startswith("trial_table") and name.endswith(".h5"):
@@ -180,17 +218,26 @@ class AnnotatorStore:
         The registered session.
     annotations : str or Path, optional
         The file to read and write (default
-        ``<savedr>/annotations/annotations.h5``).
+        <savedr>/annotations/annotations.h5).
     label : str
         Session label for the page.
     """
 
-    def __init__(self, session: AnnotatorSession, annotations=None, label=""):
-        """Build every path's data and read an existing file."""
+    def __init__(
+        self,
+        session: AnnotatorSession,
+        annotations: str | Path | None = None,
+        label: str = "",
+    ) -> None:
+        """Build every path's data and read an existing file.
+
+        Raises
+        ------
+        ValueError
+            If no imaging path has a readable alignment file.
+        """
         self.session = session
-        self.file = Path(
-            annotations or session.savedr / "annotations" / "annotations.h5"
-        )
+        self.file = Path(annotations or session.savedr / "annotations" / "annotations.h5")
         self.label = label or session_label(session.table_path)
         anchors = anchor_stems(self.file, session.n_paths)
         self.paths = []
@@ -199,9 +246,7 @@ class AnnotatorStore:
             self.paths.append(session.path(d, anchors[d]))
             p = self.paths[-1]
             if p is None:
-                print(
-                    f"  path {d + 1}: no readable alignment file", flush=True
-                )
+                print(f"  path {d + 1}: no readable alignment file", flush=True)
                 continue
             print(
                 f"  path {d + 1}: {int(p.present.sum())} trials, "
@@ -211,16 +256,24 @@ class AnnotatorStore:
         if not any(p is not None for p in self.paths):
             raise ValueError("no imaging path has a readable alignment file")
         self.had_file = self.file.exists()
-        self.state, self.reserved_labels = _read_state_and_labels(
-            self.file, session
-        )
+        self.state, self.reserved_labels = _read_state_and_labels(self.file, session)
         self.state_revision = 0
         self.saved = ""
         self._lock = threading.Lock()
 
     def meta(self) -> dict:
-        """What the page needs once: the session, its paths' statistics
-        and the current state."""
+        """Return what the page needs once.
+
+        That is the session, its paths' statistics
+        and the current state.
+
+        Returns
+        -------
+        dict
+            The page's metadata: label, table, file, had_file, saved,
+            n_trials, start_min, motion_sd_flag, paths (one entry per
+            path), reserved_labels, state and state_revision.
+        """
         s = self.session
         paths = []
         for d, p in enumerate(self.paths):
@@ -231,30 +284,28 @@ class AnnotatorStore:
                 (p.frame_offset - p.frame_offset[p.anchor])[p.present],
                 axis=0,
             )
-            paths.append(
-                {
-                    "path": d + 1,
-                    "rows": p.shape[0],
-                    "cols": p.shape[1],
-                    "channels": p.n_channels,
-                    "anchor": p.anchor + 1,
-                    "anchor_fn": p.stems[p.anchor],
-                    "edit_bounds": [
-                        *(-p.frame_offset[p.anchor][::-1]).tolist(),
-                        *p.frame_shape[p.anchor][::-1].tolist(),
-                    ],
-                    "present": p.present.astype(int).tolist(),
-                    "failed": p.failed.astype(int).tolist(),
-                    "good": p.good.astype(int).tolist(),
-                    "stems": p.stems,
-                    "stats": {k: _round(p.stats[k]) for k in STAT_NAMES},
-                    "match_thresh": round(float(p.match_thresh), 4),
-                    "scale": _round(p.scale, 5),
-                    "chunks": [[a + 1, b + 1] for a, b in s.chunks(d)],
-                    "max_shift": int(np.abs(origins).max()),
-                    "soma": self.soma(d),
-                }
-            )
+            paths.append({
+                "path": d + 1,
+                "rows": p.shape[0],
+                "cols": p.shape[1],
+                "channels": p.n_channels,
+                "anchor": p.anchor + 1,
+                "anchor_fn": p.stems[p.anchor],
+                "edit_bounds": [
+                    *(-p.frame_offset[p.anchor][::-1]).tolist(),
+                    *p.frame_shape[p.anchor][::-1].tolist(),
+                ],
+                "present": p.present.astype(int).tolist(),
+                "failed": p.failed.astype(int).tolist(),
+                "good": p.good.astype(int).tolist(),
+                "stems": p.stems,
+                "stats": {k: _round(p.stats[k]) for k in STAT_NAMES},
+                "match_thresh": round(float(p.match_thresh), 4),
+                "scale": _round(p.scale, 5),
+                "chunks": [[a + 1, b + 1] for a, b in s.chunks(d)],
+                "max_shift": int(np.abs(origins).max()),
+                "soma": self.soma(d),
+            })
         return {
             "label": self.label,
             "table": str(s.table_path),
@@ -271,7 +322,7 @@ class AnnotatorStore:
         }
 
     def image(self, d: int, kind: str, q: dict) -> np.ndarray:
-        """An image of zero-based path ``d`` at its imaged pixels.
+        """Return an image of zero-based path d at its imaged pixels.
 
         Parameters
         ----------
@@ -279,7 +330,7 @@ class AnnotatorStore:
             Zero-based path.
         kind : {'session', 'range', 'trial'}
             The mean over the path's good trials; the mean over the
-            present trials ``first``..``last``; or trial ``trial``'s mean
+            present trials first..last; or trial trial's mean
             image.
         q : dict
             The request's other parameters (one-based trials).
@@ -288,6 +339,12 @@ class AnnotatorStore:
         -------
         ndarray of float32, (channels, pixels)
             Values at the path's imaged pixels (:meth:`pixels`).
+
+        Raises
+        ------
+        ValueError
+            If the path is not available, the trial does not exist or kind is
+            unknown.
         """
         p = self._available_path(d)
         n = p.n_trials
@@ -307,31 +364,97 @@ class AnnotatorStore:
         raise ValueError(f"unknown image kind {kind!r}")
 
     def coverage(self, d: int) -> np.ndarray:
-        """How many of the session image's trials imaged each pixel of
-        zero-based path ``d``: uint8 per imaged pixel, 255 = every good
+        """Return how many of the session image's trials imaged each pixel.
+
+        The pixels are those of
+        zero-based path d: uint8 per imaged pixel, 255 = every good
         trial. SILo seeds sources only where every valid trial was
-        imaged."""
+        imaged.
+
+        Parameters
+        ----------
+        d : int
+            Zero-based path.
+
+        Returns
+        -------
+        np.ndarray
+            uint8 per imaged pixel, the share of the trials that imaged it (255 = every
+            good trial).
+
+        Raises
+        ------
+        ValueError
+            If the path has no readable alignment file.
+        """  # noqa: DOC502
         p = self._available_path(d)
         sel = p.good if p.good.any() else p.present
         frac = np.isfinite(p.vals[sel]).all(2).mean(0)
         return np.floor(frac * 255).astype(np.uint8)
 
     def pixels(self, d: int) -> np.ndarray:
-        """Flat canvas indices (row-major) of zero-based path ``d``'s
-        imaged pixels, the pixels :meth:`image` gives values for."""
+        """Return flat canvas indices (row-major) of zero-based path d's imaged pixels.
+
+        These are the pixels :meth:`image` gives values for.
+
+        Parameters
+        ----------
+        d : int
+            Zero-based path.
+
+        Returns
+        -------
+        np.ndarray
+            uint32 canvas indices.
+
+        Raises
+        ------
+        ValueError
+            If the path has no readable alignment file.
+        """  # noqa: DOC502
         return self._available_path(d).idx.astype(np.uint32)
 
-    def _available_path(self, d):
-        """Return the requested path or explain why it cannot be viewed."""
+    def _available_path(self, d: int) -> PathData:
+        """Return the requested path or explain why it cannot be viewed.
+
+        Parameters
+        ----------
+        d : int
+            Zero-based path.
+
+        Returns
+        -------
+        PathData
+            The path's data.
+
+        Raises
+        ------
+        ValueError
+            If the path has no readable alignment file.
+        """
         p = self.paths[d]
         if p is None:
             raise ValueError(f"path {d + 1}: no readable alignment file")
         return p
 
     def soma(self, d: int) -> dict:
-        """Each trial's brightness inside the path's soma ROIs, relative
-        to its median over good trials: ``{"ch1": [...], "ch2": [...]}``
-        (empty without a soma)."""
+        """Return each trial's brightness inside the path's soma ROIs.
+
+        The brightness is relative
+        to its median over good trials: {"ch1": [...], "ch2": [...]}
+        (empty without a soma).
+
+        Parameters
+        ----------
+        d : int
+            Zero-based path.
+
+        Returns
+        -------
+        dict
+            {"ch1": [...], "ch2": [...]} per channel and trial, or empty without
+            a soma (or for a path without a readable alignment file).
+        """
         p = self.paths[d]
         if p is None:
             return {}
@@ -348,7 +471,7 @@ class AnnotatorStore:
             v = v / np.where(ref > 0, ref, np.nan)
         return {f"ch{c + 1}": _round(v[:, c]) for c in range(v.shape[1])}
 
-    def set_state(self, obj) -> dict:
+    def set_state(self, obj: dict) -> dict:
         """Take the page's state, write the file and answer what changed.
 
         Parameters
@@ -362,9 +485,7 @@ class AnnotatorStore:
             The cleaned state, its revision, save time and soma brightness.
         """
         s = self.session
-        state = clean_state(
-            obj, s.n_paths, reserved_labels=self.reserved_labels
-        )
+        state = clean_state(obj, s.n_paths, reserved_labels=self.reserved_labels)
         for d, p in enumerate(self.paths):
             if p is None:
                 state["paths"][d] = {"rois": []}
@@ -382,14 +503,30 @@ class AnnotatorStore:
         }
 
     def traces(self, d: int, t: int) -> dict:
-        """Trial ``t``'s motion and online offsets on path ``d`` (both
-        zero-based), rounded."""
+        """Return trial t's motion and online offsets on path d, rounded.
+
+        Both d and t are zero-based.
+
+        Parameters
+        ----------
+        d : int
+            Zero-based path.
+        t : int
+            Zero-based trial.
+
+        Returns
+        -------
+        dict
+            The session's traces of the trial, arrays rounded to 3 decimals as lists.
+
+        Raises
+        ------
+        ValueError
+            If the path has no readable alignment file.
+        """  # noqa: DOC502
         self._available_path(d)
         out = self.session.trial_traces(d, t)
-        return {
-            k: (_round(v, 3) if isinstance(v, np.ndarray) else v)
-            for k, v in out.items()
-        }
+        return {k: (_round(v, 3) if isinstance(v, np.ndarray) else v) for k, v in out.items()}
 
 
 class Hub:
@@ -407,25 +544,44 @@ class Hub:
     """
 
     def __init__(
-        self, store=None, root=None, max_shift=15, workers=8, cache=True
-    ):
+        self,
+        store: AnnotatorStore | None = None,
+        root: str | Path | None = None,
+        max_shift: int = 15,
+        workers: int = 8,
+        cache: bool = True,
+    ) -> None:
         """Keep the session and the settings for the next ones."""
-        self.store: Optional[AnnotatorStore] = store
+        self.store: AnnotatorStore | None = store
         self.root = Path(root).expanduser() if root else None
         self.max_shift, self.workers, self.cache = max_shift, workers, cache
         self._lock = threading.RLock()
         self.session_id = uuid4().hex
 
     def start_dir(self) -> str:
-        """The folder the Open dialog shows first."""
+        """Return the folder the Open dialog shows first.
+
+        Returns
+        -------
+        str
+            The open session's output folder's parent, else the root or the working
+            directory.
+        """
         store = self.store
         if store is not None:
             return str(store.session.table_path.parent.parent)
         return str((self.root or Path.cwd()).resolve())
 
     def meta(self) -> dict:
-        """The open session's :meth:`AnnotatorStore.meta`, or
-        ``{"empty": True}``; with the dialog's start folder."""
+        """Return the open session's :meth:`AnnotatorStore.meta`, or {"empty": True}.
+
+        The dialog's start folder is added.
+
+        Returns
+        -------
+        dict
+            The metadata, with browse (the dialog's start folder) and session_id.
+        """
         with self._lock:
             store = self.store
             out = {"empty": True} if store is None else store.meta()
@@ -434,7 +590,12 @@ class Hub:
             return out
 
     def need(self) -> AnnotatorStore:
-        """The open session.
+        """Return the open session.
+
+        Returns
+        -------
+        AnnotatorStore
+            The open session.
 
         Raises
         ------
@@ -446,14 +607,21 @@ class Hub:
             raise ValueError("no session is open")
         return store
 
-    def open(self, table) -> dict:
-        """Open another session (the one before is dropped; everything it
-        changed is already in its file) and answer its meta.
+    def open(self, table: str | Path | None) -> dict:
+        """Open another session and answer its meta.
+
+        The one before is dropped; everything it
+        changed is already in its file.
 
         Parameters
         ----------
         table : str or Path
-            ``trial_table.h5`` or its folder.
+            trial_table.h5 or its folder.
+
+        Returns
+        -------
+        dict
+            The new session's :meth:`meta`.
 
         Raises
         ------
@@ -486,7 +654,13 @@ class Hub:
         return self.meta()
 
     def close(self) -> dict:
-        """Drop the open session (its file is up to date)."""
+        """Drop the open session (its file is up to date).
+
+        Returns
+        -------
+        dict
+            The empty hub's :meth:`meta`.
+        """
         with self._lock:
             self.store = None
             self.session_id = uuid4().hex
@@ -494,19 +668,28 @@ class Hub:
 
 
 class _Handler(_BaseHandler):
-    """Answers the annotator page (see the module docstring). Requests are
-    checked as ``giant spine view``'s: a trusted ``Host`` only, and writes
-    only as JSON from this server's own page."""
+    """Answer the annotator page (see the module docstring).
+
+    Requests are
+    checked as giant spine view's: a trusted Host only, and writes
+    only as JSON from this server's own page.
+    """
 
     hub: Hub
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         """Route a GET request."""
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
 
-        def go():
-            """Answer it."""
+        def go() -> None:
+            """Answer it.
+
+            Raises
+            ------
+            LookupError
+                If the path is not one of the page's.
+            """
             if self._untrusted_host():
                 self._json({"error": "untrusted Host"}, 403)
                 return
@@ -522,14 +705,10 @@ class _Handler(_BaseHandler):
                     )
                 )
             elif u.path == "/api/image":
-                img = self.hub.need().image(
-                    int(q["path"]) - 1, q.get("kind", "session"), q
-                )
+                img = self.hub.need().image(int(q["path"]) - 1, q.get("kind", "session"), q)
                 body = np.ascontiguousarray(img, np.float32).tobytes()
                 shape = ",".join(str(n) for n in img.shape)
-                self._send(
-                    200, body, "application/octet-stream", {"X-Shape": shape}
-                )
+                self._send(200, body, "application/octet-stream", {"X-Shape": shape})
             elif u.path == "/api/coverage":
                 cov = self.hub.need().coverage(int(q["path"]) - 1)
                 self._send(200, cov.tobytes(), "application/octet-stream")
@@ -537,22 +716,24 @@ class _Handler(_BaseHandler):
                 idx = self.hub.need().pixels(int(q["path"]) - 1)
                 self._send(200, idx.tobytes(), "application/octet-stream")
             elif u.path == "/api/traces":
-                self._json(
-                    self.hub.need().traces(
-                        int(q["path"]) - 1, int(q["trial"]) - 1
-                    )
-                )
+                self._json(self.hub.need().traces(int(q["path"]) - 1, int(q["trial"]) - 1))
             else:
                 raise LookupError(u.path)
 
         self._guard(go)
 
-    def do_POST(self):
+    def do_POST(self) -> None:
         """Save the page's state, or open or close a session."""
         u = urlparse(self.path)
 
-        def go():
-            """Answer it."""
+        def go() -> None:
+            """Answer it.
+
+            Raises
+            ------
+            LookupError
+                If the path is not one of the page's POST paths.
+            """
             if self._untrusted_host():
                 self._json({"error": "untrusted Host"}, 403)
                 return
@@ -571,9 +752,7 @@ class _Handler(_BaseHandler):
                 code = 200
                 if body.get("session_id") != self.hub.session_id:
                     code = 409
-                    result = {
-                        "error": "The session changed. Reload this page."
-                    }
+                    result = {"error": "The session changed. Reload this page."}
                 elif u.path == "/api/open":
                     result = self.hub.open(body.get("table"))
                 elif u.path == "/api/close":
@@ -583,8 +762,7 @@ class _Handler(_BaseHandler):
                     if body.get("state_revision") != store.state_revision:
                         code = 409
                         result = {
-                            "error": "Another tab changed this session. "
-                            "Reload this page.",
+                            "error": "Another tab changed this session. Reload this page.",
                             "state_revision": store.state_revision,
                         }
                     else:
@@ -594,9 +772,15 @@ class _Handler(_BaseHandler):
         self._guard(go)
 
 
-def make_server(hub, host="127.0.0.1", port=DEFAULT_PORT):
-    """An HTTP server (not started), trusting the loopback names and
-    ``host`` (every name when bound to all interfaces).
+def make_server(
+    hub: Hub | AnnotatorStore | None,
+    host: str = "127.0.0.1",
+    port: int = DEFAULT_PORT,
+) -> ThreadingHTTPServer:
+    """Build an HTTP server (not started).
+
+    It trusts the loopback names and
+    host (every name when bound to all interfaces).
 
     Parameters
     ----------
@@ -604,6 +788,11 @@ def make_server(hub, host="127.0.0.1", port=DEFAULT_PORT):
         The sessions to serve: a hub, one session, or none yet.
     host : str
     port : int
+
+    Returns
+    -------
+    ThreadingHTTPServer
+        The server, bound to host and port.
     """
     if not isinstance(hub, Hub):
         hub = Hub(hub)
@@ -614,7 +803,7 @@ def make_server(hub, host="127.0.0.1", port=DEFAULT_PORT):
     return srv
 
 
-def add_arguments(p) -> None:
+def add_arguments(p: argparse.ArgumentParser) -> None:
     """``giant annotate-raster``'s options."""
     p.add_argument(
         "trial_table",
@@ -656,20 +845,34 @@ def add_arguments(p) -> None:
     p.add_argument(
         "--no-cache",
         action="store_true",
-        help="do not keep the aligned mean images in "
-        "<savedr>/annotations/cache",
+        help="do not keep the aligned mean images in <savedr>/annotations/cache",
     )
     p.add_argument("--label", default="", help="session label on the page")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
-    p.add_argument(
-        "--no-browser", action="store_true", help="do not open a browser tab"
-    )
+    p.add_argument("--no-browser", action="store_true", help="do not open a browser tab")
 
 
-def make_hub(args) -> Hub:
-    """The hub for parsed ``giant annotate-raster`` arguments: with the
-    named session open, or empty."""
+def make_hub(args: argparse.Namespace) -> Hub:
+    """Build the hub for parsed giant annotate-raster arguments.
+
+    The named session is open, or the hub is empty.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        The parsed arguments (see :func:`add_arguments`).
+
+    Returns
+    -------
+    Hub
+        The hub with the named session open, or empty without a trial table.
+
+    Raises
+    ------
+    ValueError
+        If --annotations or --moco-dir is given without a trial table.
+    """
     store = None
     if not args.trial_table and (args.annotations or args.moco_dir):
         raise ValueError("--annotations and --moco-dir require a trial table")
@@ -687,13 +890,22 @@ def make_hub(args) -> Hub:
             flush=True,
         )
         store = AnnotatorStore(session, args.annotations, args.label)
-    return Hub(
-        store, args.root, args.max_shift, args.workers, not args.no_cache
-    )
+    return Hub(store, args.root, args.max_shift, args.workers, not args.no_cache)
 
 
-def serve(args) -> int:
-    """Run ``giant annotate-raster`` until interrupted."""
+def serve(args: argparse.Namespace) -> int:
+    """Run giant annotate-raster until interrupted.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        The parsed arguments (see :func:`add_arguments`).
+
+    Returns
+    -------
+    int
+        The exit code, 0.
+    """
     hub = make_hub(args)
     server = make_server(hub, args.host, args.port)
     url = f"http://{_bracket(args.host)}:{server.server_address[1]}/"

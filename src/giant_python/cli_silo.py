@@ -1,36 +1,36 @@
 """``giant silo`` and its staged commands (raster SILo for SLAP2).
 
-``giant silo TABLE`` runs SILo on one machine, streaming as GIAnT-MATLAB's
-``SILo.m`` (or, with ``--prepare-workers`` / ``--trial-workers``, with the
+giant silo TABLE runs SILo on one machine, streaming as GIAnT-MATLAB's
+SILo.m (or, with --prepare-workers / --trial-workers, with the
 prepare and solve stages in several processes of the machine). The stages
 also run on their own, for any subset of their units, so that they can be
 scattered over machines:
 
-* ``giant silo-localize TABLE``: per-trial localization files;
-* ``giant silo-plan TABLE``: one extraction plan per path;
-* ``giant silo-prepare TABLE``: one container per trial-path
-  (``--prepare-workers N``: N trials at once);
-* ``giant silo-dispatch TABLE --machines N``: solver job files;
-* ``giant silo-solve JOB``: one job's results files (needs only the job file
-  and the containers it names; ``--trial-workers M``: M trials at once);
-* ``giant silo-collect TABLE``: the kinetics test, ``experiment_summary.h5``,
-  ``per_trial_summary.h5`` and the trial table's fields, and the spot
+* giant silo-localize TABLE: per-trial localization files;
+* giant silo-plan TABLE: one extraction plan per path;
+* giant silo-prepare TABLE: one container per trial-path
+  (--prepare-workers N: N trials at once);
+* giant silo-dispatch TABLE --machines N: solver job files;
+* giant silo-solve JOB: one job's results files (needs only the job file
+  and the containers it names; --trial-workers M: M trials at once);
+* giant silo-collect TABLE: the kinetics test, experiment_summary.h5,
+  per_trial_summary.h5 and the trial table's fields, and the spot
   annotation (:mod:`~giant_python.pipeline.silo_spots`);
-* ``giant silo-spots TABLE``: the spot annotation of an existing
-  ``experiment_summary.h5`` again (for example one made before it existed).
+* giant silo-spots TABLE: the spot annotation of an existing
+  experiment_summary.h5 again (for example one made before it existed).
 
 Scientific settings are :class:`~giant_python.models.params.SiloParams`
-fields: a few have their own options, any can be set with ``--set
-name=value`` or a JSON file (``--params``).
+fields: a few have their own options, any can be set with --set
+name=value or a JSON file (--params).
 
-The baseline: ``--baseline network`` localizes and extracts with the F0
-network's baselines (``*_BASELINE-80Hz.h5``) from ``--baseline-dir``, or
-predicts the missing ones with ``--f0-ckpt PATH`` (``slap2-f0
-predict-registered``; GPU). It is the default when ``--baseline-dir`` or
-``--f0-ckpt`` is given, the moving median (MATLAB's) otherwise. Staged runs
+The baseline: --baseline network localizes and extracts with the F0
+network's baselines (``*_BASELINE-80Hz.h5``) from --baseline-dir, or
+predicts the missing ones with --f0-ckpt PATH (slap2-f0
+predict-registered; GPU). It is the default when --baseline-dir or
+--f0-ckpt is given, the moving median (MATLAB's) otherwise. Staged runs
 give every stage the same settings: the stages without those options
-(``silo-plan``, ``silo-dispatch``, ``silo-collect``) need ``--baseline
-network`` too, and refuse to run on files made with another baseline.
+(silo-plan, silo-dispatch, silo-collect) need --baseline
+network too, and refuse to run on files made with another baseline.
 """
 
 from __future__ import annotations
@@ -39,9 +39,12 @@ import argparse
 import json
 from dataclasses import fields
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING
 
 from .models.params import SiloExecution, SiloParams
+
+if TYPE_CHECKING:
+    from .pipeline.silo_session import SiloSession
 
 SILO_COMMANDS = (
     "silo",
@@ -55,8 +58,24 @@ SILO_COMMANDS = (
 )
 
 
-def parse_numbers(text: Optional[str]) -> Optional[list]:
-    """One-based numbers ``"1,3-5"`` as a list; None for None."""
+def parse_numbers(text: str | None) -> list | None:
+    """Parse one-based numbers "1,3-5" into a list; None for None.
+
+    Parameters
+    ----------
+    text : str or None
+        Comma-separated numbers and ranges.
+
+    Returns
+    -------
+    list or None
+        The numbers as a list of int, or None if text is None.
+
+    Raises
+    ------
+    ValueError
+        If a range is empty or a number is below 1.
+    """
     if text is None:
         return None
     out = []
@@ -178,8 +197,7 @@ def _add_science(parser: argparse.ArgumentParser) -> None:
         dest="align_patch_px",
         type=int,
         default=None,
-        help="Imaged pixels per patch of the patchwise field (MATLAB "
-        "alignPatchPx; default 1500).",
+        help="Imaged pixels per patch of the patchwise field (MATLAB alignPatchPx; default 1500).",
     )
     g.add_argument(
         "--localization-baseline",
@@ -206,10 +224,8 @@ def _add_science(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_session(parser: argparse.ArgumentParser) -> None:
-    """The trial table and folder overrides."""
-    parser.add_argument(
-        "trial_table", help="trial_table.h5 (or the folder holding it)."
-    )
+    """Add the trial table and folder overrides."""
+    parser.add_argument("trial_table", help="trial_table.h5 (or the folder holding it).")
     g = parser.add_argument_group("folders")
     g.add_argument(
         "--moco-dir",
@@ -238,15 +254,16 @@ def _add_session(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_baseline_files(parser: argparse.ArgumentParser, predict: bool):
-    """The network's baselines: their folder and, if ``predict``, the
-    prediction of missing ones."""
+def _add_baseline_files(parser: argparse.ArgumentParser, predict: bool) -> None:
+    """Add the network's baselines: their folder and the prediction of missing ones.
+
+    The prediction options are added only if predict.
+    """
     g = parser.add_argument_group("the F0 network's baselines")
     g.add_argument(
         "--baseline-dir",
         default=None,
-        help="Folder of the network's *_BASELINE-80Hz.h5 files (default "
-        "<work-dir>/baselines).",
+        help="Folder of the network's *_BASELINE-80Hz.h5 files (default <work-dir>/baselines).",
     )
     if not predict:
         return
@@ -259,8 +276,7 @@ def _add_baseline_files(parser: argparse.ArgumentParser, predict: bool):
     g.add_argument(
         "--f0-device",
         default="cuda",
-        help="Device of the prediction: cuda (default), cpu (many times "
-        "slower), auto.",
+        help="Device of the prediction: cuda (default), cpu (many times slower), auto.",
     )
     g.add_argument(
         "--f0-command",
@@ -285,9 +301,12 @@ def _add_execution(
     prepare: bool = False,
     trials: bool = False,
 ) -> None:
-    """How to run (SiloExecution); ``fits``: the solver's device,
-    precision and batches (a job file brings its own); ``prepare`` and
-    ``trials``: the processes that prepare and that solve whole trials."""
+    """Add how to run (SiloExecution).
+
+    fits: the solver's device,
+    precision and batches (a job file brings its own); prepare and
+    trials: the processes that prepare and that solve whole trials.
+    """
     d = SiloExecution
     g = parser.add_argument_group("execution (results do not depend on it)")
     staged = prepare and trials  # giant silo: either option stages the run
@@ -317,8 +336,7 @@ def _add_execution(
             "process of --solver-threads threads (default 0: one trial at "
             "a time, its subproblems spread over --solver-workers "
             "processes). Much faster on a many-core machine; each process "
-            "holds one trial's container."
-            + (" See --prepare-workers." if staged else ""),
+            "holds one trial's container." + (" See --prepare-workers." if staged else ""),
         )
     g.add_argument(
         "--workers",
@@ -391,12 +409,11 @@ def _add_execution(
     g.add_argument("--verbose", action="store_true", help="Print progress.")
 
 
-def add_silo_commands(subparsers) -> None:
-    """Add ``silo`` and the staged commands to ``giant``'s subparsers."""
+def add_silo_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Add silo and the staged commands to giant's subparsers."""
     run = subparsers.add_parser(
         "silo",
-        help="SILo source extraction of SLAP2 raster recordings on one "
-        "machine (MATLAB's SILo.m).",
+        help="SILo source extraction of SLAP2 raster recordings on one machine (MATLAB's SILo.m).",
     )
     _add_session(run)
     _add_science(run)
@@ -427,18 +444,14 @@ def add_silo_commands(subparsers) -> None:
         help="Leave the trial table's source_extraction fields as they are.",
     )
 
-    loc = subparsers.add_parser(
-        "silo-localize", help="SILo stage: per-trial localization files."
-    )
+    loc = subparsers.add_parser("silo-localize", help="SILo stage: per-trial localization files.")
     _add_session(loc)
     _add_science(loc)
     _add_execution(loc, solver=False)
     _add_units(loc)
     _add_baseline_files(loc, predict=True)
 
-    pl = subparsers.add_parser(
-        "silo-plan", help="SILo stage: one extraction plan per path."
-    )
+    pl = subparsers.add_parser("silo-plan", help="SILo stage: one extraction plan per path.")
     _add_session(pl)
     _add_science(pl)
     _add_execution(pl, solver=False)
@@ -449,18 +462,14 @@ def add_silo_commands(subparsers) -> None:
         help="Seeds file used instead of the plan's seeding (parity runs).",
     )
 
-    prep = subparsers.add_parser(
-        "silo-prepare", help="SILo stage: one container per trial-path."
-    )
+    prep = subparsers.add_parser("silo-prepare", help="SILo stage: one container per trial-path.")
     _add_session(prep)
     _add_science(prep)
     _add_execution(prep, solver=False, prepare=True)
     _add_units(prep)
     _add_baseline_files(prep, predict=False)
 
-    disp = subparsers.add_parser(
-        "silo-dispatch", help="SILo stage: solver job files."
-    )
+    disp = subparsers.add_parser("silo-dispatch", help="SILo stage: solver job files.")
     _add_session(disp)
     _add_science(disp)
     _add_execution(disp, solver=True)
@@ -491,8 +500,7 @@ def add_silo_commands(subparsers) -> None:
 
     col = subparsers.add_parser(
         "silo-collect",
-        help="SILo stage: kinetics test, experiment and per-trial "
-        "summaries, trial table fields.",
+        help="SILo stage: kinetics test, experiment and per-trial summaries, trial table fields.",
     )
     _add_session(col)
     _add_science(col)
@@ -520,10 +528,8 @@ def add_silo_commands(subparsers) -> None:
 
 
 def _add_units(parser: argparse.ArgumentParser) -> None:
-    """Selection of trial-paths."""
-    parser.add_argument(
-        "--paths", default=None, help="Paths, e.g. 1,2 (default: all)."
-    )
+    """Add the selection of trial-paths."""
+    parser.add_argument("--paths", default=None, help="Paths, e.g. 1,2 (default: all).")
     parser.add_argument(
         "--trials",
         default=None,
@@ -531,8 +537,19 @@ def _add_units(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _value(text: str):
-    """A ``--set`` value: JSON if it parses, else the text."""
+def _value(text: str) -> object:
+    """Parse a --set value: JSON if it parses, else the text.
+
+    Parameters
+    ----------
+    text : str
+        The value as given.
+
+    Returns
+    -------
+    object
+        The parsed JSON value if text parses as JSON, else text.
+    """
     try:
         return json.loads(text)
     except ValueError:
@@ -540,7 +557,20 @@ def _value(text: str):
 
 
 def _f0_image_options(args: argparse.Namespace, values: dict) -> None:
-    """``--f0-im-trim-s`` and ``--no-f0-images`` into ``values``."""
+    """Put --f0-im-trim-s and --no-f0-images into values.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command line.
+    values : dict
+        SiloParams fields, updated in place.
+
+    Raises
+    ------
+    ValueError
+        If both --f0-im-trim-s and --no-f0-images are given.
+    """
     trim = getattr(args, "f0_im_trim_s", None)
     if getattr(args, "no_f0_images", False):
         if trim is not None:
@@ -551,12 +581,26 @@ def _f0_image_options(args: argparse.Namespace, values: dict) -> None:
 
 
 def params_from_args(args: argparse.Namespace) -> SiloParams:
-    """SiloParams from ``--params``, ``--set`` and the explicit options."""
+    """Build SiloParams from --params, --set and the explicit options.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command line.
+
+    Returns
+    -------
+    SiloParams
+        The scientific settings of the run.
+
+    Raises
+    ------
+    ValueError
+        If a --set item lacks =, or a field name is not a SiloParams field.
+    """
     values: dict = {}
     if getattr(args, "params", None):
-        values.update(
-            json.loads(Path(args.params).read_text(encoding="utf-8"))
-        )
+        values.update(json.loads(Path(args.params).read_text(encoding="utf-8")))
     for item in getattr(args, "set", []) or []:
         if "=" not in item:
             raise ValueError(f"--set needs NAME=VALUE, not {item!r}")
@@ -593,7 +637,18 @@ def params_from_args(args: argparse.Namespace) -> SiloParams:
 
 
 def execution_from_args(args: argparse.Namespace) -> SiloExecution:
-    """SiloExecution from the execution options."""
+    """Build SiloExecution from the execution options.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command line.
+
+    Returns
+    -------
+    SiloExecution
+        How to run the command.
+    """
     values = {"workers": args.workers, "overwrite": args.overwrite}
     values["verbose"] = args.verbose
     values["loader_device"] = args.loader_device
@@ -617,16 +672,24 @@ def execution_from_args(args: argparse.Namespace) -> SiloExecution:
     return SiloExecution(**values)
 
 
-def _session(args: argparse.Namespace):
-    """The session of the command's trial table and folders (dispatch and
-    collect need neither registered movies nor raw data)."""
+def _session(args: argparse.Namespace) -> SiloSession:
+    """Open the session of the command's trial table and folders.
+
+    Dispatch and collect need neither registered movies nor raw data.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command line.
+
+    Returns
+    -------
+    SiloSession
+        The opened session.
+    """
     from .pipeline.silo_session import SiloSession
 
-    inputs = (
-        "collect"
-        if args.command in ("silo-dispatch", "silo-collect", "silo-spots")
-        else "all"
-    )
+    inputs = "collect" if args.command in ("silo-dispatch", "silo-collect", "silo-spots") else "all"
     return SiloSession.open(
         args.trial_table,
         args.moco_dir,
@@ -638,8 +701,21 @@ def _session(args: argparse.Namespace):
     )
 
 
-def _selected_units(session, args) -> Optional[list]:
-    """Zero-based ``(path, trial)`` pairs of ``--paths`` and ``--trials``."""
+def _selected_units(session: SiloSession, args: argparse.Namespace) -> list | None:
+    """Return zero-based (path, trial) pairs of --paths and --trials.
+
+    Parameters
+    ----------
+    session : SiloSession
+        The session (its path and trial counts apply to an omitted option).
+    args : argparse.Namespace
+        Parsed command line.
+
+    Returns
+    -------
+    list or None
+        The (path, trial) pairs, or None if neither option is given.
+    """
     paths = parse_numbers(args.paths)
     trials = parse_numbers(args.trials)
     if paths is None and trials is None:
@@ -649,20 +725,29 @@ def _selected_units(session, args) -> Optional[list]:
     return [(d - 1, t - 1) for d in paths for t in trials]
 
 
-def _print(record) -> None:
+def _print(record: object) -> None:
     """Print a stage's report as JSON."""
     print(json.dumps(record, indent=1, default=str))
 
 
-def run_silo_command(args: argparse.Namespace) -> int:  # noqa: C901
-    """Run one of the SILo commands; returns the exit code."""
+def run_silo_command(args: argparse.Namespace) -> int:
+    """Run one of the SILo commands.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command line.
+
+    Returns
+    -------
+    int
+        The exit code (0).
+    """
     from .pipeline import silo, silo_collect, silo_solve
 
     ex = execution_from_args(args)
     if args.command == "silo-solve":
-        _print(
-            silo_solve.solve_job(args.job, args.containers, args.results, ex)
-        )
+        _print(silo_solve.solve_job(args.job, args.containers, args.results, ex))
         return 0
     params = params_from_args(args)
     if args.command == "silo":

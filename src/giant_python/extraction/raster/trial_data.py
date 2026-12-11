@@ -1,27 +1,27 @@
 """A SLAP2 trial's raw data at the selected pixels, at the extraction rate.
 
-Port of the SLAP2 branch of ``loadTrial`` in GIAnT-MATLAB's
-``processAllTrials_Async.m`` and of its helpers ``slap2FramesAt``,
-``rawFramesAt``, ``compensationPad``, ``onlineCompensation`` and
-``blockCompensation``, with the ``'Pixels'`` mode of ``slap2FrameSums``:
+Port of the SLAP2 branch of loadTrial in GIAnT-MATLAB's
+processAllTrials_Async.m and of its helpers slap2FramesAt,
+rawFramesAt, compensationPad, onlineCompensation and
+blockCompensation, with the 'Pixels' mode of slap2FrameSums:
 
-* frames are formed from the raw file at ``analyze_hz`` (200 Hz), with
+* frames are formed from the raw file at analyze_hz (200 Hz), with
   getImages' exponential kernel but without invalid samples, only at the
   raster pixels that the wanted points' bilinear neighbours fall on;
 * each wanted point of the consensus frame is read at its position in the
   trial's registered frame (the across-trial warp) plus the within-trial
   motion, which is the registration's motion interpolated to the frames;
-* with registration's ``compensateOnline``, frames are formed with the
+* with registration's compensateOnline, frames are formed with the
   online motion correction undone, block by block;
 * besides the data and its variance multiplier at the selected pixels, the
   loader returns the global trace (labeled pixels) and the user-ROI traces
-  (plain and denoised by a rank-3 SVD, ``nansvd.m``).
+  (plain and denoised by a rank-3 SVD, nansvd.m).
 
-Conventions: images are ``(rows, cols)`` in MATLAB's orientation; lines are
+Conventions: images are (rows, cols) in MATLAB's orientation; lines are
 one-based, as in MATLAB and :mod:`giant_python.registration`; pixel and
 frame indices are zero-based. Selected pixels are listed in MATLAB's
-column-major order of the map (``find(selPix)``). The warp takes and returns
-zero-based ``(row, col)`` coordinates.
+column-major order of the map (find(selPix)). The warp takes and returns
+zero-based (row, col) coordinates.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ import os
 import threading
 import time
 import warnings
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -38,6 +39,7 @@ from typing import Callable, Optional, Sequence, Union
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 import torch
 from scipy.interpolate import PchipInterpolator
 
@@ -54,7 +56,7 @@ from ...registration.outputs import matlab_round
 from .localization import matlab_prctile
 
 SVD_COMPONENTS = 3
-"""Rank of the user-ROI denoising (``nansvd(D, 3, 10, nanThresh)``)."""
+"""Rank of the user-ROI denoising (nansvd(D, 3, 10, nanThresh))."""
 
 SVD_ITERATIONS = 10
 """Most gap-filling iterations of the user-ROI denoising."""
@@ -67,9 +69,9 @@ class TrialLoadParams:
     Attributes
     ----------
     analyze_hz : float
-        Frame rate of the extraction (``analyzeHz``).
+        Frame rate of the extraction (analyzeHz).
     activity_channel : int
-        One-based channel of the activity signal (``activityChannel``); it
+        One-based channel of the activity signal (activityChannel); it
         becomes channel 0 of the data.
     photon_scale : float or None
         Raw counts per unit of the data (``photonScale``; 25 for SLAP2).
@@ -77,17 +79,17 @@ class TrialLoadParams:
         ``g2 = E[A^2] / E[A]`` on the activity channel.
     baseline_window_s : float
         Window of the moving mean that fills missing samples
-        (``baselineWindow_Glu_s``; ``baselineWindow_samps`` frames).
+        (baselineWindow_Glu_s; baselineWindow_samps frames).
     nan_thresh : float
         Largest share of missing samples of a pixel or frame used in the
-        user-ROI denoising (``nanThresh``).
+        user-ROI denoising (nanThresh).
     block_frames : int
-        Frames formed around one online offset (MATLAB's ``blocksize``).
+        Frames formed around one online offset (MATLAB's blocksize).
     variance_mode : {'freshness', 'kernel'}
-        Per-sample variance multiplier ``finv``: MATLAB's reciprocal summed
-        weights ``1 / sum(c * F1)`` (``'freshness'``), or the
+        Per-sample variance multiplier finv: MATLAB's reciprocal summed
+        weights 1 / sum(c * F1) ('freshness'), or the
         pooling-conserved exponential-kernel variance factor
-        ``kappa_dt * sum(c * F2) / sum(c * F1)^2`` (``'kernel'``).
+        kappa_dt * sum(c * F2) / sum(c * F1)^2 ('kernel').
     """
 
     analyze_hz: float = 200.0
@@ -99,11 +101,16 @@ class TrialLoadParams:
     variance_mode: str = "freshness"
 
     def __post_init__(self) -> None:
-        """Validate ``variance_mode`` and ``photon_scale``."""
+        """Validate variance_mode and photon_scale.
+
+        Raises
+        ------
+        ValueError
+            If variance_mode is not 'freshness' or 'kernel'.
+        """
         if self.variance_mode not in ("freshness", "kernel"):
             raise ValueError(
-                "variance_mode must be 'freshness' or 'kernel', not "
-                f"{self.variance_mode!r}"
+                f"variance_mode must be 'freshness' or 'kernel', not {self.variance_mode!r}"
             )
         if self.photon_scale is not None:
             if isinstance(self.photon_scale, bool):
@@ -126,10 +133,21 @@ class TrialLoadParams:
     def ordered_channels(self, num_channels: int) -> list:
         """Zero-based file channels in analysis order (activity first).
 
+        Parameters
+        ----------
+        num_channels : int
+            The recording's number of channels.
+
+        Returns
+        -------
+        list of int
+            The zero-based channels: the activity channel, those after it,
+            then those before it.
+
         Raises
         ------
         ValueError
-            If ``activity_channel`` is not an integer, or not one of the
+            If activity_channel is not an integer, or not one of the
             recording's 1-based channels.
         """
         a = self.activity_channel
@@ -138,8 +156,7 @@ class TrialLoadParams:
         a = int(a)
         if not 1 <= a <= num_channels:
             raise ValueError(
-                f"activity_channel {a} is not one of the {num_channels} "
-                "channels (1-based)"
+                f"activity_channel {a} is not one of the {num_channels} channels (1-based)"
             )
         return list(range(a - 1, num_channels)) + list(range(a - 1))
 
@@ -148,17 +165,29 @@ class TrialLoadParams:
 class RigidShift:
     """An across-trial shift: the default warp of a trial.
 
-    Maps the consensus position ``(row, col)`` to ``(row + row_shift,
-    col + col_shift)`` of the trial's registered frame (SILo's
-    ``motOutput``). The loader adds a shift to the frames' motion, as MATLAB
+    Maps the consensus position (row, col) to (row + row_shift,
+    col + col_shift) of the trial's registered frame (SILo's
+    motOutput). The loader adds a shift to the frames' motion, as MATLAB
     does; any other callable is evaluated at every wanted pixel.
     """
 
     row: float = 0.0
     col: float = 0.0
 
-    def __call__(self, rows, cols):
-        """Trial-frame position of consensus points."""
+    def __call__(self, rows: npt.ArrayLike, cols: npt.ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+        """Return the trial-frame position of consensus points.
+
+        Parameters
+        ----------
+        rows, cols : array-like
+            Zero-based consensus rows and columns of the points.
+
+        Returns
+        -------
+        tuple of np.ndarray
+            The points' zero-based rows and columns in the trial's
+            registered frame.
+        """
         return np.asarray(rows) + self.row, np.asarray(cols) + self.col
 
 
@@ -171,23 +200,29 @@ class OnlineCompensation:
     offsets : LineOffsets
         Online offsets of the recording's lines.
     ref_offset : ndarray
-        Header offset ``[x, y]`` whose lines stay in place.
+        Header offset [x, y] whose lines stay in place.
     mapping : ndarray
-        ``2 x 2`` matrix taking an offset difference ``[dx; dy]`` to the
-        ``[row; col]`` displacement of the samples.
+        2 x 2 matrix taking an offset difference [dx; dy] to the
+        [row; col] displacement of the samples.
     """
 
     offsets: LineOffsets
     ref_offset: np.ndarray
     mapping: np.ndarray
 
-    def displacement(self, lines):
-        """Integer ``(rows, cols)`` displacement of the samples of lines.
+    def displacement(self, lines: npt.ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+        """Integer (rows, cols) displacement of the samples of lines.
 
         Parameters
         ----------
         lines : ndarray of int
             One-based lines (any shape; clipped to the recording).
+
+        Returns
+        -------
+        tuple of np.ndarray
+            The row and column displacement of each line's samples, in
+            pixels, with the shape of lines.
 
         Raises
         ------
@@ -212,7 +247,7 @@ class TrialAlignment:
     Attributes
     ----------
     ds_frames : ndarray
-        One-based line of each registered frame (``DSframes``).
+        One-based line of each registered frame (DSframes).
     motion_r, motion_c : ndarray
         Row and column motion of each registered frame.
     align_hz : float
@@ -220,13 +255,13 @@ class TrialAlignment:
     view_r, view_c : ndarray
         Row and column of the trimmed raster image (one-based, before
         motion) that each row and column of the registered frame reads
-        (``slap2.viewR(:, 1)``, ``slap2.viewC(1, :)``).
+        (slap2.viewR(:, 1), slap2.viewC(1, :)).
     trim_rows, trim_cols : ndarray of int
         One-based DMD rows and columns of the trimmed raster image.
     compensation : dict or None
-        The ``slap2/onlineCompensation`` record when registration undid the
-        online motion correction (``refOffset``, ``frameRefX``,
-        ``frameRefY``, ``mapping``, ``yLead``).
+        The slap2/onlineCompensation record when registration undid the
+        online motion correction (refOffset, frameRefX,
+        frameRefY, mapping, yLead).
     """
 
     ds_frames: np.ndarray
@@ -237,7 +272,7 @@ class TrialAlignment:
     view_c: np.ndarray
     trim_rows: np.ndarray
     trim_cols: np.ndarray
-    compensation: Optional[dict] = None
+    compensation: dict | None = None
 
     @property
     def view_shape(self) -> tuple:
@@ -246,13 +281,40 @@ class TrialAlignment:
 
 
 def _matlab_2d(ds: h5py.Dataset, row_major: bool) -> np.ndarray:
-    """A 2-D dataset in MATLAB's orientation."""
+    """Return a 2-D dataset in MATLAB's orientation.
+
+    Parameters
+    ----------
+    ds : h5py.Dataset
+        The dataset.
+    row_major : bool
+        Whether the file stores arrays in row-major order (so no transpose).
+
+    Returns
+    -------
+    np.ndarray
+        The dataset as float64, transposed unless row_major.
+    """
     a = np.asarray(ds[()], dtype=np.float64)
     return a if row_major else a.T
 
 
-def _compensation_record(grp, row_major: bool) -> Optional[dict]:
-    """The enabled ``onlineCompensation`` record of an alignment file."""
+def _compensation_record(grp: h5py.Group, row_major: bool) -> dict | None:
+    """Return the enabled onlineCompensation record of an alignment file.
+
+    Parameters
+    ----------
+    grp : h5py.Group
+        The file's slap2 group.
+    row_major : bool
+        Whether the file stores arrays in row-major order.
+
+    Returns
+    -------
+    dict or None
+        refOffset, frameRefX, frameRefY, mapping and
+        yLead; None if the record is missing or not enabled.
+    """
     if "onlineCompensation" not in grp:
         return None
     oc = grp["onlineCompensation"]
@@ -267,13 +329,13 @@ def _compensation_record(grp, row_major: bool) -> Optional[dict]:
     }
 
 
-def read_alignment(path) -> TrialAlignment:
+def read_alignment(path: str | Path) -> TrialAlignment:
     """Read the loader's part of a trial's alignment file.
 
     Parameters
     ----------
     path : str or Path
-        ``<trial>_ALIGNMENTDATA.h5`` of MultiRoiRegistration (MATLAB or
+        <trial>_ALIGNMENTDATA.h5 of MultiRoiRegistration (MATLAB or
         :mod:`giant_python.registration`). The per-frame variance factor is
         not read.
 
@@ -300,12 +362,12 @@ def read_alignment(path) -> TrialAlignment:
 def online_compensation(
     alignment: TrialAlignment,
     layout: RasterLayout,
-    line_range,
+    line_range: tuple[float, float],
     kernel_lines: int,
-):
-    """The compensation registration used and the motion to interpolate.
+) -> tuple[OnlineCompensation | None, np.ndarray, np.ndarray]:
+    """Return the compensation registration used and the motion to interpolate.
 
-    Port of ``onlineCompensation``. If registration undid the online motion
+    Port of onlineCompensation. If registration undid the online motion
     correction, each registered frame's motion is relative to the DMD
     coordinates of its own offset; adding that offset (mapped to rows and
     columns, relative to the reference) gives the continuous tissue motion,
@@ -337,9 +399,7 @@ def online_compensation(
         return None, motion_r, motion_c
     margin = 2 * max(3 * kernel_lines, layout.lines_per_cycle) + 8
     lead = tuple(int(v) for v in oc["yLead"])
-    offsets = line_offsets(
-        layout, (line_range[0] - margin, line_range[1] + margin), lead
-    )
+    offsets = line_offsets(layout, (line_range[0] - margin, line_range[1] + margin), lead)
     mapping = np.asarray(oc["mapping"], np.float64)
     ref = np.asarray(oc["refOffset"], np.float64)
     d = mapping @ (np.stack([oc["frameRefX"], oc["frameRefY"]]) - ref[:, None])
@@ -347,11 +407,13 @@ def online_compensation(
     return comp, motion_r + d[0], motion_c + d[1]
 
 
-def block_compensation(comp: Optional[OnlineCompensation], lines):
+def block_compensation(
+    comp: OnlineCompensation | None, lines: npt.ArrayLike
+) -> tuple[OnlineCompensation | None, tuple[float, float]]:
     """Compensation of a block of frames, around the block's median offset.
 
-    Port of ``blockCompensation``: forming a block around its own typical
-    offset keeps the motion to apply, ``motion - shift``, as small as
+    Port of blockCompensation: forming a block around its own typical
+    offset keeps the motion to apply, motion - shift, as small as
     without compensation.
 
     Parameters
@@ -364,29 +426,43 @@ def block_compensation(comp: Optional[OnlineCompensation], lines):
     Returns
     -------
     comp_block : OnlineCompensation or None
-        ``comp`` with the block's reference offset.
+        comp with the block's reference offset.
     shift : (float, float)
-        ``(rows, cols)`` of the block's frame relative to the trial's
-        reference frame; ``(0, 0)`` without compensation.
+        (rows, cols) of the block's frame relative to the trial's
+        reference frame; (0, 0) without compensation.
     """
     if comp is None:
         return None, (0.0, 0.0)
     idx = np.asarray(lines, dtype=np.int64) - 1
-    ref = matlab_round(
-        [np.median(comp.offsets.x[idx]), np.median(comp.offsets.y_eff[idx])]
-    )
+    ref = matlab_round([np.median(comp.offsets.x[idx]), np.median(comp.offsets.y_eff[idx])])
     shift = comp.mapping @ (ref - comp.ref_offset)
     return replace(comp, ref_offset=ref), (float(shift[0]), float(shift[1]))
 
 
 def compensation_pad(
-    comp: Optional[OnlineCompensation], layout: RasterLayout, times, dt: int
+    comp: OnlineCompensation | None, layout: RasterLayout, times: npt.ArrayLike, dt: int
 ) -> int:
     """Largest shift that compensation applies to the lines of some frames.
 
-    Port of ``compensationPad``: samples of lines on another offset than
+    Port of compensationPad: samples of lines on another offset than
     the reference move by up to this many pixels, possibly past the trimmed
     raster. 0 without compensation.
+
+    Parameters
+    ----------
+    comp : OnlineCompensation or None
+        The trial's compensation.
+    layout : RasterLayout
+        The recording's layout.
+    times : array-like of int
+        One-based line times of the frames.
+    dt : int
+        Kernel time constant in lines.
+
+    Returns
+    -------
+    int
+        The largest shift in pixels.
     """
     if comp is None:
         return 0
@@ -403,8 +479,8 @@ def compensation_pad(
 class RasterPixelFrames:
     """getImages' frames of a block of times at chosen raster pixels.
 
-    Port of ``rawFramesAt`` (``slap2FrameSums`` with ``Boundary =
-    'exclusive'``, ``MaskInvalid = true`` and ``Pixels``): only the raster
+    Port of rawFramesAt (slap2FrameSums with Boundary =
+    'exclusive', MaskInvalid = true and Pixels): only the raster
     slots that can land on the wanted pixels are read and summed. Unlike
     getImages, invalid samples are left out, so a frame's value is the mean
     of each channel's valid samples.
@@ -424,7 +500,7 @@ class RasterPixelFrames:
     channels : sequence of int
         Zero-based file channels, in the order of the output.
     comp : OnlineCompensation, optional
-        Undo the online motion correction around ``comp.ref_offset``.
+        Undo the online motion correction around comp.ref_offset.
     device : str or torch.device
         Where sums are formed.
     band : int
@@ -435,13 +511,13 @@ class RasterPixelFrames:
         self,
         layout: RasterLayout,
         ids: np.ndarray,
-        times,
+        times: npt.ArrayLike,
         dt: int,
         channels: Sequence[int],
-        comp: Optional[OnlineCompensation] = None,
-        device="cpu",
+        comp: OnlineCompensation | None = None,
+        device: str | torch.device = "cpu",
         band: int = 16,
-    ):
+    ) -> None:
         """Read the samples of the slots that land on the wanted pixels."""
         times = np.asarray(times, dtype=np.int64)
         self.dt = int(dt)
@@ -473,19 +549,55 @@ class RasterPixelFrames:
         c0, c1 = (lo - 1) // p, (hi - 1) // p + 1
         # samples behind the DMD curtain get no weight, as in registration
         samples = read_raster_samples(sub, (c0, c1), mask_unlit=True)
-        self.former = PixelFormer(
-            sub, samples, c0, 1, device, exclusive=True, band=band
-        )
+        self.former = PixelFormer(sub, samples, c0, 1, device, exclusive=True, band=band)
 
-    def _landing(self, rows, cols, dr: int, dc: int) -> np.ndarray:
-        """Index into ``ids`` of pixels moved by ``(dr, dc)``; -1 if none."""
+    def _landing(self, rows: np.ndarray, cols: np.ndarray, dr: int, dc: int) -> np.ndarray:
+        """Index into ids of pixels moved by (dr, dc); -1 if none.
+
+        Parameters
+        ----------
+        rows, cols : ndarray of int
+            Zero-based raster rows and columns of the pixels.
+        dr, dc : int
+            Row and column shift.
+
+        Returns
+        -------
+        np.ndarray
+            For each pixel, the index into ids of the pixel it lands on
+            after the shift; -1 where it lands on none.
+        """
         n_rows, n_cols = self._shape
         r, c = rows + dr, cols + dc
         inside = (r >= 0) & (r < n_rows) & (c >= 0) & (c < n_cols)
         return self._lut[np.where(inside, r * n_cols + c + 1, 0)]
 
-    def _accum_shifted_w2(self, times, size, dev):
-        """Accumulate shifted ``num``, ``den``, and ``den2`` across groups."""
+    def _accum_shifted_w2(
+        self, times: np.ndarray, size: tuple[int, int, int], dev: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Accumulate shifted num, den, and den2 across groups.
+
+        Parameters
+        ----------
+        times : ndarray of int
+            One-based line times of the frames.
+        size : tuple of int
+            (channels, n_ids + 1, frames), the shape of the values.
+        dev : torch.device
+            Where the sums are formed.
+
+        Returns
+        -------
+        values : torch.Tensor of float64
+            (channels, n_ids + 1, frames) mean of each channel's valid
+            samples (NaN in the last row).
+        weight : torch.Tensor of float64
+            (n_ids + 1, frames) summed kernel weight of the first
+            channel's valid samples (NaN in the last row).
+        den2 : torch.Tensor of float64
+            (n_ids + 1, frames) summed squared weights (NaN in the last
+            row).
+        """
         num = torch.zeros(size, dtype=torch.float64, device=dev)
         den = torch.zeros_like(num)
         den2 = torch.zeros(size[1:], dtype=torch.float64, device=dev)
@@ -519,7 +631,7 @@ class RasterPixelFrames:
         den2[self.n_ids] = float("nan")
         return values, weight, den2
 
-    def frames(self, times, return_w2: bool = False):
+    def frames(self, times: npt.ArrayLike, return_w2: bool = False) -> tuple[torch.Tensor, ...]:
         """Frame values and weights at the wanted pixels.
 
         Parameters
@@ -527,16 +639,16 @@ class RasterPixelFrames:
         times : array_like of int
             One-based line times, among those given at construction.
         return_w2 : bool
-            Also return summed squared weights ``weight2`` ``(n_ids + 1,
-            frames)``.
+            Also return summed squared weights weight2 (n_ids + 1,
+            frames).
 
         Returns
         -------
         values : torch.Tensor of float64
-            ``(channels, n_ids + 1, frames)``: the mean of each channel's
+            (channels, n_ids + 1, frames): the mean of each channel's
             valid samples, NaN where a frame has none.
         weight : torch.Tensor of float64
-            ``(n_ids + 1, frames)``: the summed kernel weight of the first
+            (n_ids + 1, frames): the summed kernel weight of the first
             channel's valid samples (0 where there are none).
 
         The last row of both is NaN: it stands for a pixel outside the
@@ -548,15 +660,11 @@ class RasterPixelFrames:
         size = (len(self.channels), self.n_ids + 1, times.size)
         if self.comp is None:
             # one group: each sampled pixel's sums go to its own row
-            (got,) = f.pixel_sums(
-                times, self.dt, self.channels, None, return_w2
-            )
+            (got,) = f.pixel_sums(times, self.dt, self.channels, None, return_w2)
             s_num, s_den = got[2], got[3]
             rows = torch.from_numpy(self._landing(f.rows, f.cols, 0, 0))
             rows = rows.to(dev)
-            values = torch.full(
-                size, float("nan"), dtype=torch.float64, device=dev
-            )
+            values = torch.full(size, float("nan"), dtype=torch.float64, device=dev)
             weight = torch.zeros(size[1:], dtype=torch.float64, device=dev)
             values.index_copy_(1, rows, s_num.div_(s_den))
             weight.index_copy_(0, rows, s_den[0])
@@ -596,20 +704,47 @@ class RasterPixelFrames:
         return values, weight
 
 
-def _kernel_scale(
-    dt: int, lines_per_cycle: int, exclusive: bool = True
-) -> float:
-    """Dense-line ``sum(w) / sum(w^2)`` scaling ``F2 / D^2`` to ``1 / D``."""
+def _kernel_scale(dt: int, lines_per_cycle: int, exclusive: bool = True) -> float:
+    """Dense-line sum(w) / sum(w^2) scaling F2 / D^2 to 1 / D.
+
+    Parameters
+    ----------
+    dt : int
+        Kernel time constant in lines.
+    lines_per_cycle : int
+        Lines per scan cycle of the recording.
+    exclusive : bool
+        Whether the kernel's reach is one line shorter (exclusive boundary).
+
+    Returns
+    -------
+    float
+        sum(w) / sum(w^2) of the dense-line kernel weights w.
+    """
     reach = max(3 * int(dt), int(lines_per_cycle)) - (1 if exclusive else 0)
     u = np.arange(-reach, reach + 1, dtype=np.float64)
     w = np.exp(-np.abs(u) / float(dt))
     return float(w.sum() / (w * w).sum())
 
 
-def _freshness_scale(
-    dt: int, lines_per_cycle: int, exclusive: bool = True
-) -> float:
-    """Cycle-mean ``1 / mean(F2 / F1)`` scaling ``1 / D`` to ``F2 / D^2``."""
+def _freshness_scale(dt: int, lines_per_cycle: int, exclusive: bool = True) -> float:
+    """Cycle-mean 1 / mean(F2 / F1) scaling 1 / D to F2 / D^2.
+
+    Parameters
+    ----------
+    dt : int
+        Kernel time constant in lines.
+    lines_per_cycle : int
+        Lines per scan cycle of the recording.
+    exclusive : bool
+        Whether the kernel's reach is one line shorter (exclusive boundary).
+
+    Returns
+    -------
+    float
+        1 / mean(F2 / F1) over the positions in a cycle where F1 is
+        positive; 1 where there is none.
+    """
     p = max(int(lines_per_cycle), 1)
     reach = max(3 * int(dt), p) - (1 if exclusive else 0)
     m_max = reach // p + 1
@@ -624,25 +759,29 @@ def _freshness_scale(
 
 
 def _weighted_sum(
-    values, weight, neighbours, weight2=None, kernel_scale: float = 1.0
-):
+    values: torch.Tensor,
+    weight: torch.Tensor,
+    neighbours: Iterable[tuple[torch.Tensor, torch.Tensor]],
+    weight2: torch.Tensor | None = None,
+    kernel_scale: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Weighted bilinear sums of frames at points.
 
-    ``values`` is ``(channels, pixels, frames)`` and ``weight`` ``(pixels,
-    frames)``. ``neighbours`` yields, for each of the four neighbours, the
-    row of ``values`` and ``weight`` that holds it for every point and
-    frame, ``(points, frames)``, and its bilinear coefficient (broadcast to
+    values is (channels, pixels, frames) and weight (pixels,
+    frames). neighbours yields, for each of the four neighbours, the
+    row of values and weight that holds it for every point and
+    frame, (points, frames), and its bilinear coefficient (broadcast to
     that shape). The coefficient times the neighbour's weight is its share;
-    the result is NaN where a neighbour is. When ``weight2`` is given,
-    ``fq`` is ``kernel_scale * sum(c * weight2) / sum(c * weight)^2``
+    the result is NaN where a neighbour is. When weight2 is given,
+    fq is kernel_scale * sum(c * weight2) / sum(c * weight)^2
     (pooling-conserved temporal kernel variance).
 
     Returns
     -------
     y : torch.Tensor
-        ``(channels, points, frames)`` values.
+        (channels, points, frames) values.
     fq : torch.Tensor
-        ``(points, frames)`` variance multiplier: the reciprocal of the
+        (points, frames) variance multiplier: the reciprocal of the
         summed shares, or the kernel-weighted factor (NaN where undefined).
     """
     n_f = values.shape[2]
@@ -679,33 +818,33 @@ def _weighted_sum(
 
 
 def _interpolate(
-    values,
-    weight,
-    tpos,
-    shape,
-    r_d,
-    c_d,
-    m_r,
-    m_c,
-    weight2=None,
+    values: torch.Tensor,
+    weight: torch.Tensor,
+    tpos: torch.Tensor,
+    shape: tuple[int, int],
+    r_d: torch.Tensor,
+    c_d: torch.Tensor,
+    m_r: torch.Tensor,
+    m_c: torch.Tensor,
+    weight2: torch.Tensor | None = None,
     kernel_scale: float = 1.0,
-):
-    """Bilinear interpolation of frames at moving points (``interpFrames``).
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bilinear interpolation of frames at moving points (interpFrames).
 
-    Point ``q`` is read in frame ``f`` at row ``r_d[q] + m_r[f]`` and column
-    ``c_d[q] + m_c[f]`` (one-based) of the trimmed image of ``shape``. Each
+    Point q is read in frame f at row r_d[q] + m_r[f] and column
+    c_d[q] + m_c[f] (one-based) of the trimmed image of shape. Each
     of the four neighbours is weighted by its bilinear coefficient times its
     weight; a neighbour outside the image, or without valid samples, makes
-    the result NaN. ``tpos`` maps the one-based row-major pixel index (0:
-    outside) to the row of ``values`` (channels, pixels, frames) and
-    ``weight`` (pixels, frames).
+    the result NaN. tpos maps the one-based row-major pixel index (0:
+    outside) to the row of values (channels, pixels, frames) and
+    weight (pixels, frames).
 
     Returns
     -------
     y : torch.Tensor
-        ``(channels, points, frames)`` values.
+        (channels, points, frames) values.
     fq : torch.Tensor
-        ``(points, frames)`` variance multiplier, the reciprocal of the
+        (points, frames) variance multiplier, the reciprocal of the
         summed weights (NaN where that is 0 or undefined).
     """
     n1, n2 = shape
@@ -715,8 +854,15 @@ def _interpolate(
     fr, fc = r - rf, c - cf
     rc, cc = torch.ceil(r), torch.ceil(c)
 
-    def neighbours():
-        """Rows and coefficients of the four neighbours."""
+    def neighbours() -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        """Rows and coefficients of the four neighbours.
+
+        Yields
+        ------
+        tuple of torch.Tensor
+            The row of values and weight that holds the neighbour for
+            every point and frame, and its bilinear coefficient.
+        """
         for rk, ck, w in (
             (rf, cf, (1 - fc) * (1 - fr)),
             (rf, cc, fc * (1 - fr)),
@@ -754,7 +900,16 @@ class _WholePixels:
         Where frames are interpolated.
     """
 
-    def __init__(self, tpos, shape, r_d, c_d, m_r, m_c, device):
+    def __init__(
+        self,
+        tpos: np.ndarray,
+        shape: tuple[int, int],
+        r_d: np.ndarray,
+        c_d: np.ndarray,
+        m_r: np.ndarray,
+        m_c: np.ndarray,
+        device: torch.device,
+    ) -> None:
         """Pad the table by the points' and the motion's reach."""
         n1, n2 = shape
         r_i, c_i = r_d.astype(np.int64), c_d.astype(np.int64)
@@ -776,33 +931,39 @@ class _WholePixels:
         self.base = torch.from_numpy(base).to(device)[:, None]
 
     def interpolate(
-        self, values, weight, m_r, m_c, weight2=None, kernel_scale: float = 1.0
-    ):
+        self,
+        values: torch.Tensor,
+        weight: torch.Tensor,
+        m_r: np.ndarray,
+        m_c: np.ndarray,
+        weight2: torch.Tensor | None = None,
+        kernel_scale: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """:func:`_interpolate` for these points (equal to rounding).
 
-        ``m_r`` and ``m_c`` are NumPy arrays of the frames' motion.
+        m_r and m_c are NumPy arrays of the frames' motion.
+
+        Returns
+        -------
+        y : torch.Tensor
+            (channels, points, frames) values.
+        fq : torch.Tensor
+            (points, frames) variance multiplier.
         """
         dev = values.device
         lo_r, lo_c = np.floor(m_r), np.floor(m_c)
         hi_r, hi_c = np.ceil(m_r), np.ceil(m_c)
         fr, fc = m_r - lo_r, m_c - lo_c
-        coef = np.stack(
-            [(1 - fc) * (1 - fr), fc * (1 - fr), (1 - fc) * fr, fc * fr]
-        )
-        off = np.stack(
-            [
-                lo_r * self.width + lo_c,
-                lo_r * self.width + hi_c,
-                hi_r * self.width + lo_c,
-                hi_r * self.width + hi_c,
-            ]
-        ).astype(np.int64)
+        coef = np.stack([(1 - fc) * (1 - fr), fc * (1 - fr), (1 - fc) * fr, fc * fr])
+        off = np.stack([
+            lo_r * self.width + lo_c,
+            lo_r * self.width + hi_c,
+            hi_r * self.width + lo_c,
+            hi_r * self.width + hi_c,
+        ]).astype(np.int64)
         coef = torch.from_numpy(coef).to(dev)
         off = torch.from_numpy(off).to(dev)
-        neighbours = (
-            (self.table[self.base + off[k][None, :]], coef[k])
-            for k in range(4)
-        )
+        neighbours = ((self.table[self.base + off[k][None, :]], coef[k]) for k in range(4))
         return _weighted_sum(values, weight, neighbours, weight2, kernel_scale)
 
 
@@ -810,7 +971,18 @@ def _whole_pixel_frames(m_r: np.ndarray, m_c: np.ndarray) -> bool:
     """Whether whole-pixel points share their neighbours in these frames.
 
     Not when a motion is within rounding of a whole pixel without being
-    one: MATLAB's ``floor(point + motion)`` then depends on the point.
+    one: MATLAB's floor(point + motion) then depends on the point.
+
+    Parameters
+    ----------
+    m_r, m_c : ndarray
+        Row and column motion of the frames.
+
+    Returns
+    -------
+    bool
+        False if some motion is within rounding of a whole pixel without
+        being one; True otherwise.
     """
     for m in (m_r, m_c):
         f = m - np.floor(m)
@@ -819,14 +991,36 @@ def _whole_pixel_frames(m_r: np.ndarray, m_c: np.ndarray) -> bool:
     return True
 
 
-def _mark_pixels(shape, r_d, c_d, m_r, m_c) -> np.ndarray:
-    """Pixels of the trimmed image within a block's motion of each point."""
+def _mark_pixels(
+    shape: tuple[int, int],
+    r_d: np.ndarray,
+    c_d: np.ndarray,
+    m_r: np.ndarray,
+    m_c: np.ndarray,
+) -> np.ndarray:
+    """Pixels of the trimmed image within a block's motion of each point.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        (rows, cols) of the trimmed image.
+    r_d, c_d : ndarray
+        One-based row and column of each point in the trimmed image.
+    m_r, m_c : ndarray
+        Motion of the block's frames.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean image of shape, True at the pixels that a neighbour of a
+        point can fall on within the block's motion.
+    """
     n1, n2 = shape
     mark = np.zeros(shape, dtype=bool)
     r0 = np.floor(r_d + m_r.min()).astype(np.int64)
     c0 = np.floor(c_d + m_c.min()).astype(np.int64)
-    for dr in range(int(math.ceil(m_r.max() - m_r.min())) + 2):
-        for dc in range(int(math.ceil(m_c.max() - m_c.min())) + 2):
+    for dr in range(math.ceil(m_r.max() - m_r.min()) + 2):
+        for dc in range(math.ceil(m_c.max() - m_c.min()) + 2):
             r, c = r0 + dr, c0 + dc
             ok = (r >= 1) & (r <= n1) & (c >= 1) & (c <= n2)
             mark[r[ok] - 1, c[ok] - 1] = True
@@ -836,7 +1030,7 @@ def _mark_pixels(shape, r_d, c_d, m_r, m_c) -> np.ndarray:
 def frames_at(
     layout: RasterLayout,
     channels: Sequence[int],
-    times,
+    times: npt.ArrayLike,
     dt: int,
     trim_rows: np.ndarray,
     trim_cols: np.ndarray,
@@ -844,19 +1038,19 @@ def frames_at(
     c_d: np.ndarray,
     m_r: np.ndarray,
     m_c: np.ndarray,
-    comp: Optional[OnlineCompensation] = None,
-    device="cpu",
+    comp: OnlineCompensation | None = None,
+    device: str | torch.device = "cpu",
     chunk: int = 128,
     band: int = 16,
     whole_pixels: bool = True,
     variance_mode: str = "freshness",
-):
+) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
     """Motion-corrected frames at points of the trimmed raster image.
 
-    Port of ``slap2FramesAt``: the frames getImages returns (without its
-    invalid samples), trimmed to ``trim_rows x trim_cols`` and interpolated
-    as ``interpFrames`` does, at rows ``r_d + m_r[f]`` and columns ``c_d +
-    m_c[f]`` of frame ``f``. Frames are formed only at the raster pixels
+    Port of slap2FramesAt: the frames getImages returns (without its
+    invalid samples), trimmed to trim_rows x trim_cols and interpolated
+    as interpFrames does, at rows r_d + m_r[f] and columns c_d +
+    m_c[f] of frame f. Frames are formed only at the raster pixels
     that these points' neighbours can fall on.
 
     Parameters
@@ -874,8 +1068,8 @@ def frames_at(
     r_d, c_d : ndarray
         One-based row and column of each point in the trimmed image.
     m_r, m_c : ndarray
-        Motion of each frame. With ``comp``, motion estimated on frames
-        formed around ``comp.ref_offset``.
+        Motion of each frame. With comp, motion estimated on frames
+        formed around comp.ref_offset.
     comp : OnlineCompensation, optional
         Form the frames with the online motion correction undone.
     device : str or torch.device
@@ -893,9 +1087,9 @@ def frames_at(
     frames : slice
         The frames of this part.
     y : torch.Tensor of float64
-        ``(channels, points, frames)`` values.
+        (channels, points, frames) values.
     fq : torch.Tensor of float64
-        ``(points, frames)`` variance multiplier.
+        (points, frames) variance multiplier.
     """
     times = np.asarray(times, dtype=np.int64).ravel()
     m_r = np.asarray(m_r, dtype=np.float64)
@@ -914,26 +1108,15 @@ def frames_at(
     mark = _mark_pixels(shape, r_d, c_d, m_r, m_c)
     rt, ct = np.nonzero(mark)
     ids = trim_cols[ct] + layout.n_cols * (trim_rows[rt] - 1)
-    raw = RasterPixelFrames(
-        layout, ids, times, dt, channels, comp, device, band
-    )
+    raw = RasterPixelFrames(layout, ids, times, dt, channels, comp, device, band)
     dev = raw.former.device
     tpos = np.full(shape[0] * shape[1] + 1, ids.size, dtype=np.int64)
     tpos[np.flatnonzero(mark) + 1] = np.arange(ids.size)
     whole = None
-    if (
-        whole_pixels
-        and r_d.size
-        and np.all(r_d == np.round(r_d))
-        and np.all(c_d == np.round(c_d))
-    ):
+    if whole_pixels and r_d.size and np.all(r_d == np.round(r_d)) and np.all(c_d == np.round(c_d)):
         whole = _WholePixels(tpos, shape, r_d, c_d, m_r, m_c, dev)
     use_w2 = variance_mode == "kernel"
-    k_scale = (
-        _kernel_scale(dt, layout.lines_per_cycle, exclusive=True)
-        if use_w2
-        else 1.0
-    )
+    k_scale = _kernel_scale(dt, layout.lines_per_cycle, exclusive=True) if use_w2 else 1.0
     tpos = torch.from_numpy(tpos).to(dev)
     r_t, c_t = torch.from_numpy(r_d).to(dev), torch.from_numpy(c_d).to(dev)
     for a in range(0, times.size, chunk):
@@ -944,9 +1127,7 @@ def frames_at(
             values, weight = raw.frames(times[part], False)
             weight2 = None
         if whole is not None and _whole_pixel_frames(m_r[part], m_c[part]):
-            y, fq = whole.interpolate(
-                values, weight, m_r[part], m_c[part], weight2, k_scale
-            )
+            y, fq = whole.interpolate(values, weight, m_r[part], m_c[part], weight2, k_scale)
         else:
             y, fq = _interpolate(
                 values,
@@ -964,7 +1145,20 @@ def frames_at(
 
 
 def _linspace(a: float, b: float, n: int) -> np.ndarray:
-    """MATLAB's ``linspace``: ``a + (0:n-1) * (b - a) / (n - 1)``."""
+    """MATLAB's linspace: a + (0:n-1) * (b - a) / (n - 1).
+
+    Parameters
+    ----------
+    a, b : float
+        First and last value.
+    n : int
+        Number of values.
+
+    Returns
+    -------
+    np.ndarray
+        n evenly spaced values from a to b.
+    """
     if n == 1:
         return np.array([float(b)])
     y = a + (np.arange(n) * (b - a)) / (n - 1)
@@ -973,28 +1167,67 @@ def _linspace(a: float, b: float, n: int) -> np.ndarray:
 
 
 def frame_lines(first_line: float, last_line: float, dt: float) -> np.ndarray:
-    """One-based line of each extraction frame: ``ceil(first:dt:last)``."""
+    """One-based line of each extraction frame: ceil(first:dt:last).
+
+    Parameters
+    ----------
+    first_line, last_line : float
+        One-based line range of the trial.
+    dt : float
+        Lines per extraction frame.
+
+    Returns
+    -------
+    np.ndarray
+        One-based line of each frame.
+    """
     return np.ceil(matlab_colon(first_line, dt, last_line)).astype(np.int64)
 
 
 def block_edges(n_frames: int, block: int) -> np.ndarray:
-    """First frame of each block, and ``n_frames`` (zero-based).
+    """First frame of each block, and n_frames (zero-based).
 
-    MATLAB's ``round(linspace(1, nFrames + 1, nBlocks + 1))``.
+    MATLAB's round(linspace(1, nFrames + 1, nBlocks + 1)).
+
+    Parameters
+    ----------
+    n_frames : int
+        Number of frames.
+    block : int
+        Frames per block (at most).
+
+    Returns
+    -------
+    np.ndarray
+        Zero-based first frame of each block, followed by n_frames.
     """
-    n_blocks = int(math.ceil(n_frames / block))
+    n_blocks = math.ceil(n_frames / block)
     edges = matlab_round(_linspace(1, n_frames + 1, n_blocks + 1))
     return edges.astype(np.int64) - 1
 
 
-def upsample_motion(ds_frames, motion, lines) -> np.ndarray:
+def upsample_motion(ds_frames: np.ndarray, motion: np.ndarray, lines: npt.ArrayLike) -> np.ndarray:
     """Motion of the registered frames interpolated to other lines.
 
-    MATLAB's ``interp1(DSframes, motion, lines, 'pchip', 'extrap')``; the
+    MATLAB's interp1(DSframes, motion, lines, 'pchip', 'extrap'); the
     motion of a single registered frame is used throughout. Registered
     frames without motion (NaN: frames without samples in
     :mod:`giant_python.registration`) are left out; MATLAB's registration
     gives every frame a motion.
+
+    Parameters
+    ----------
+    ds_frames : ndarray
+        One-based line of each registered frame.
+    motion : ndarray
+        Motion of each registered frame (NaN where it has none).
+    lines : array-like
+        Lines to interpolate to.
+
+    Returns
+    -------
+    np.ndarray
+        The motion at lines, with the shape of lines.
 
     Raises
     ------
@@ -1004,19 +1237,29 @@ def upsample_motion(ds_frames, motion, lines) -> np.ndarray:
     ok = np.isfinite(motion)
     lines = np.asarray(lines, dtype=np.float64)
     if ok.sum() > 1:
-        return PchipInterpolator(ds_frames[ok], motion[ok], extrapolate=True)(
-            lines
-        )
+        return PchipInterpolator(ds_frames[ok], motion[ok], extrapolate=True)(lines)
     if not ok.any():
         raise ValueError("the trial's registration has no motion")
     return np.full(lines.shape, float(motion[ok][0]))
 
 
-def upsample_discard(discard, n_frames: int) -> np.ndarray:
+def upsample_discard(discard: npt.ArrayLike, n_frames: int) -> np.ndarray:
     """Discarded registered frames at the extraction's frames.
 
-    MATLAB's ``interp1(1:n, double(discard), linspace(1, n, nFrames)) > 0``:
+    MATLAB's interp1(1:n, double(discard), linspace(1, n, nFrames)) > 0:
     a frame is discarded if either registered frame around it is.
+
+    Parameters
+    ----------
+    discard : array-like of bool
+        Registered frames discarded for motion.
+    n_frames : int
+        Number of extraction frames.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean array of n_frames: the discarded extraction frames.
     """
     d = np.asarray(discard, dtype=bool).ravel()
     if d.size <= 1:
@@ -1028,24 +1271,66 @@ def upsample_discard(discard, n_frames: int) -> np.ndarray:
 
 
 def medfilt3(a: np.ndarray) -> np.ndarray:
-    """MATLAB's ``medfilt2(a, [3 3])``: zeros outside the image, and NaN
-    wherever the window holds a NaN."""
+    """Filter an image like MATLAB's medfilt2(a, [3 3]).
+
+    Zeros outside the image count as values, and the result is NaN wherever
+    the window holds a NaN.
+
+    Parameters
+    ----------
+    a : ndarray
+        The image.
+
+    Returns
+    -------
+    np.ndarray
+        The 3 x 3 median filter of a.
+    """
     p = np.pad(np.asarray(a, dtype=np.float64), 1)
     win = np.lib.stride_tricks.sliding_window_view(p, (3, 3))
     return np.median(win.reshape(a.shape + (9,)), axis=-1)
 
 
 def labeled_pixels(mean_activity: np.ndarray) -> np.ndarray:
-    """Pixels of the global trace: brighter than three times the 25th
-    percentile of the median-filtered mean image of the activity channel."""
+    """Select the pixels of the global trace.
+
+    These are brighter than three times the 25th percentile of the
+    median-filtered mean image of the activity channel.
+
+    Parameters
+    ----------
+    mean_activity : ndarray
+        Mean image (rows, cols) of the activity channel.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask of the labeled pixels (False where mean_activity
+        is NaN).
+    """
     lab = medfilt3(mean_activity)
     with np.errstate(invalid="ignore"):
         bright = lab > 3 * matlab_prctile(lab, 25)
     return ~np.isnan(mean_activity) & bright
 
 
-def _fit(a: np.ndarray, shape, fill) -> np.ndarray:
-    """Crop or pad the leading two axes to ``shape``, corner in place."""
+def _fit(a: np.ndarray, shape: tuple[int, int], fill: float | bool) -> np.ndarray:
+    """Crop or pad the leading two axes to shape, corner in place.
+
+    Parameters
+    ----------
+    a : ndarray
+        The array.
+    shape : tuple of int
+        (rows, cols) to fit.
+    fill : float or bool
+        Value of the padding.
+
+    Returns
+    -------
+    np.ndarray
+        a cropped or padded to shape on its first two axes.
+    """
     out = np.full(tuple(shape) + a.shape[2:], fill, dtype=a.dtype)
     r, c = min(shape[0], a.shape[0]), min(shape[1], a.shape[1])
     out[:r, :c] = a[:r, :c]
@@ -1060,7 +1345,24 @@ def _mean_bilinear_q(
     keep: np.ndarray,
     block: int = 512,
 ) -> np.ndarray:
-    """Mean 2-D bilinear variance attenuation ``Q(fr) Q(fc)`` per pixel."""
+    """Mean 2-D bilinear variance attenuation Q(fr) Q(fc) per pixel.
+
+    Parameters
+    ----------
+    r_sel, c_sel : ndarray
+        One-based row and column of each pixel.
+    mot_r, mot_c : ndarray
+        Row and column motion of each frame.
+    keep : ndarray of bool
+        Frames to average over (all frames if none is kept).
+    block : int
+        Frames processed at a time.
+
+    Returns
+    -------
+    np.ndarray
+        The attenuation of each pixel, averaged over the kept frames.
+    """
     n_px = r_sel.size
     if n_px == 0:
         return np.zeros(0, dtype=np.float64)
@@ -1080,16 +1382,41 @@ def _mean_bilinear_q(
 
 
 def _window_reach(window: float) -> tuple:
-    """Frames a moving window reaches back and ahead: ``i - w/2 <= j < i +
-    w/2``, as MATLAB places windows of even, odd or fractional length."""
-    return int(math.floor(window / 2)), int(math.ceil(window / 2)) - 1
+    """Return the frames a moving window reaches back and ahead.
+
+    That is i - w/2 <= j < i + w/2, as MATLAB places windows of even,
+    odd or fractional length.
+
+    Parameters
+    ----------
+    window : float
+        Length of the window in frames.
+
+    Returns
+    -------
+    tuple of int
+        Frames reached back and ahead of a frame.
+    """
+    return math.floor(window / 2), math.ceil(window / 2) - 1
 
 
 def movmean(a: np.ndarray, window: float) -> np.ndarray:
-    """MATLAB ``smoothdata(a, 2, 'movmean', window, 'omitmissing')``.
+    """MATLAB smoothdata(a, 2, 'movmean', window, 'omitmissing').
 
     The mean of the values in each window along the last axis; the window
     shrinks at the ends; NaN where it holds no value.
+
+    Parameters
+    ----------
+    a : ndarray
+        The data, NaN where missing.
+    window : float
+        Length of the window in frames.
+
+    Returns
+    -------
+    np.ndarray
+        The moving mean of a, with its shape.
     """
     back, ahead = _window_reach(window)
     ok = ~np.isnan(a)
@@ -1108,6 +1435,18 @@ def movmean(a: np.ndarray, window: float) -> np.ndarray:
 
 def _fill_passes(ok: np.ndarray, window: float) -> int:
     """Moving-mean passes until rows with these valid samples are full.
+
+    Parameters
+    ----------
+    ok : ndarray of bool
+        (rows, frames) valid samples.
+    window : float
+        Length of the moving mean in frames.
+
+    Returns
+    -------
+    int
+        The number of passes that fill every row.
 
     Raises
     ------
@@ -1139,15 +1478,40 @@ def _fill_passes(ok: np.ndarray, window: float) -> int:
 
 
 def _start_at_zero(ok: np.ndarray) -> np.ndarray:
-    """Valid samples of rows, a row without any starting from frame 0
-    (MATLAB sets the first frame of such a pixel to 0 before filling)."""
+    """Return the valid samples of rows, starting from frame 0 where none is.
+
+    A row without any valid sample is given one at frame 0 (MATLAB sets the
+    first frame of such a pixel to 0 before filling).
+
+    Parameters
+    ----------
+    ok : ndarray of bool
+        (rows, frames) valid samples.
+
+    Returns
+    -------
+    np.ndarray
+        A copy of ok with frame 0 valid in each row that had no valid
+        sample.
+    """
     ok = ok.copy()
     ok[~ok.any(1), 0] = True
     return ok
 
 
 def _nan_std(a: np.ndarray) -> np.ndarray:
-    """MATLAB ``std(a, 0, 2, 'omitmissing')`` (N - 1; 0 for one value)."""
+    """MATLAB std(a, 0, 2, 'omitmissing') (N - 1; 0 for one value).
+
+    Parameters
+    ----------
+    a : ndarray
+        (rows, frames) data, NaN where missing.
+
+    Returns
+    -------
+    np.ndarray
+        Standard deviation of each row (NaN for a row without values).
+    """
     ok = ~np.isnan(a)
     n = ok.sum(1)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -1159,15 +1523,34 @@ def _nan_std(a: np.ndarray) -> np.ndarray:
 
 
 def _threads() -> int:
-    """Threads for row-wise NumPy work (which releases the GIL)."""
+    """Return the threads for row-wise NumPy work (which releases the GIL).
+
+    Returns
+    -------
+    int
+        Between 1 and 8: half the CPUs.
+    """
     return max(1, min(8, (os.cpu_count() or 2) // 2))
 
 
-def _drop_outliers(part: np.ndarray, common: np.ndarray, window: float):
+def _drop_outliers(part: np.ndarray, common: np.ndarray, window: float) -> tuple[int, bool]:
     """Set a block of rows' aberrantly negative samples to NaN, in place.
 
-    Returns the moving-mean passes that fill these rows, and whether any
-    row misses only the frames that ``common`` misses.
+    Parameters
+    ----------
+    part : ndarray
+        (rows, frames) block of data; modified in place.
+    common : ndarray of bool
+        Valid samples of a row that misses only the discarded frames.
+    window : float
+        Length of the moving mean in frames.
+
+    Returns
+    -------
+    passes : int
+        The moving-mean passes that fill these rows.
+    shared : bool
+        Whether any row misses only the frames that common misses.
     """
     v = part.astype(np.float64)
     with np.errstate(invalid="ignore"):
@@ -1179,13 +1562,13 @@ def _drop_outliers(part: np.ndarray, common: np.ndarray, window: float):
 
 
 def _fill_rows(
-    part,
-    finv_part,
+    part: np.ndarray,
+    finv_part: np.ndarray | None,
     passes: int,
     window: float,
-    fill_finv,
+    fill_finv: float,
     filled_out: Optional[np.ndarray] = None,
-):
+) -> None:
     """Fill a block of rows' missing samples, in place.
 
     ``finv_part`` (the rows' variance multiplier, or None for channels
@@ -1228,11 +1611,11 @@ def finish_pixels(
     *,
     extra_filled: Optional[np.ndarray] = None,
 ) -> None:
-    """The end of ``loadTrial``, in place: discards, outliers, gap filling.
+    """Finish loadTrial in place: discards, outliers, gap filling.
 
     Discarded frames and samples below minus twice the pixel's standard
     deviation become missing. Missing samples are filled by repeated moving
-    means over ``window`` frames (as many passes over the whole array as its
+    means over window frames (as many passes over the whole array as its
     longest gap needs; a pixel without any sample starts from 0 at its
     first frame), and get 1000 times the mean variance multiplier where the
     activity channel is missing.
@@ -1240,9 +1623,9 @@ def finish_pixels(
     Parameters
     ----------
     y : ndarray
-        ``(channels, pixels, frames)`` data, NaN where missing.
+        (channels, pixels, frames) data, NaN where missing.
     finv : ndarray
-        ``(pixels, frames)`` variance multiplier.
+        (pixels, frames) variance multiplier.
     discard : ndarray of bool
         Discarded frames.
     window : float
@@ -1270,11 +1653,7 @@ def finish_pixels(
     y[:, :, discard] = np.nan
     if n_px == 0:
         return
-    blocks = [
-        (ch, slice(a, a + rows))
-        for ch in range(n_ch)
-        for a in range(0, n_px, rows)
-    ]
+    blocks = [(ch, slice(a, a + rows)) for ch in range(n_ch) for a in range(0, n_px, rows)]
     # most pixels miss only the discarded frames: count their passes once
     common = _start_at_zero(~np.asarray(discard, dtype=bool)[None, :])
     common_passes = _fill_passes(common, window)
@@ -1311,23 +1690,23 @@ def finish_pixels(
 
 
 def leading_svd(x: np.ndarray, k: int) -> tuple:
-    """The ``k`` leading singular triplets of ``x``.
+    """Return the k leading singular triplets of x.
 
-    ``numpy.linalg.svd`` computes every component, which for a soma ROI
+    numpy.linalg.svd computes every component, which for a soma ROI
     (thousands of pixels by thousands of frames) takes seconds per call,
     and :func:`nansvd` calls it up to ten times per ROI and channel while
     using three components. Here the leading eigenvectors of the smaller
     Gram matrix give the same components (to rounding, and up to their
-    signs, which the callers do not depend on). Where two of the ``k + 1``
+    signs, which the callers do not depend on). Where two of the k + 1
     leading singular values agree to 1e-7 of the largest, the data do not
     determine how the components split between them, and an eigensolver may
     split them otherwise than the SVD does; the full SVD is used then, as
     for a component at the rounding level of the Gram matrix (a singular
     value under 1e-7 of the largest) and for data that are not float64.
     The Gram matrix squares the condition number: the reconstruction from
-    the ``k`` components agrees with the full SVD's to about 1e-15 of the
+    the k components agrees with the full SVD's to about 1e-15 of the
     largest singular value for well-conditioned data and to about 1e-11
-    where the smallest of the ``k`` is 1e-6 of the largest.
+    where the smallest of the k is 1e-6 of the largest.
 
     Parameters
     ----------
@@ -1335,7 +1714,7 @@ def leading_svd(x: np.ndarray, k: int) -> tuple:
         Finite data (float64 for the Gram-matrix path; :func:`nansvd`
         passes float64).
     k : int
-        Components, 0 to ``min(m, n)``.
+        Components, 0 to min(m, n).
 
     Returns
     -------
@@ -1345,12 +1724,7 @@ def leading_svd(x: np.ndarray, k: int) -> tuple:
     vt : ndarray of shape (k, n)
     """
     m, n = x.shape
-    if (
-        k < 1
-        or k >= min(m, n)
-        or min(m, n) < 64
-        or np.asarray(x).dtype != np.float64
-    ):
+    if k < 1 or k >= min(m, n) or min(m, n) < 64 or np.asarray(x).dtype != np.float64:
         # also data of lower precision: the Gram matrix squares the
         # condition number, and the limits below are those of float64
         u, s, vt = np.linalg.svd(x, full_matrices=False)
@@ -1363,9 +1737,7 @@ def leading_svd(x: np.ndarray, k: int) -> tuple:
     w, vec = eigh(small @ small.T, subset_by_index=[r - k - 1, r - 1])
     s_more = np.sqrt(np.maximum(w[::-1], 0.0))
     s, vec = s_more[:k], vec[:, ::-1][:, :k]
-    if not np.all(s > s[0] * 1e-7) or np.any(
-        s_more[:-1] - s_more[1:] <= s[0] * 1e-7
-    ):
+    if not np.all(s > s[0] * 1e-7) or np.any(s_more[:-1] - s_more[1:] <= s[0] * 1e-7):
         # a component at the rounding level of the Gram matrix, which the
         # eigenvectors do not resolve; or two (nearly) equal singular
         # values, whose components the eigenvectors may split otherwise
@@ -1376,21 +1748,21 @@ def leading_svd(x: np.ndarray, k: int) -> tuple:
 
 
 def nansvd(
-    d: np.ndarray, num_comps: int = 3, max_iter: int = 20, nan_frac=0.3
-):
-    """Truncated SVD of data with gaps (``nansvd.m``).
+    d: np.ndarray, num_comps: int = 3, max_iter: int = 20, nan_frac: float = 0.3
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute the truncated SVD of data with gaps (nansvd.m).
 
-    Rows and columns with at least ``nan_frac`` of their values missing are
-    left out, repeatedly, until the choice no longer changes (``nansvd.m``
+    Rows and columns with at least nan_frac of their values missing are
+    left out, repeatedly, until the choice no longer changes (nansvd.m
     stops when the numbers of rows and columns no longer change, which is
     the same unless a pass exchanges rows or columns); a moving mean over a
     fifth of the columns is subtracted; the remaining gaps are filled
-    iteratively with the rank-``num_comps`` estimate.
+    iteratively with the rank-num_comps estimate.
 
     Parameters
     ----------
     d : ndarray
-        ``(pixels, timepoints)`` data, NaN where missing.
+        (pixels, timepoints) data, NaN where missing.
     num_comps : int
         Number of components.
     max_iter : int
@@ -1401,14 +1773,14 @@ def nansvd(
     Returns
     -------
     u : ndarray
-        ``(pixels, num_comps)`` left singular vectors, NaN in the rows left
+        (pixels, num_comps) left singular vectors, NaN in the rows left
         out and in components that the data are too small for.
     s : ndarray
-        ``(num_comps,)`` singular values (0 for missing components).
+        (num_comps,) singular values (0 for missing components).
     v : ndarray
-        ``(timepoints, num_comps)`` right singular vectors.
+        (timepoints, num_comps) right singular vectors.
     bg : ndarray
-        ``(pixels, timepoints)`` subtracted moving mean (NaN where left
+        (pixels, timepoints) subtracted moving mean (NaN where left
         out).
     """
     d = np.asarray(d, dtype=np.float64)
@@ -1455,7 +1827,7 @@ def nansvd(
 
 
 def roi_svd_trace(d: np.ndarray, nan_thresh: float) -> np.ndarray:
-    """A user ROI's trace denoised with the SVD, as ``loadTrial`` does.
+    """Return a user ROI's trace denoised with the SVD, as loadTrial does.
 
     Of the three leading components of the ROI's pixels, the one that
     weights the pixels most evenly (times its singular value) is kept; the
@@ -1464,14 +1836,14 @@ def roi_svd_trace(d: np.ndarray, nan_thresh: float) -> np.ndarray:
     Parameters
     ----------
     d : ndarray
-        ``(pixels, frames)`` data of the ROI's pixels, NaN where missing.
+        (pixels, frames) data of the ROI's pixels, NaN where missing.
     nan_thresh : float
-        ``nanThresh``.
+        nanThresh.
 
     Returns
     -------
     ndarray
-        ``(frames,)`` trace; NaN where the ROI has no usable data.
+        (frames,) trace; NaN where the ROI has no usable data.
     """
     out = np.full(d.shape[1], np.nan)
     if d.size == 0 or np.isnan(d).all():
@@ -1488,15 +1860,15 @@ def roi_svd_trace(d: np.ndarray, nan_thresh: float) -> np.ndarray:
 
 @dataclass
 class TrialData:
-    """One trial's data for source extraction (MATLAB's ``CD``).
+    """One trial's data for source extraction (MATLAB's CD).
 
     Attributes
     ----------
     y : ndarray
-        ``(channels, pixels, frames)`` data in counts / ``photon_scale``,
+        (channels, pixels, frames) data in counts / photon_scale,
         channel 0 the activity channel; missing samples are filled in.
     finv : ndarray
-        ``(pixels, frames)`` variance multiplier (large where filled in).
+        (pixels, frames) variance multiplier (large where filled in).
     frame_lines : ndarray of int
         One-based line of each frame.
     motion_r, motion_c : ndarray
@@ -1505,22 +1877,22 @@ class TrialData:
     discard : ndarray of bool
         Frames discarded for motion.
     global_f : ndarray
-        ``(channels, frames)`` global trace of the labeled pixels, in counts
-        and in the file's channel order (``CD.global.F``).
+        (channels, frames) global trace of the labeled pixels, in counts
+        and in the file's channel order (CD.global.F).
     roi_f, roi_fsvd : ndarray
-        ``(rois, channels, frames)`` user-ROI traces, plain and denoised, in
-        counts and in analysis channel order (``CD.ROIs.F``, ``Fsvd``).
+        (rois, channels, frames) user-ROI traces, plain and denoised, in
+        counts and in analysis channel order (CD.ROIs.F, Fsvd).
     pixel_rc : ndarray of int
-        ``(pixels, 2)`` zero-based consensus row and column of each pixel,
+        (pixels, 2) zero-based consensus row and column of each pixel,
         in column-major order of the map.
     trial_rc : ndarray
-        ``(pixels, 2)`` zero-based position of each pixel in the trial's
+        (pixels, 2) zero-based position of each pixel in the trial's
         registered frame.
     photon_scale : float
-        Counts per unit of ``y``.
+        Counts per unit of y.
     timings : dict
-        Wall time in seconds of each phase (``setup``, ``frames``,
-        ``roi_svd``, ``finish``; ``layout``, the part of ``setup`` spent
+        Wall time in seconds of each phase (setup, frames,
+        roi_svd, finish; layout, the part of setup spent
         reading the recording's layout).
     q_spatial : ndarray, optional
         Mean 2-D bilinear variance attenuation per pixel.
@@ -1550,7 +1922,7 @@ class TrialData:
     trial_rc: np.ndarray
     photon_scale: float
     timings: dict = field(default_factory=dict)
-    q_spatial: Optional[np.ndarray] = None
+    q_spatial: np.ndarray | None = None
     kernel_scale: float = 1.0
     pulse_skew: float = 1.35
     dt_lines: Optional[float] = None
@@ -1562,19 +1934,39 @@ class TrialData:
 class _Traces:
     """The global and user-ROI traces, accumulated block by block."""
 
-    def __init__(self, mean_px, labeled, masks, order, n_frames, qpos, dev):
+    def __init__(
+        self,
+        mean_px: np.ndarray,
+        labeled: np.ndarray,
+        masks: list[np.ndarray],
+        order: list[int],
+        n_frames: int,
+        qpos: np.ndarray,
+        dev: torch.device,
+    ) -> None:
         """Index the labeled and ROI pixels among the sampled points.
 
-        ``mean_px`` is the view's mean image ``(rows, cols, channels)`` in
-        analysis channel order; ``qpos`` maps a view pixel to its point.
+        mean_px is the view's mean image (rows, cols, channels) in
+        analysis channel order; qpos maps a view pixel to its point.
         """
         n_ch = mean_px.shape[2]
         self.order = order
         with np.errstate(invalid="ignore"):
             self.sum_f = np.nansum(mean_px.reshape(-1, n_ch), 0)
 
-        def tensor(a):
-            """A NumPy array on the device."""
+        def tensor(a: np.ndarray) -> torch.Tensor:
+            """Return a NumPy array on the device.
+
+            Parameters
+            ----------
+            a : ndarray
+                The array.
+
+            Returns
+            -------
+            torch.Tensor
+                a as a tensor on dev.
+            """
             return torch.from_numpy(np.ascontiguousarray(a)).to(dev)
 
         self.q_lab = tensor(qpos[labeled])
@@ -1584,19 +1976,13 @@ class _Traces:
         self.sum_roi = [np.nansum(mean_px[m], 0) for m in masks]
         self.global_f = np.full((n_ch, n_frames), np.nan)
         self.roi_f = np.full((len(masks), n_ch, n_frames), np.nan)
-        self.roi_px = [
-            np.full((n_ch, q.numel(), n_frames), np.nan) for q in self.q_roi
-        ]
+        self.roi_px = [np.full((n_ch, q.numel(), n_frames), np.nan) for q in self.q_roi]
 
     def add(self, frames: slice, y: torch.Tensor) -> None:
-        """Add the frames of one part: ``y`` is (channels, points, frames)."""
+        """Add the frames of one part: y is (channels, points, frames)."""
         for k in range(y.shape[0]):
-            g = _ratio(
-                y[k].index_select(0, self.q_lab), self.m_lab[:, k], False
-            )
-            self.global_f[self.order[k], frames] = (
-                g.cpu().numpy() * self.sum_f[k]
-            )
+            g = _ratio(y[k].index_select(0, self.q_lab), self.m_lab[:, k], False)
+            self.global_f[self.order[k], frames] = g.cpu().numpy() * self.sum_f[k]
             for r, q in enumerate(self.q_roi):
                 t = y[k].index_select(0, q)
                 f = _ratio(t, self.m_roi[r][:, k], True).cpu().numpy()
@@ -1605,7 +1991,18 @@ class _Traces:
                     self.roi_f[r, k, frames] = f * self.sum_roi[r][k]
 
     def roi_fsvd(self, nan_thresh: float) -> np.ndarray:
-        """The ROI traces denoised by the SVD of their pixels."""
+        """Return the ROI traces denoised by the SVD of their pixels.
+
+        Parameters
+        ----------
+        nan_thresh : float
+            nanThresh.
+
+        Returns
+        -------
+        np.ndarray
+            (rois, channels, frames) denoised ROI traces.
+        """
         out = np.full(self.roi_f.shape, np.nan)
         for r, px in enumerate(self.roi_px):
             for k in range(px.shape[0]):
@@ -1614,12 +2011,26 @@ class _Traces:
 
 
 def _ratio(t: torch.Tensor, m: torch.Tensor, mean_gaps: bool) -> torch.Tensor:
-    """Summed data over the summed mean image of the same pixels.
+    """Return the summed data over the summed mean image of the same pixels.
 
-    ``t`` is ``(pixels, frames)``, ``m`` the pixels' mean image. Pixels
+    t is (pixels, frames), m the pixels' mean image. Pixels
     whose sample is missing are left out of both sums; a pixel whose mean
-    is missing is left out of both for the ROI traces (``mean_gaps``) and
+    is missing is left out of both for the ROI traces (mean_gaps) and
     only out of the mean's sum for the global trace, as in MATLAB.
+
+    Parameters
+    ----------
+    t : torch.Tensor
+        (pixels, frames) data.
+    m : torch.Tensor
+        (pixels,) mean image of the pixels.
+    mean_gaps : bool
+        Whether a pixel whose mean is missing is left out of both sums.
+
+    Returns
+    -------
+    torch.Tensor
+        (frames,) ratio of the summed data to the summed mean.
     """
     gap = torch.isnan(t)
     either = gap | torch.isnan(m)[:, None]
@@ -1629,16 +2040,35 @@ def _ratio(t: torch.Tensor, m: torch.Tensor, mean_gaps: bool) -> torch.Tensor:
 
 
 def _continued(view: np.ndarray, n: int) -> np.ndarray:
-    """The view's positions for ``n`` rows or columns of the consensus
-    frame: beyond the trial's registered frame, continued by unit steps."""
+    """Return the view's positions for n rows or columns of the consensus frame.
+
+    Beyond the trial's registered frame, the positions are continued by unit
+    steps.
+
+    Parameters
+    ----------
+    view : ndarray
+        Positions of the rows or columns of the registered frame.
+    n : int
+        Number of rows or columns of the consensus frame.
+
+    Returns
+    -------
+    np.ndarray
+        n positions.
+    """
     extra = np.arange(1, max(0, n - view.size) + 1)
     return np.concatenate([view, view[-1] + extra])[:n]
 
 
-def _points(need, alignment: TrialAlignment, warp):
+def _points(
+    need: np.ndarray,
+    alignment: TrialAlignment,
+    warp: Callable[..., tuple[np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float], tuple[float, float], np.ndarray]:
     """Where the wanted pixels are read in the trimmed raster image.
 
-    ``need`` marks the wanted pixels of the consensus frame, which shares
+    need marks the wanted pixels of the consensus frame, which shares
     its top left corner with the trial's registered frame and may be
     larger: a pixel beyond the registered frame is read where the frame's
     grid, continued, or the warp puts it.
@@ -1652,7 +2082,13 @@ def _points(need, alignment: TrialAlignment, warp):
     centre : (float, float)
         Displacement that the warp adds at the image centre.
     qpos : ndarray of int
-        Point of each pixel of ``need`` (-1: not read).
+        Point of each pixel of need (-1: not read).
+
+    Raises
+    ------
+    ValueError
+        If the registered frame's rows or columns are not in unit steps
+        and the warp is not a :class:`RigidShift`.
     """
     rq, cq = np.nonzero(need)
     qpos = np.full(need.shape, -1, dtype=np.int64)
@@ -1680,22 +2116,46 @@ _LAYOUTS_KEPT = 4
 """Recording layouts read by :func:`recording_layout` (the last few)."""
 
 
-def _layout_path(dat_path) -> str:
-    """The ``.dat`` path a layout is kept under: its directory resolved
-    (links followed before any ``..``, as the system opens it) and its
-    name as given (the name decides whether the reader opens one file or
-    the CYCLE group)."""
+def _layout_path(dat_path: str | Path) -> str:
+    """Return the .dat path a layout is kept under.
+
+    That is its directory resolved (links followed before any .., as
+    the system opens it) and its name as given (the name decides whether the
+    reader opens one file or the CYCLE group).
+
+    Parameters
+    ----------
+    dat_path : str or Path
+        The recording's .dat path.
+
+    Returns
+    -------
+    str
+        The path with its directory resolved.
+    """
     folder, name = os.path.split(os.fspath(dat_path))
     return os.path.join(os.path.realpath(folder or os.curdir), name)
 
 
-def _layout_inputs(dat_path) -> tuple:
-    """``(name, size, modification time)`` of every file the reader of
-    ``dat_path`` opens, as ``slap2_utils`` finds them: the ``.dat`` file or,
-    for a CYCLE-split recording, every segment of its group (the ``.dat``
-    files of its directory whose names start with its stem), and the
-    metadata file of each (``<name without -TRIAL and -CYCLE>.meta``); a
-    missing file has size and time None."""
+def _layout_inputs(dat_path: str | Path) -> tuple:
+    """Return (name, size, modification time) of every file the reader opens.
+
+    These are the files the reader of dat_path opens, as slap2_utils
+    finds them: the .dat file or, for a CYCLE-split recording, every
+    segment of its group (the .dat files of its directory whose names
+    start with its stem), and the metadata file of each (<name without
+    -TRIAL and -CYCLE>.meta); a missing file has size and time None.
+
+    Parameters
+    ----------
+    dat_path : str or Path
+        The recording's .dat path.
+
+    Returns
+    -------
+    tuple of tuple
+        (name, size, modification time) of each file, sorted by name.
+    """
     import re
 
     from ...io.slap2 import is_cycle_split
@@ -1709,13 +2169,12 @@ def _layout_inputs(dat_path) -> tuple:
         names = [
             f
             for f in os.listdir(folder)
-            if f.lower().endswith(".dat")
-            and os.path.splitext(f)[0].startswith(group)
+            if f.lower().endswith(".dat") and os.path.splitext(f)[0].startswith(group)
         ]
     metas = set()
     for f in names:
-        base = re.sub(r"-TRIAL\d+", "", os.path.splitext(f)[0], flags=re.I)
-        metas.add(re.sub(r"-CYCLE-?\d+", "", base, flags=re.I) + ".meta")
+        base = re.sub(r"-TRIAL\d+", "", os.path.splitext(f)[0], flags=re.IGNORECASE)
+        metas.add(re.sub(r"-CYCLE-?\d+", "", base, flags=re.IGNORECASE) + ".meta")
     out = []
     for f in sorted(set(names) | metas):
         try:
@@ -1726,12 +2185,13 @@ def _layout_inputs(dat_path) -> tuple:
     return tuple(out)
 
 
-def recording_layout(dat_path) -> RasterLayout:
-    """:func:`~giant_python.io.slap2_raster.raster_layout` of a recording,
-    read once per recording.
+def recording_layout(dat_path: str | Path) -> RasterLayout:
+    """Return :func:`~giant_python.io.slap2_raster.raster_layout` of a recording.
+
+    The layout is read once per recording.
 
     The trials of a continuous (CYCLE-split) recording are line ranges of
-    the same ``.dat`` file, and reading its layout opens every file of the
+    the same .dat file, and reading its layout opens every file of the
     recording and parses its metadata: tens of seconds per trial on a
     network mount, the same for every trial. The layout is kept for the
     last few recordings, keyed by the path (its directory resolved, its
@@ -1742,8 +2202,18 @@ def recording_layout(dat_path) -> RasterLayout:
     or removed file is read again. One reader at a time, so concurrent
     loads of one recording read it once. The layout is read through that
     absolute path, so its file names do not depend on the working
-    directory. A ``.dat`` file that cannot be found is read every time (the
+    directory. A .dat file that cannot be found is read every time (the
     reader reports it).
+
+    Parameters
+    ----------
+    dat_path : str or Path
+        The recording's .dat file.
+
+    Returns
+    -------
+    RasterLayout
+        The recording's layout, from the cache when the files are unchanged.
     """
     if not os.path.isfile(dat_path):
         return raster_layout(dat_path)  # the reader reports it
@@ -1768,7 +2238,18 @@ def recording_layout(dat_path) -> RasterLayout:
 
 
 def _check_layout(layout: RasterLayout) -> None:
-    """Reject recordings that the loader does not support."""
+    """Reject recordings that the loader does not support.
+
+    Parameters
+    ----------
+    layout : RasterLayout
+        The recording's layout.
+
+    Raises
+    ------
+    ValueError
+        If the recording has several fast-z planes.
+    """
     if layout.fast_zs.size != 1:
         raise ValueError("only single-plane acquisitions are supported")
 
@@ -2100,43 +2581,370 @@ def _resolve_trial_photon_scale(
     return float(scale), float(skew)
 
 
-def load_trial(  # noqa: C901
-    dat_path,
+def _regstats_candidates(
+    alignment_path: Optional[Union[str, Path]],
+) -> list[Path]:
+    """Ordered candidate ``*_REGSTATS*.h5`` files for ``alignment_path``."""
+    if alignment_path is None or not isinstance(alignment_path, (str, Path)):
+        return []
+    ap = Path(alignment_path)
+    if ap.name.endswith("_ALIGNMENTDATA.h5"):
+        stem = ap.name[: -len("_ALIGNMENTDATA.h5")]
+        cands: list[Path] = []
+        cand80 = ap.with_name(f"{stem}_REGSTATS-80Hz.h5")
+        if cand80.is_file():
+            cands.append(cand80)
+        if ap.parent.is_dir():
+            for m in sorted(ap.parent.glob(f"{stem}_REGSTATS-*.h5")):
+                if m not in cands and m.is_file():
+                    cands.append(m)
+        plain = ap.with_name(f"{stem}_REGSTATS.h5")
+        if plain.is_file():
+            cands.append(plain)
+        return cands
+    if ap.is_file() and "_REGSTATS" in ap.name and ap.suffix == ".h5":
+        return [ap]
+    from ...registration.stats.io import stats_path
+
+    sp = stats_path(ap)
+    return [sp] if sp.is_file() else []
+
+
+def _verify_regstats_digest(sf: h5py.File, alignment_path: Path) -> bool:
+    """Verify ``sf``'s ``alignment_digest`` attribute against alignment."""
+    if "alignment_digest" not in sf.attrs:
+        return False
+    if not alignment_path.is_file():
+        return False
+    if alignment_path.resolve() == Path(sf.filename).resolve():
+        return True
+    got = sf.attrs["alignment_digest"]
+    if isinstance(got, bytes):
+        got = got.decode("utf-8", "replace")
+    from ...registration.stats.io import alignment_digest
+
+    with h5py.File(alignment_path, "r") as af:
+        ds = np.asarray(af["DSframes"], np.float64).ravel()
+        mr = np.asarray(af["motionDSr"], np.float64).ravel()
+        mc = np.asarray(af["motionDSc"], np.float64).ravel()
+    return str(got) == alignment_digest(ds, mr, mc)
+
+
+def _channel_curve(ds: h5py.Dataset, channel: int) -> Optional[np.ndarray]:
+    """Read 1-D gain curve for ``channel`` from a 1-D or 2-D dataset."""
+    arr = np.asarray(ds[()], dtype=np.float64)
+    if arr.ndim == 1:
+        return arr if channel == 0 else None
+    if arr.ndim == 2 and 0 <= channel < arr.shape[0]:
+        return arr[channel]
+    return None
+
+
+def _weighted_mid_gain(
+    g2_c: np.ndarray, g3_c: np.ndarray, ns_c: np.ndarray
+) -> Optional[tuple[float, float]]:
+    """Weighted mean ``(g2, pulse_skew)`` over the middle 50% of groups."""
+    has_slots = np.isfinite(ns_c) & (ns_c > 0)
+    g2_c, g3_c, ns_c = g2_c[has_slots], g3_c[has_slots], ns_c[has_slots]
+    n = g2_c.size
+    if n == 0:
+        return None
+    lo, hi = n // 4, max(n // 4 + 1, (3 * n) // 4)
+    g2_m, g3_m, ns_m = g2_c[lo:hi], g3_c[lo:hi], ns_c[lo:hi]
+    ok = np.isfinite(g2_m) & (g2_m > 0) & (ns_m > 0)
+    if not ok.any():
+        return None
+    w = ns_m[ok]
+    g2_val = float((w * g2_m[ok]).sum() / w.sum())
+    if not (math.isfinite(g2_val) and g2_val > 0):
+        return None
+    ok3 = ok & np.isfinite(g3_m)
+    g3_val = (
+        float((ns_m[ok3] * g3_m[ok3]).sum() / ns_m[ok3].sum())
+        if ok3.any()
+        else float("nan")
+    )
+    skew = (
+        float(np.clip(g3_val / (g2_val * g2_val), 1.0, 3.0))
+        if math.isfinite(g3_val) and g3_val > 0
+        else 1.35
+    )
+    return g2_val, skew
+
+
+def _gain_from_regstats_file(
+    sf: h5py.File, channel: int
+) -> Optional[tuple[float, float]]:
+    """Extract ``(g2, pulse_skew)`` for ``channel`` from open regstats."""
+    grp = sf["gain"]
+    g2_c = _channel_curve(grp["g2"], channel)
+    g3_c = _channel_curve(grp["g3"], channel)
+    ns_c = _channel_curve(grp["n_slots"], channel)
+    if g2_c is None or g3_c is None or ns_c is None:
+        return None
+    return _weighted_mid_gain(g2_c, g3_c, ns_c)
+
+
+def _select_regstats_gain(
+    alignment_path: Optional[Union[str, Path]], channel: int = 0
+) -> tuple[Optional[Path], Optional[tuple[float, float]]]:
+    """First sidecar verified for ``alignment_path`` and ``channel``."""
+    if alignment_path is None or not isinstance(alignment_path, (str, Path)):
+        return None, None
+    ap = Path(alignment_path)
+    for sp in _regstats_candidates(ap):
+        try:
+            with h5py.File(sp, "r") as sf:
+                if not _verify_regstats_digest(sf, ap):
+                    continue
+                gain = _gain_from_regstats_file(sf, channel)
+                if gain is not None:
+                    return sp, gain
+        except (OSError, KeyError, ValueError):
+            continue
+    return None, None
+
+
+def regstats_sidecar(
+    alignment_path: Optional[Union[str, Path]], channel: int = 0
+) -> Optional[Path]:
+    """Verified ``*_REGSTATS*.h5`` sidecar used for ``channel``, or None."""
+    return _select_regstats_gain(alignment_path, channel)[0]
+
+
+def _read_regstats_gain(
+    alignment_path: Optional[Union[str, Path]], channel: int
+) -> Optional[tuple[float, float]]:
+    """Read ``(g2, pulse_skew)`` for ``channel`` from verified regstats."""
+    return _select_regstats_gain(alignment_path, channel)[1]
+
+
+def _raw_cycle_range(
+    layout: RasterLayout,
+    first_line: Optional[float],
+    last_line: Optional[float],
+    max_cycles: int,
+) -> tuple[int, int]:
+    """Fully illuminated cycle range ``[c0, c1)`` for raw gain measurement."""
+    p_cyc = max(1, int(layout.lines_per_cycle))
+    c0 = (
+        max(0, int(math.ceil((float(first_line) - 1.0) / p_cyc)))
+        if first_line is not None
+        else 0
+    )
+    c_lim = layout.num_cycles
+    if last_line is not None:
+        c_end = int(float(last_line) // p_cyc)
+        c_lim = min(c_lim, max(0, c_end))
+    c1 = min(c_lim, c0 + int(max_cycles))
+    if c1 - c0 < 3:
+        # Fallback for short synthetic test layouts spanning partial cycles
+        c0_fb = (
+            max(0, int((float(first_line) - 1.0) // p_cyc))
+            if first_line is not None
+            else 0
+        )
+        c1_fb = min(layout.num_cycles, c0_fb + int(max_cycles))
+        if last_line is not None:
+            c_fb_end = int((float(last_line) - 1.0) // p_cyc) + 1
+            c1_fb = min(c1_fb, max(0, c_fb_end))
+        return c0_fb, c1_fb
+    return c0, c1
+
+
+def _lit_cycles_mask(raw: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Boolean mask over cycles excluding shutter/illumination drop-outs."""
+    n_v = valid.sum(axis=0)
+    has_v = n_v > 0
+    if not has_v.any():
+        return has_v
+    means = np.zeros(raw.shape[1], dtype=np.float64)
+    means[has_v] = np.where(valid, raw.astype(np.float64), 0.0)[
+        :, has_v
+    ].sum(axis=0) / n_v[has_v]
+    pos = means[has_v & (means > 0)]
+    if pos.size == 0:
+        return has_v
+    return has_v & (means >= 0.5 * float(np.median(pos)))
+
+
+def _measure_raw_photon_scale(
+    layout: RasterLayout,
+    channel: int,
+    first_line: Optional[float],
+    last_line: Optional[float],
+    max_cycles: int,
+) -> Optional[tuple[float, float]]:
+    """Measure ``(g2, pulse_skew)`` from raw raster second differences."""
+    n_slots = layout.slot_line.size
+    if (
+        n_slots == 0
+        or layout.lines_per_cycle <= 0
+        or not (0 <= channel < layout.num_channels)
+        or max_cycles < 3
+    ):
+        return None
+    c0, c1 = _raw_cycle_range(layout, first_line, last_line, max_cycles)
+    if c1 - c0 < 3:
+        return None
+    cnt = np.zeros(n_slots, dtype=np.int64)
+    s1 = np.zeros(n_slots, dtype=np.float64)
+    d2_s = np.zeros(n_slots, dtype=np.float64)
+    d3_s = np.zeros(n_slots, dtype=np.float64)
+    for a in range(0, n_slots, 8192):
+        b = min(n_slots, a + 8192)
+        raw = read_raster_samples(layout, (c0, c1), slots=np.arange(a, b))[
+            channel
+        ]
+        valid = raw != INVALID_SAMPLE
+        lit = _lit_cycles_mask(raw, valid)
+        valid = valid & lit[None, :]
+        ok3 = valid[:, 2:] & valid[:, 1:-1] & valid[:, :-2]
+        x = raw.astype(np.float64)
+        d = np.where(ok3, 2.0 * x[:, 1:-1] - x[:, :-2] - x[:, 2:], 0.0)
+        cnt[a:b] = ok3.sum(axis=1)
+        s1[a:b] = np.where(ok3, x[:, 1:-1], 0.0).sum(axis=1)
+        d2_s[a:b] = (d * d).sum(axis=1)
+        d3_s[a:b] = (d * d * d).sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(cnt >= 10, s1 / cnt, np.nan)
+    usable = (cnt >= 10) & np.isfinite(mean) & (mean > 0)
+    if not usable.any():
+        return None
+    lo, hi = np.percentile(mean[usable], [25.0, 75.0])
+    mid = usable & (mean >= lo) & (mean <= hi)
+    denom = 6.0 * float(s1[mid].sum())
+    if not (denom > 0):
+        return None
+    g2 = float(d2_s[mid].sum()) / denom
+    g3 = float(d3_s[mid].sum()) / denom
+    if not (np.isfinite(g2) and g2 > 0):
+        return None
+    skew = (
+        float(np.clip(g3 / (g2 * g2), 1.0, 3.0))
+        if np.isfinite(g3) and g3 > 0
+        else 1.35
+    )
+    return float(g2), skew
+
+
+def measure_trial_photon_scale(
+    layout: RasterLayout,
+    alignment_path: Optional[Union[str, Path]] = None,
+    channel: int = 0,
+    first_line: Optional[float] = None,
+    last_line: Optional[float] = None,
+    max_cycles: int = 500,
+) -> tuple[float, float]:
+    """Measure physical single-photon pulse gain and skewness for a trial.
+
+    Reads from the sibling ``*_REGSTATS-80Hz.h5`` file when present and
+    digest-verified, else measures directly from drift-immune second
+    differences across cycles of ``layout``'s raw raster samples.
+
+    Parameters
+    ----------
+    layout : RasterLayout
+        The recording's layout.
+    alignment_path : str or Path, optional
+        The trial's ``*_ALIGNMENTDATA.h5`` (used to find and verify the
+        sibling ``*_REGSTATS*.h5`` file).
+    channel : int
+        Zero-based file channel to measure.
+    first_line, last_line : float, optional
+        One-based line range of the trial.
+    max_cycles : int
+        Maximum cycles read when measuring directly from raw samples.
+
+    Returns
+    -------
+    photon_scale : float
+        ``g2 = E[A^2] / E[A]`` in raw counts per noise-equivalent photon
+        (``NaN`` when unavailable).
+    pulse_skew : float
+        Dimensionless ``g3 / g2^2`` clipped to ``[1.0, 3.0]`` (``1.35``
+        when unavailable).
+    """
+    reg = _read_regstats_gain(alignment_path, int(channel))
+    if reg is not None:
+        return reg
+    try:
+        raw = _measure_raw_photon_scale(
+            layout, int(channel), first_line, last_line, max_cycles
+        )
+    except OSError:
+        raw = None
+    if raw is not None:
+        return raw
+    return float("nan"), 1.35
+
+
+def _resolve_trial_photon_scale(
+    params: TrialLoadParams,
+    layout: RasterLayout,
+    align_path: Optional[Path],
+    channel: int,
     first_line: float,
     last_line: float,
-    alignment,
+    y: np.ndarray,
+    finv: np.ndarray,
+    q_sp: np.ndarray,
+    k_scale: float,
+) -> tuple[float, float]:
+    """Resolve ``(photon_scale, pulse_skew)`` for :func:`load_trial`."""
+    if params.photon_scale is not None:
+        return float(params.photon_scale), 1.35
+    scale, skew = measure_trial_photon_scale(
+        layout, align_path, channel, first_line, last_line
+    )
+    if not (np.isfinite(scale) and scale > 0) and y.shape[1] > 0:
+        from .solver import estimate_photon_scale
+
+        scale = estimate_photon_scale(
+            y[0], finv, q_sp, kernel_scale=k_scale, deattenuate=True
+        )
+    if not (np.isfinite(scale) and scale > 0):
+        scale = 25.0
+    return float(scale), float(skew)
+
+
+def load_trial(
+    dat_path: str | Path,
+    first_line: float,
+    last_line: float,
+    alignment: TrialAlignment | str | Path,
     sel_pix: np.ndarray,
     warp: Callable,
-    discard_frames,
+    discard_frames: npt.ArrayLike,
     mean_image: np.ndarray,
     roi_masks: Sequence[np.ndarray] = (),
-    params: Optional[TrialLoadParams] = None,
-    device="cpu",
-    dtype=np.float32,
+    params: TrialLoadParams | None = None,
+    device: str | torch.device = "cpu",
+    dtype: npt.DTypeLike = np.float32,
 ) -> TrialData:
-    """Read one SLAP2 trial at the selected pixels (``loadTrial``).
+    """Read one SLAP2 trial at the selected pixels (loadTrial).
 
     Parameters
     ----------
     dat_path : str or Path
-        The trial's raw ``.dat`` file.
+        The trial's raw .dat file.
     first_line, last_line : float
-        One-based line range of the trial (trial table ``first_line`` and
-        ``last_line``; may be fractional).
+        One-based line range of the trial (trial table first_line and
+        last_line; may be fractional).
     alignment : TrialAlignment, str or Path
         The trial's alignment, or its ``*_ALIGNMENTDATA.h5``.
     sel_pix : ndarray of bool
-        ``(rows, cols)`` selected pixels of the path, in the consensus
+        (rows, cols) selected pixels of the path, in the consensus
         frame. The trial's registered frame shares its top left corner; a
         selected pixel beyond it is read where the warp puts it (and is
         without samples, hence filled in, if that is off the raster).
     warp : RigidShift or callable
-        The trial's warp: ``warp(rows, cols)`` gives the zero-based position
+        The trial's warp: warp(rows, cols) gives the zero-based position
         in the trial's registered frame of zero-based consensus points.
     discard_frames : array_like of bool
         Registered frames discarded for motion (from localization).
     mean_image : ndarray
-        ``(rows, cols, channels)`` mean image of the trial aligned to the
+        (rows, cols, channels) mean image of the trial aligned to the
         consensus frame, in the file's channel order (labeled pixels and
         the traces' normalization).
     roi_masks : sequence of ndarray of bool
@@ -2146,7 +2954,7 @@ def load_trial(  # noqa: C901
     device : str or torch.device
         Where frames are formed and interpolated.
     dtype : numpy dtype
-        Precision of ``y`` and ``finv`` (float64 reproduces MATLAB to
+        Precision of y and finv (float64 reproduces MATLAB to
         rounding error; float32 halves the memory).
 
     Returns
@@ -2180,12 +2988,12 @@ def load_trial(  # noqa: C901
         raise ValueError(f"the mean image must have {n_ch} channels")
     line_rate = 1.0 / layout.line_period_s
     dt = line_rate / p.analyze_hz
-    dtk = int(math.ceil(dt))
+    dtk = math.ceil(dt)
     lines = frame_lines(float(first_line), float(last_line), dt)
     n_f = lines.size
 
     ds = alignment.ds_frames
-    kernel = max(int(math.ceil(line_rate / alignment.align_hz)), dtk)
+    kernel = max(math.ceil(line_rate / alignment.align_hz), dtk)
     comp, mot_r, mot_c = online_compensation(
         alignment,
         layout,
@@ -2259,9 +3067,7 @@ def load_trial(  # noqa: C901
     pixel_rc = np.stack([rows_s, cols_s], 1)
     r_t, c_t = warp(rows_s.astype(np.float64), cols_s.astype(np.float64))
     q_idx = qpos[rows_s, cols_s]
-    q_sp = _mean_bilinear_q(
-        r_d[q_idx], c_d[q_idx], motion_r, motion_c, ~discard
-    )
+    q_sp = _mean_bilinear_q(r_d[q_idx], c_d[q_idx], motion_r, motion_c, ~discard)
     k_scale = (
         _kernel_scale(dtk, layout.lines_per_cycle, exclusive=True)
         if p.variance_mode == "kernel"

@@ -5,17 +5,15 @@ Loading belongs to band.inputs; sparse projection to band.operators.
 
 from __future__ import annotations
 
-from typing import Tuple
-
 import numpy as np
-import scipy.ndimage as ndimage
+from scipy import ndimage
 
 
 def ref_pixs_to_drc(
     ref_pixs: np.ndarray,
     dmd_pixels_per_column: int,
     dmd_pixels_per_row: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Map flat reference-pixel indices to DMD (depth, column, row) indices.
 
     Parameters
@@ -34,9 +32,7 @@ def ref_pixs_to_drc(
     plane = int(dmd_pixels_per_column) * int(dmd_pixels_per_row)
     npc = int(dmd_pixels_per_column)
     ref_d = np.floor_divide(ref_pixs, plane).astype(np.int32)
-    ref_c = np.floor_divide(
-        ref_pixs - ref_d.astype(np.int64) * plane, npc
-    ).astype(np.int32)
+    ref_c = np.floor_divide(ref_pixs - ref_d.astype(np.int64) * plane, npc).astype(np.int32)
     ref_r = np.mod(ref_pixs, npc).astype(np.int32)
     return ref_d, ref_c, ref_r
 
@@ -47,7 +43,7 @@ def build_subsample_matrix_inds(
 ) -> np.ndarray:
     """Build the superpixel -> reference-pixel index map for one DMD.
 
-    For each superpixel, picks the element at index ``len(open_pixs) // 2``
+    For each superpixel, picks the element at index len(open_pixs) // 2
     in sparse-mask order, for both odd and even counts; values are not sorted.
 
     Parameters
@@ -55,12 +51,12 @@ def build_subsample_matrix_inds(
     all_super_pixel_ids : ndarray of shape (n_superpixels, 1)
         Superpixel ids for this DMD.
     sparse_mask_inds : ndarray of shape (N, 2)
-        ``[open_pixel (1-based), superpixel_id (1-based)]`` rows.
+        [open_pixel (1-based), superpixel_id (1-based)] rows.
 
     Returns
     -------
     ndarray of shape (n_superpixels, 2), int32
-        ``[ref_pixel (0-based), superpixel_id (1-based)]`` per superpixel.
+        [ref_pixel (0-based), superpixel_id (1-based)] per superpixel.
     """
     num_super_pixels = all_super_pixel_ids.shape[0]
     out = np.zeros((num_super_pixels, 2), dtype=np.int32)
@@ -74,7 +70,13 @@ def build_subsample_matrix_inds(
 
 
 def _pad_to(psf2d: np.ndarray, height: int, width: int) -> np.ndarray:
-    """Center-pad a 2-D PSF to ``(height, width)`` with its minimum value."""
+    """Center-pad a 2-D PSF to (height, width) with its minimum value.
+
+    Returns
+    -------
+    ndarray
+        The padded PSF of shape (height, width).
+    """
     ph, pw = psf2d.shape
     pad_r = (height - ph) // 2
     pad_c = (width - pw) // 2
@@ -86,7 +88,13 @@ def _pad_to(psf2d: np.ndarray, height: int, width: int) -> np.ndarray:
 
 
 def build_combined_psf(psfs: list) -> np.ndarray:
-    """Stack per-DMD PSFs into a ``(n_dmds, H, W)`` array, center-padded."""
+    """Stack per-DMD PSFs into a (n_dmds, H, W) array, center-padded.
+
+    Returns
+    -------
+    ndarray of float32
+        Combined PSFs of shape (n_dmds, H, W).
+    """
     height = max(p.shape[0] for p in psfs)
     width = max(p.shape[1] for p in psfs)
     combined = np.zeros((len(psfs), height, width), dtype=np.float32)
@@ -96,7 +104,7 @@ def build_combined_psf(psfs: list) -> np.ndarray:
 
 
 def threshold_and_crop_psf(psf2d: np.ndarray) -> np.ndarray:
-    """Zero values below ``max * exp(-3)`` and crop boundary zeros.
+    """Zero values below max * exp(-3) and crop boundary zeros.
 
     Parameters
     ----------
@@ -128,7 +136,7 @@ def build_selected_pixel_mask(
     dmd_pixels_per_column: int,
     dmd_pixels_per_row: int,
     psf2d: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Build the selected-pixel support mask over all kept motion shifts.
 
     Marks every reference pixel shifted by each kept 2-D motion bin, then
@@ -148,13 +156,11 @@ def build_selected_pixel_mask(
     Returns
     -------
     sel_pix_mask : ndarray of bool
-        ``(num_fast_zs, dmd_pixels_per_column, dmd_pixels_per_row)`` support.
+        (num_fast_zs, dmd_pixels_per_column, dmd_pixels_per_row) support.
     sel_pix_idxs : ndarray of int
         Flattened indices of the selected pixels.
     """
-    sel_pix_mask = np.zeros(
-        (num_fast_zs, dmd_pixels_per_column, dmd_pixels_per_row), dtype=bool
-    )
+    sel_pix_mask = np.zeros((num_fast_zs, dmd_pixels_per_column, dmd_pixels_per_row), dtype=bool)
     for i in range(len(unique_motion_to_keep_yx)):
         sel_pix_mask[
             ref_d,
@@ -174,7 +180,7 @@ def pixel_coords_from_idxs(
     dmd_pixels_per_column: int,
     dmd_pixels_per_row: int,
 ) -> np.ndarray:
-    """Convert flat selected-pixel indices to ``[z, row, col]`` coordinates.
+    """Convert flat selected-pixel indices to [z, row, col] coordinates.
 
     Parameters
     ----------
@@ -186,7 +192,7 @@ def pixel_coords_from_idxs(
     Returns
     -------
     ndarray of shape (n_sel, 3), int32
-        ``[z, row, col]`` per selected pixel.
+        [z, row, col] per selected pixel.
     """
     plane_size = dmd_pixels_per_column * dmd_pixels_per_row
     pixel_coords = np.empty((len(sel_pix_idxs), 3), dtype=np.int32)
@@ -202,8 +208,8 @@ def selected_pixels_2d_for_plane(
     plane_z: int,
     dmd_pixels_per_column: int,
     dmd_pixels_per_row: int,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Return the in-plane ``[row, col]`` coords of one z-plane's pixels.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the in-plane [row, col] coords of one z-plane's pixels.
 
     Parameters
     ----------
@@ -217,18 +223,16 @@ def selected_pixels_2d_for_plane(
     Returns
     -------
     z_idxs : ndarray
-        Positions (into ``sel_pix_idxs``) of pixels in ``plane_z``.
+        Positions (into sel_pix_idxs) of pixels in plane_z.
     sel_pixels_2d : ndarray of shape (n_plane, 2)
-        ``[row, col]`` coordinates of those pixels.
+        [row, col] coordinates of those pixels.
     """
     plane_size = dmd_pixels_per_column * dmd_pixels_per_row
     sel_pix_z = sel_pix_idxs // plane_size
     sel_pix_remainder = sel_pix_idxs % plane_size
     z_idxs = np.flatnonzero(sel_pix_z == plane_z)
-    sel_pixels_2d = np.column_stack(
-        [
-            sel_pix_remainder[z_idxs] // dmd_pixels_per_row,
-            sel_pix_remainder[z_idxs] % dmd_pixels_per_row,
-        ]
-    )
+    sel_pixels_2d = np.column_stack([
+        sel_pix_remainder[z_idxs] // dmd_pixels_per_row,
+        sel_pix_remainder[z_idxs] % dmd_pixels_per_row,
+    ])
     return z_idxs, sel_pixels_2d

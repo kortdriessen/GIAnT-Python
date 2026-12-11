@@ -3,7 +3,7 @@ message: "If you use this software, please cite the GIAnT preprint given under p
 authors:
 - given-names: "Allen Institute for Neural Dynamics"
 title: "GIAnT-python"
-version: "v0.1.10"
+version: "v0.1.14"
 date-release: 2026-03-27
 url: "https://github.com/AllenNeuralDynamics/GIAnT-python"
 preferred-citation:

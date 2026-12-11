@@ -10,11 +10,11 @@ computed by the same code on the same inputs as in one process, and so does
 not depend on the number of workers.
 
 The workers are spawned, so a script that starts a readout with more than
-one worker must do so under ``if __name__ == "__main__":`` (each worker
+one worker must do so under if __name__ == "__main__": (each worker
 imports the script's module). With one worker everything runs in the
 calling process and nothing is started. That is also what happens, whatever
 the number of workers, in a daemonic process (such as a
-``multiprocessing.Pool`` worker), which cannot start processes of its own,
+multiprocessing.Pool worker), which cannot start processes of its own,
 and, with a warning, when the workers cannot be started (for example from
 a script read from standard input, which they cannot import).
 """
@@ -28,7 +28,9 @@ import os
 import sys
 import warnings
 from collections import deque
-from concurrent.futures import Future, ProcessPoolExecutor
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Executor, Future, ProcessPoolExecutor
+from typing import Any
 
 from ..parallel import THREAD_VARS, spawn_pool, stop_pool
 
@@ -39,20 +41,25 @@ WINDOWS_MAX_WORKERS = 61
 """The most workers a process pool takes on Windows."""
 
 
-def n_workers(workers) -> int:
-    """The number of workers to use.
+def n_workers(workers: int | None) -> int:
+    """Return the number of workers to use.
 
     Parameters
     ----------
     workers : int or None
         None: up to :data:`DEFAULT_WORKERS`, one per CPU. A number is
-        taken as by ``int`` (at least 1); on Windows at most
+        taken as by int (at least 1); on Windows at most
         :data:`WINDOWS_MAX_WORKERS`.
+
+    Returns
+    -------
+    int
+        The number of workers to use.
 
     Raises
     ------
     ValueError
-        If ``workers`` is not None and not a number ``int`` takes.
+        If workers is not None and not a number int takes.
     """
     if workers is None:
         n = min(DEFAULT_WORKERS, os.cpu_count() or 1)
@@ -60,9 +67,7 @@ def n_workers(workers) -> int:
         try:
             n = int(workers)
         except (TypeError, ValueError, OverflowError) as e:
-            raise ValueError(
-                f"workers must be a whole number or None, not {workers!r}"
-            ) from e
+            raise ValueError(f"workers must be a whole number or None, not {workers!r}") from e
     n = max(1, n)
     if sys.platform == "win32":
         n = min(n, WINDOWS_MAX_WORKERS)
@@ -70,15 +75,22 @@ def n_workers(workers) -> int:
 
 
 def _check_started(reports: list, n: int) -> None:
-    """Raise unless ``reports`` (the workers' start reports of
-    :func:`~giant_python.parallel.spawn_pool`) come from ``n`` distinct
+    """Raise unless the workers started as asked.
+
+    reports (the workers' start reports of
+    :func:`~giant_python.parallel.spawn_pool`) must come from n distinct
     workers, each with the thread variables at 1 and, where its BLAS
-    thread counts could be read, one BLAS thread."""
+    thread counts could be read, one BLAS thread.
+
+    Raises
+    ------
+    RuntimeError
+        If the reports do not come from n distinct workers, or a worker
+        started without one BLAS/OpenMP thread.
+    """
     pids = {r["pid"] for r in reports}
     if len(pids) != n:
-        raise RuntimeError(
-            f"{len(pids)} of the {n} worker processes started together"
-        )
+        raise RuntimeError(f"{len(pids)} of the {n} worker processes started together")
     bad = [
         r
         for r in reports
@@ -86,27 +98,27 @@ def _check_started(reports: list, n: int) -> None:
         or any(c != 1 for c in (r["blas"] or {}).values())
     ]
     if bad:
-        raise RuntimeError(
-            "worker processes started without one BLAS/OpenMP thread "
-            f"each: {bad}"
-        )
+        raise RuntimeError(f"worker processes started without one BLAS/OpenMP thread each: {bad}")
 
 
 def _worker_init() -> None:
-    """A worker's initializer. It ignores the keyboard interrupt, which a
+    """Initialize a worker.
+
+    It ignores the keyboard interrupt, which a
     terminal sends to the workers as well: the calling process handles it
     and stops them, and a worker interrupted while it hands over a result
     could leave the pool, and with it the command, waiting for the rest.
     And it loads numpy, and with it its BLAS, so that the worker's start
-    report can read the BLAS thread count."""
+    report can read the BLAS thread count.
+    """
     import signal
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     import numpy  # noqa: F401
 
 
-def make_pool(workers) -> ProcessPoolExecutor | None:
-    """Worker processes for the readout, or None for one worker.
+def make_pool(workers: int | None) -> ProcessPoolExecutor | None:
+    """Return worker processes for the readout, or None for one worker.
 
     The workers are spawned (not forked: a forked worker would inherit the
     numerical libraries' thread pools) with the thread variables of those
@@ -124,12 +136,17 @@ def make_pool(workers) -> ProcessPoolExecutor | None:
     workers : int or None
         See :func:`n_workers`.
 
+    Returns
+    -------
+    concurrent.futures.ProcessPoolExecutor or None
+        The started worker pool, or None when there is one worker.
+
     Raises
     ------
     RuntimeError
         If the workers do not all start in time, or one did not start
         with the thread variables at 1 and one OpenBLAS thread.
-    """
+    """  # noqa: DOC502
     n = n_workers(workers)
     if n <= 1:
         return None
@@ -143,10 +160,17 @@ def make_pool(workers) -> ProcessPoolExecutor | None:
     return pool
 
 
-def _pool_workers(pool) -> int:
-    """The number of workers of an executor (or of a :class:`LazyPool`):
-    its ``_max_workers``, as the standard library's executors have it; an
-    executor without one counts as one worker."""
+def _pool_workers(pool: Executor | LazyPool) -> int:
+    """Return the number of workers of an executor (or of a :class:`LazyPool`).
+
+    This is its _max_workers, as the standard library's executors have it; an
+    executor without one counts as one worker.
+
+    Returns
+    -------
+    int
+        The number of workers (at least 1).
+    """
     if isinstance(pool, LazyPool):
         return pool.max_workers
     return max(1, int(getattr(pool, "_max_workers", 1)))
@@ -155,17 +179,22 @@ def _pool_workers(pool) -> int:
 _NO_TASK = object()
 
 
-def ordered_map(pool, func, tasks, ahead: int | None = None):
-    """``func`` of each task, in the order of the tasks.
+def ordered_map(
+    pool: Executor | LazyPool | None,
+    func: Callable[[Any], Any],
+    tasks: Iterable,
+    ahead: int | None = None,
+) -> Iterator[Any]:
+    """Return func of each task, in the order of the tasks.
 
     Without a pool, or with a pool of one worker, each task is made and run
     here, one after the other, and nothing is made ahead. With a pool of
-    more workers, at most ``ahead`` tasks are submitted and not yet taken
+    more workers, at most ahead tasks are submitted and not yet taken
     (default: twice the pool's workers), so that the tasks' inputs are made
     only shortly before they run. When the iteration stops early (a task
     or the caller raises, the caller closes the iterator, or an interrupt)
     the tasks not yet started are cancelled and no more are made; close the
-    iterator (``contextlib.closing``) to stop at once when the caller
+    iterator (contextlib.closing) to stop at once when the caller
     raises. Results are taken in the order of the tasks, so a task's error
     is raised when its turn comes, after the results before it (as when
     the tasks run one after the other); so is an error of the iterable
@@ -178,7 +207,7 @@ def ordered_map(pool, func, tasks, ahead: int | None = None):
     ----------
     pool : concurrent.futures.Executor or LazyPool or None
         A standard-library executor (its number of workers is read from
-        its ``_max_workers``; an executor without that attribute is taken
+        its _max_workers; an executor without that attribute is taken
         to have one worker, and the tasks then run here), a
         :class:`LazyPool`, or None.
     func : callable
@@ -187,22 +216,36 @@ def ordered_map(pool, func, tasks, ahead: int | None = None):
     ahead : int, optional
         A positive integer.
 
+    Returns
+    -------
+    Iterator
+        func of each task, in the order of the tasks.
+
     Raises
     ------
     ValueError
-        If ``ahead`` is not a positive integer.
+        If ahead is not a positive integer.
     """
     if ahead is not None and (
-        isinstance(ahead, bool)
-        or not isinstance(ahead, numbers.Integral)
-        or ahead < 1
+        isinstance(ahead, bool) or not isinstance(ahead, numbers.Integral) or ahead < 1
     ):
         raise ValueError(f"ahead must be a positive integer, not {ahead!r}")
     return _ordered(pool, func, tasks, ahead)
 
 
-def _ordered(pool, func, tasks, ahead):
-    """The generator of :func:`ordered_map`."""
+def _ordered(
+    pool: Executor | LazyPool | None,
+    func: Callable[[Any], Any],
+    tasks: Iterable,
+    ahead: int | None,
+) -> Iterator[Any]:
+    """Generate the results of :func:`ordered_map`.
+
+    Yields
+    ------
+    object
+        func of each task, in the order of the tasks.
+    """
     tasks = iter(tasks)
     first = next(tasks, _NO_TASK)
     if first is _NO_TASK:
@@ -219,9 +262,22 @@ def _ordered(pool, func, tasks, ahead):
     yield from _ordered_ahead(pool, func, tasks, ahead)
 
 
-def _ordered_ahead(pool, func, tasks, ahead: int):
-    """:func:`ordered_map` with worker processes: the results in order,
-    at most ``ahead`` tasks submitted and not yet taken."""
+def _ordered_ahead(
+    pool: Executor | LazyPool,
+    func: Callable[[Any], Any],
+    tasks: Iterator,
+    ahead: int,
+) -> Iterator[Any]:
+    """Run :func:`ordered_map` with worker processes.
+
+    The results are in order, with
+    at most ahead tasks submitted and not yet taken.
+
+    Yields
+    ------
+    object
+        func of each task, in the order of the tasks.
+    """
     pending: deque = deque()
     failed = None
     try:
@@ -254,14 +310,15 @@ def _ordered_ahead(pool, func, tasks, ahead: int):
 
 
 class LazyPool:
-    """Worker processes started when the first task is submitted (a readout
-    that reuses its cached images and runs no permutations starts none);
-    with one worker, tasks run here. They also run here when this process
+    """Worker processes started when the first task is submitted.
+
+    A readout that reuses its cached images and runs no permutations starts
+    none; with one worker, tasks run here. They also run here when this process
     is daemonic (it may not have children) and, after a warning, when the
     workers cannot be started (:func:`make_pool` fails with an OSError or
     a RuntimeError); in a spawned process that is still importing its main
-    module (the worker of a script that starts a readout outside ``if
-    __name__ == "__main__":``) that error is raised as it is, so that such
+    module (the worker of a script that starts a readout outside if
+    __name__ == "__main__":) that error is raised as it is, so that such
     a worker ends instead of running the caller's script again.
 
     Parameters
@@ -280,12 +337,35 @@ class LazyPool:
 
     @property
     def max_workers(self) -> int:
-        """The number of workers (:func:`n_workers`; 1 once the workers
-        could not be started)."""
+        """The number of workers (:func:`n_workers`).
+
+        It is 1 once the workers
+        could not be started.
+
+        Returns
+        -------
+        int
+            The number of workers.
+        """
         return 1 if self._here else n_workers(self._workers)
 
-    def _start(self):
-        """The workers' pool, or None when the tasks are to run here."""
+    def _start(self) -> ProcessPoolExecutor | None:
+        """Return the workers' pool, or None when the tasks are to run here.
+
+        Returns
+        -------
+        concurrent.futures.ProcessPoolExecutor or None
+            The started pool, or None when the tasks are to run here.
+
+        Raises
+        ------
+        OSError
+            If the workers cannot be started, in a spawned process that is
+            still importing its main module.
+        RuntimeError
+            If the workers cannot be started, in a spawned process that is
+            still importing its main module.
+        """
         proc = multiprocessing.current_process()
         if proc.daemon:
             return None
@@ -304,17 +384,28 @@ class LazyPool:
             return None
 
     def start(self) -> bool:
-        """Start the workers now, if there are to be any and they are not
-        started yet (as the first :meth:`submit` does); whether tasks go
-        to workers."""
+        """Start the workers now, if there are to be any and they are not started yet.
+
+        This is what the first :meth:`submit` does.
+
+        Returns
+        -------
+        bool
+            Whether tasks go to workers.
+        """
         if self.max_workers > 1 and self._pool is None:
             self._pool = self._start()
             self._here = self._pool is None
         return self._pool is not None
 
-    def submit(self, func, *args) -> Future:
-        """Submit ``func(*args)``; returns a future (already done when the
-        task ran here)."""
+    def submit(self, func: Callable[..., Any], *args: object) -> Future:
+        """Submit ``func(*args)``.
+
+        Returns
+        -------
+        concurrent.futures.Future
+            A future (already done when the task ran here).
+        """
         if not self.start():
             fut: Future = Future()
             try:
@@ -325,15 +416,18 @@ class LazyPool:
         return self._pool.submit(func, *args)
 
     def shutdown(self, cancel: bool = False) -> None:
-        """Stop the workers (if any were started): after their tasks, or
-        with ``cancel`` without waiting for them
+        """Stop the workers (if any were started).
+
+        They stop after their tasks, or
+        with cancel without waiting for them
         (:func:`~giant_python.parallel.stop_pool`: the workers end once
         the tasks they hold have, those they are at and the few the
         executor has already queued for them; they are not killed, since
         a worker killed while it hands over an image can leave the pool
         waiting for the rest of it; the Python process itself ends only
         once they have). Tasks still waiting are cancelled by whoever
-        submitted them, as :func:`ordered_map` does when it is closed."""
+        submitted them, as :func:`ordered_map` does when it is closed.
+        """
         pool, self._pool = self._pool, None
         if pool is None:
             return

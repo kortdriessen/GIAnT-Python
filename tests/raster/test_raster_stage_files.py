@@ -1,5 +1,9 @@
-"""Tests of the files SILo's stages hand to each other: per-trial
-localization files and seeds files."""
+"""Tests of the files SILo's stages hand to each other.
+
+These are per-trial localization files and seeds files.
+"""
+
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -15,7 +19,7 @@ from giant_python.extraction.raster.stage_files import (
 )
 
 
-def test_localization_round_trip(tmp_path):
+def test_localization_round_trip(tmp_path: Path) -> None:
     """Images, discards and peaks come back; peaks can be added later."""
     rng = np.random.default_rng(0)
     mean_im = rng.random((6, 7, 2)).astype(np.float32)
@@ -23,9 +27,7 @@ def test_localization_round_trip(tmp_path):
     act_im[0, 0] = np.nan
     discard = rng.random(40) < 0.2
     path = tmp_path / "loc.h5"
-    write_localization(
-        path, mean_im, act_im, act_im * 2, discard, None, {"trial": 3}
-    )
+    write_localization(path, mean_im, act_im, act_im * 2, discard, None, {"trial": 3})
     rec = read_localization(path)
     np.testing.assert_array_equal(rec.mean_im, mean_im)
     assert rec.mean_im.dtype == np.float32
@@ -46,13 +48,11 @@ def test_localization_round_trip(tmp_path):
     np.testing.assert_array_equal(images.peaks, peaks)
     assert not list(tmp_path.glob("*.partial"))
     # a new localization replaces the earlier one's peaks
-    write_localization(
-        path, mean_im, act_im, act_im, discard, None, {"trial": 3}
-    )
+    write_localization(path, mean_im, act_im, act_im, discard, None, {"trial": 3})
     assert not side.exists() and read_localization(path).peaks is None
 
 
-def test_localization_format_checks(tmp_path):
+def test_localization_format_checks(tmp_path: Path) -> None:
     """Other files are refused; a missing file has no attributes."""
     with h5py.File(tmp_path / "other.h5", "w") as f:
         f.attrs["format"] = "other"
@@ -76,7 +76,7 @@ def test_localization_format_checks(tmp_path):
         read_localization(path)
 
 
-def test_seeds(tmp_path):
+def test_seeds(tmp_path: Path) -> None:
     """Seeds per path, one-based (MATLAB's thetaf) or zero-based."""
     seeds = np.array([[2.0, 10.0, 20.0, 0.5], [1.0, 3.0, 4.0, 0.4]])
     write_seeds(tmp_path / "s1.h5", {2: seeds}, index_base=1)
@@ -90,7 +90,7 @@ def test_seeds(tmp_path):
         write_seeds(tmp_path / "bad.h5", {1: seeds}, index_base=2)
 
 
-def test_recording_ids(tmp_path):
+def test_recording_ids(tmp_path: Path) -> None:
     """A recording's files: CYCLE segments and .meta; a missing one raises."""
     from giant_python.pipeline.silo_session import recording_ids
 

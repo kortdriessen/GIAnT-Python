@@ -1,10 +1,13 @@
 """The growth schedule: wide search, scheduler pieces, end to end."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
 from giant_python.io.hdf5 import load_struct_h5
+from giant_python.io.slap2_raster import RasterLayout
 from giant_python.registration import multiroi
 from giant_python.registration.growth import (
     GROWN,
@@ -26,15 +29,13 @@ from giant_python.registration.template import (
 from .synthetic import make_layout, write_recording
 
 
-def test_wide_correlation_equals_matrix_form():
+def test_wide_correlation_equals_matrix_form() -> None:
     """FFT correlation over the padded template equals the GEMM form."""
     rng = np.random.default_rng(0)
     h, w, m = 14, 19, 4
     tmpl = rng.random((h + 2 * m, w + 2 * m)) * 10
     tmpl[rng.random(tmpl.shape) < 0.15] = np.nan
-    frame = tmpl[m + 1 : m + 1 + h, m - 2 : m - 2 + w] + rng.normal(
-        0, 0.3, (h, w)
-    )
+    frame = tmpl[m + 1 : m + 1 + h, m - 2 : m - 2 + w] + rng.normal(0, 0.3, (h, w))
     frame[rng.random(frame.shape) < 0.3] = np.nan
     fresh = np.where(np.isnan(frame), 0, rng.random((h, w)) + 0.5)
     wide = wide_correlation(
@@ -61,7 +62,7 @@ def test_wide_correlation_equals_matrix_form():
     assert (r - m, c - m) == (1, -2)
 
 
-def test_peak_margin_and_runs():
+def test_peak_margin_and_runs() -> None:
     """Margin excludes the peak's neighbourhood; runs of True."""
     corr = torch.zeros(1, 9, 9, dtype=torch.float64)
     corr[0, 4, 4] = 1.0
@@ -72,7 +73,7 @@ def test_peak_margin_and_runs():
     assert _runs(mask) == [(1, 3), (5, 6), (7, 10)]
 
 
-def test_template_update_adds_and_removes():
+def test_template_update_adds_and_removes() -> None:
     """Batch add then remove restores the sums."""
     total = torch.ones(3, 3, dtype=torch.float64) * 4
     count = torch.ones(3, 3, dtype=torch.float64)
@@ -86,15 +87,13 @@ def test_template_update_adds_and_removes():
     torch.testing.assert_close(state.count, count)
 
 
-def test_seeds_from_consensus():
+def test_seeds_from_consensus() -> None:
     """Seeds are the nearest DS frames, with MATLAB's motion sign."""
     init = np.array([105, 300, 501, 700])
     ds = np.arange(1, 800, 20)
     mot = np.zeros((2, 4, 4))
     mot[:, 0, 2] = [1.4, -2.6]
-    cons = ConsensusResult(
-        np.eye(4), mot, reference=2, members=np.array([0, 2])
-    )
+    cons = ConsensusResult(np.eye(4), mot, reference=2, members=np.array([0, 2]))
     seeds, cands, indep = seeds_from_consensus(cons, init, ds, reach=30)
     assert seeds == [(5, -1, 3), (25, 0, 0)]
     assert cands == [15, 35]
@@ -102,15 +101,25 @@ def test_seeds_from_consensus():
 
 
 @pytest.fixture(scope="module")
-def plain_recording(tmp_path_factory):
-    """Synthetic recording without online offsets."""
+def plain_recording(tmp_path_factory: pytest.TempPathFactory) -> tuple[RasterLayout, np.ndarray]:
+    """Synthetic recording without online offsets.
+
+    Returns
+    -------
+    tuple[RasterLayout, np.ndarray]
+        (layout, truth): the recording's layout and the truth written with it.
+    """
     path = tmp_path_factory.mktemp("rec") / "grow_DMD1-TRIAL000001.dat"
     layout = make_layout(path, n_cycles=1400, seed=5)
     truth = write_recording(layout, seed=6)
     return layout, truth
 
 
-def test_grow_matches_sequential(plain_recording, tmp_path, monkeypatch):
+def test_grow_matches_sequential(
+    plain_recording: tuple[RasterLayout, np.ndarray],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Growth aligns every frame, like sequential, and saves its record."""
     layout, _ = plain_recording
     monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
@@ -140,7 +149,9 @@ def test_grow_matches_sequential(plain_recording, tmp_path, monkeypatch):
     assert qc["seedsAccepted"].item() == g.seeds_accepted
 
 
-def test_junction_regrows_a_wrong_island(plain_recording, monkeypatch):
+def test_junction_regrows_a_wrong_island(
+    plain_recording: tuple[RasterLayout, np.ndarray], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An island shifted by 2 px is realigned from its neighbour."""
     from giant_python.registration.growth import FrameCache, Grower
     from giant_python.registration.multiroi import build_template, open_trial
@@ -149,15 +160,11 @@ def test_junction_regrows_a_wrong_island(plain_recording, monkeypatch):
     layout, _ = plain_recording
     monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
     params = multiroi.MultiRoiRegistrationParams(maxshift=6, schedule="grow")
-    lay, former, init, ds, dt = open_trial(
-        layout.files[0], 1, 9000, params, torch.device("cpu")
-    )
+    lay, former, init, ds, dt = open_trial(layout.files[0], 1, 9000, params, torch.device("cpu"))
     source = make_source(lay, former, 1, 9000, init, ds, dt, False)
     state, cons = build_template(source, init, params, torch.float32)
     seeds, cands, indep = seeds_from_consensus(cons, init, ds)
-    grower = Grower(
-        FrameCache(source, ds), state, params, seeds, cands, independent=indep
-    )
+    grower = Grower(FrameCache(source, ds), state, params, seeds, cands, independent=indep)
     motion, _ = grower.run()
     good = motion.copy()
     bad = np.arange(200, 240)
@@ -179,15 +186,21 @@ def test_junction_regrows_a_wrong_island(plain_recording, monkeypatch):
     assert err.max() < 0.2
 
 
-def test_sub_round_ends_when_seeds_align_the_last_frame(monkeypatch):
+def test_sub_round_ends_when_seeds_align_the_last_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     """Seeds that align the last unaligned frame end the sub-round."""
     from giant_python.registration.growth import Grower
 
     class Frames:
         """Stands in for a frame cache; only its length is used."""
 
-        def __len__(self):
-            """Five frames."""
+        def __len__(self) -> int:
+            """Five frames.
+
+            Returns
+            -------
+            int
+                The frame count, 5.
+            """
             return 5
 
     params = multiroi.MultiRoiRegistrationParams(schedule="grow")
@@ -196,7 +209,7 @@ def test_sub_round_ends_when_seeds_align_the_last_frame(monkeypatch):
     grower.motion[:4] = 0.0
     grower.root[:4] = 0
 
-    def seed(ks):
+    def seed(ks: list[int]) -> None:
         """Align the candidates, as an accepted wide search would."""
         grower.aligned[ks] = True
         grower.motion[ks] = 0.0
@@ -208,12 +221,13 @@ def test_sub_round_ends_when_seeds_align_the_last_frame(monkeypatch):
 
 
 def test_growth_handles_a_frame_without_valid_samples(
-    plain_recording, monkeypatch
-):
-    """Inside the grower, a frame whose correlation is undefined keeps its
-    anchor's motion and does not stop a realignment chain.
+    plain_recording: tuple[RasterLayout, np.ndarray], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside the grower, a frame whose correlation is undefined keeps its anchor's motion.
 
-    (``register_grow`` leaves frames without samples out beforehand; this
+    It does not stop a realignment chain.
+
+    (register_grow leaves frames without samples out beforehand; this
     covers frames whose correlation is undefined for other reasons.)
     """
     from giant_python.registration.growth import FrameCache, Grower
@@ -223,9 +237,7 @@ def test_growth_handles_a_frame_without_valid_samples(
     layout, _ = plain_recording
     monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
     params = multiroi.MultiRoiRegistrationParams(maxshift=6, schedule="grow")
-    lay, former, init, ds, dt = open_trial(
-        layout.files[0], 1, 9000, params, torch.device("cpu")
-    )
+    lay, former, init, ds, dt = open_trial(layout.files[0], 1, 9000, params, torch.device("cpu"))
     source = make_source(lay, former, 1, 9000, init, ds, dt, False)
     state, cons = build_template(source, init, params, torch.float32)
     seeds, cands, indep = seeds_from_consensus(cons, init, ds)
@@ -244,43 +256,42 @@ def test_growth_handles_a_frame_without_valid_samples(
     assert np.isnan(peak[0])
 
 
-def test_consensus_seeds_stay_within_maxshift(plain_recording, monkeypatch):
-    """Seeds start inside the padded template even when the consensus
-    motion (up to ``init_search``) exceeds ``maxshift``."""
+def test_consensus_seeds_stay_within_maxshift(
+    plain_recording: tuple[RasterLayout, np.ndarray], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seeds start inside the padded template even when the consensus motion exceeds maxshift.
+
+    The consensus motion goes up to init_search.
+    """
     from giant_python.registration.growth import FrameCache, Grower
     from giant_python.registration.multiroi import build_template, open_trial
     from giant_python.registration.sources import make_source
 
     layout, _ = plain_recording
     monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
-    params = multiroi.MultiRoiRegistrationParams(
-        maxshift=2, init_search=3, schedule="grow"
-    )
-    lay, former, init, ds, dt = open_trial(
-        layout.files[0], 1, 3000, params, torch.device("cpu")
-    )
+    params = multiroi.MultiRoiRegistrationParams(maxshift=2, init_search=3, schedule="grow")
+    lay, former, init, ds, dt = open_trial(layout.files[0], 1, 3000, params, torch.device("cpu"))
     source = make_source(lay, former, 1, 3000, init, ds, dt, False)
-    state, cons = build_template(source, init, params, torch.float32)
+    state, _cons = build_template(source, init, params, torch.float32)
     grower = Grower(FrameCache(source, ds), state, params, [(10, 3, -3)], [])
     assert grower.seeds == [(10, 2, -2)]
     grower._seed_round()
     assert grower.aligned[10] and np.all(np.isfinite(grower.motion[10]))
 
 
-def test_seed_candidates_are_listed_once():
+def test_seed_candidates_are_listed_once() -> None:
     """Initial frames nearest the same DS frame give one candidate."""
     init = np.array([2, 4, 6, 105])
     ds = np.arange(1, 200, 20)
-    cons = ConsensusResult(
-        np.eye(4), np.zeros((2, 4, 4)), reference=3, members=np.array([3])
-    )
+    cons = ConsensusResult(np.eye(4), np.zeros((2, 4, 4)), reference=3, members=np.array([3]))
     seeds, cands, _ = seeds_from_consensus(cons, init, ds)
     assert seeds == [(5, 0, 0)] and cands == [0]
 
 
-def test_a_seed_tried_twice_is_added_once(plain_recording, monkeypatch):
-    """A frame passed twice to the wide search adds one contribution to
-    the template, not two."""
+def test_a_seed_tried_twice_is_added_once(
+    plain_recording: tuple[RasterLayout, np.ndarray], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A frame passed twice to the wide search adds one contribution to the template, not two."""
     from giant_python.registration.growth import FrameCache, Grower
     from giant_python.registration.multiroi import build_template, open_trial
     from giant_python.registration.sources import make_source
@@ -288,20 +299,14 @@ def test_a_seed_tried_twice_is_added_once(plain_recording, monkeypatch):
     layout, _ = plain_recording
     monkeypatch.setattr(multiroi, "raster_layout", lambda path: layout)
     params = multiroi.MultiRoiRegistrationParams(maxshift=6, schedule="grow")
-    lay, former, init, ds, dt = open_trial(
-        layout.files[0], 1, 9000, params, torch.device("cpu")
-    )
+    lay, former, init, ds, dt = open_trial(layout.files[0], 1, 9000, params, torch.device("cpu"))
     source = make_source(lay, former, 1, 9000, init, ds, dt, False)
     state, cons = build_template(source, init, params, torch.float32)
     seeds, cands, indep = seeds_from_consensus(cons, init, ds)
-    grower = Grower(
-        FrameCache(source, ds), state, params, seeds, cands, independent=indep
-    )
+    grower = Grower(FrameCache(source, ds), state, params, seeds, cands, independent=indep)
     grower.run()
     peak = np.where(
-        (grower.qc.kind == GROWN)
-        & indep
-        & ~np.isin(np.arange(ds.size), list(grower.tried)),
+        (grower.qc.kind == GROWN) & indep & ~np.isin(np.arange(ds.size), list(grower.tried)),
         grower.qc.peak,
         -np.inf,
     )

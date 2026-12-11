@@ -1,15 +1,15 @@
-"""The F0 network's baselines for SILo (stage ``baseline``).
+"""The F0 network's baselines for SILo (stage baseline).
 
-``slap2-f0 predict-registered`` (slap2-F0-network) writes one
-``<trial>_BASELINE-80Hz.h5`` per registered trial-path. GIAnT-Python does
+slap2-f0 predict-registered (slap2-F0-network) writes one
+<trial>_BASELINE-80Hz.h5 per registered trial-path. GIAnT-Python does
 not import slap2-f0: :func:`predict_baselines` runs its command line, when
 it is installed, for the trial-paths whose baseline file is missing
-(``giant silo --f0-ckpt PATH``). Elsewhere (Code Ocean) the prediction is
-its own step and the files are given with ``--baseline-dir``.
+(giant silo --f0-ckpt PATH). Elsewhere (Code Ocean) the prediction is
+its own step and the files are given with --baseline-dir.
 
 slap2-f0's files do not record how the trial was prepared for the network
 (channel, thresholds). :func:`predict_baselines` therefore writes a record
-beside each file it makes (``<trial>_BASELINE-80Hz.json``: those settings,
+beside each file it makes (<trial>_BASELINE-80Hz.json: those settings,
 the movie, alignment and baseline files' identities, and the checkpoint's
 SHA-256 at prediction time), and :func:`check_baseline_record` refuses a
 baseline whose record does not fit the run. A file without a record (made
@@ -17,7 +17,7 @@ elsewhere) is used as it is: its checkpoint is then known only by the
 path and step the file names.
 
 Files are identified by name, size and modification time. A record written
-with ``digests=True`` also holds each file's SHA-256, so that it still
+with digests=True also holds each file's SHA-256, so that it still
 identifies the files after they are copied or moved (a Code Ocean data
 asset's files carry their upload times): a file whose modification time
 differs is then accepted if its content has the recorded SHA-256.
@@ -32,8 +32,8 @@ import shutil
 import subprocess
 import time
 import warnings
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Optional
 
 from ..models.params import SiloParams
 from .silo_session import SiloSession
@@ -54,8 +54,14 @@ _PREDICTION_SETTINGS = (
 _SHA_CACHE: dict = {}
 
 
-def file_sha256(path) -> str:
-    """A file's SHA-256 (cached per path, size and modification time)."""
+def file_sha256(path: str | Path) -> str:
+    """Return a file's SHA-256 (cached per path, size and modification time).
+
+    Returns
+    -------
+    str
+        The hexadecimal SHA-256 digest of the file's content.
+    """
     path = Path(path)
     st = path.stat()
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
@@ -68,23 +74,42 @@ def file_sha256(path) -> str:
     return _SHA_CACHE[key]
 
 
-def checkpoint_identity(path) -> dict:
-    """A checkpoint's name, size and SHA-256 (cached per path, size and
-    modification time)."""
+def checkpoint_identity(path: str | Path) -> dict:
+    """Return a checkpoint's name, size and SHA-256.
+
+    The SHA-256 is cached per path, size and
+    modification time.
+
+    Returns
+    -------
+    dict
+        name, size (bytes) and sha256 of the checkpoint file.
+    """
     path = Path(path)
     sha = file_sha256(path)
     return {"name": path.name, "size": path.stat().st_size, "sha256": sha}
 
 
-def baseline_path(baseline_dir, movie: Path) -> Path:
-    """The network baseline file of a registered movie."""
+def baseline_path(baseline_dir: str | Path, movie: Path) -> Path:
+    """Return the network baseline file of a registered movie.
+
+    Returns
+    -------
+    Path
+        The baseline file in baseline_dir for movie.
+    """
     from ..extraction.raster.baseline_map import baseline_file
 
     return baseline_file(baseline_dir, Path(movie).name)
 
 
-def f0_command(command: Optional[str] = None) -> str:
-    """The slap2-f0 executable: ``command`` or ``slap2-f0`` on the PATH.
+def f0_command(command: str | None = None) -> str:
+    """Return the slap2-f0 executable: command or slap2-f0 on the PATH.
+
+    Returns
+    -------
+    str
+        The path of the executable.
 
     Raises
     ------
@@ -102,38 +127,63 @@ def f0_command(command: Optional[str] = None) -> str:
 
 
 def record_path(baseline: Path) -> Path:
-    """The record of a baseline file (``<trial>_BASELINE-80Hz.json``)."""
+    """Return the record of a baseline file (<trial>_BASELINE-80Hz.json).
+
+    Returns
+    -------
+    Path
+        The record file beside baseline.
+    """
     return Path(baseline).with_suffix(".json")
 
 
 def _file_id(path: Path) -> dict:
-    """A file's identity (name, size, modification time)."""
+    """Return a file's identity (name, size, modification time).
+
+    Returns
+    -------
+    dict
+        The file's identity (see :func:`~giant_python.pipeline.silo_session.file_id`).
+    """
     from .silo_session import file_id
 
     return file_id(Path(path))
 
 
 def _identity(path: Path, digest: bool) -> dict:
-    """A file's identity for a record: :func:`_file_id`, with its SHA-256
-    when ``digest``."""
+    """Return a file's identity for a record.
+
+    This is :func:`_file_id`, with its SHA-256
+    when digest.
+
+    Returns
+    -------
+    dict
+        The file's identity, with sha256 when digest.
+    """
     out = _file_id(path)
     if digest:
         out["sha256"] = file_sha256(path)
     return out
 
 
-def same_file(recorded: Optional[dict], path: Path) -> bool:
-    """Whether a recorded identity is ``path``'s: the same name and size,
+def same_file(recorded: dict | None, path: Path) -> bool:
+    """Return whether a recorded identity is path's.
+
+    It is when the file has the same name and size,
     and the same modification time, or (a file moved or copied since, e.g.
     into a data asset, whose files carry their upload times) the same
-    SHA-256 when the record has one."""
+    SHA-256 when the record has one.
+
+    Returns
+    -------
+    bool
+        True if the recorded identity is path's.
+    """
     if not recorded:
         return False
     now = _file_id(path)
-    if (
-        recorded.get("name") != now["name"]
-        or recorded.get("size") != now["size"]
-    ):
+    if recorded.get("name") != now["name"] or recorded.get("size") != now["size"]:
         return False
     if recorded.get("mtime_ns") == now["mtime_ns"]:
         return True
@@ -142,7 +192,13 @@ def same_file(recorded: Optional[dict], path: Path) -> bool:
 
 
 def prediction_settings(params: SiloParams) -> dict:
-    """The run's settings that a baseline's prediction depends on."""
+    """Return the run's settings that a baseline's prediction depends on.
+
+    Returns
+    -------
+    dict
+        The value of each prediction setting of params, by name.
+    """
     return {n: getattr(params, n) for n in _PREDICTION_SETTINGS}
 
 
@@ -150,22 +206,27 @@ def write_baseline_record(
     baseline: Path,
     movie: Path,
     alignment: Path,
-    params,
+    params: SiloParams,
     checkpoint: dict,
     done: bool = True,
     digests: bool = False,
 ) -> Path:
     """Record how a baseline file was predicted (see the module).
 
-    Written before the prediction runs with ``done=False`` (the baseline
+    Written before the prediction runs with done=False (the baseline
     file's identity left empty), so that a file written by a prediction
     that then fails or is stopped still has its settings; and again with
     the file's identity once it is there.
 
-    With ``digests`` the baseline, movie and alignment files' identities
+    With digests the baseline, movie and alignment files' identities
     also hold their SHA-256, so that the record still identifies them after
     they are copied or moved to another place (:func:`same_file`), for
     example when the baselines and the registration become data assets.
+
+    Returns
+    -------
+    Path
+        The record file that was written.
     """
     path = record_path(baseline)
     rec = {
@@ -181,9 +242,9 @@ def write_baseline_record(
 
 
 def check_baseline_record(
-    baseline: Path, movie: Optional[Path], alignment: Path, params
-) -> Optional[dict]:
-    """The record of a baseline file, checked against the run.
+    baseline: Path, movie: Path | None, alignment: Path, params: SiloParams
+) -> dict | None:
+    """Return the record of a baseline file, checked against the run.
 
     Returns
     -------
@@ -206,9 +267,7 @@ def check_baseline_record(
     again = f"predict {Path(baseline).name} again (remove it and its record)"
     # a record without the file's identity was written before a prediction
     # that did not finish: the file (written whole by slap2-f0) is its
-    if rec.get("baseline") is not None and not same_file(
-        rec["baseline"], baseline
-    ):
+    if rec.get("baseline") is not None and not same_file(rec["baseline"], baseline):
         raise ValueError(
             f"{path.name} does not describe {Path(baseline).name} (replaced "
             f"since?): remove the record, or {again}"
@@ -228,15 +287,31 @@ def check_baseline_record(
     return rec
 
 
-def _units(session: SiloSession, units=None) -> list:
-    """Kept trial-paths ``(d, t)`` of ``units`` or all."""
+def _units(session: SiloSession, units: Iterable[tuple[int, int]] | None = None) -> list:
+    """Return the kept trial-paths (d, t) of units or all.
+
+    Returns
+    -------
+    list
+        The kept (d, t) trial-paths.
+    """
     from .silo import _units as kept_units
 
     return kept_units(session, units)
 
 
-def missing_baselines(session: SiloSession, baseline_dir, units=None) -> list:
-    """Kept trial-paths without a baseline file: ``[(d, t, movie), ...]``."""
+def missing_baselines(
+    session: SiloSession,
+    baseline_dir: str | Path,
+    units: Iterable[tuple[int, int]] | None = None,
+) -> list:
+    """Return the kept trial-paths without a baseline file.
+
+    Returns
+    -------
+    list
+        [(d, t, movie), ...] of the trial-paths without a baseline file.
+    """
     out = []
     for d, t in _units(session, units):
         movie = session.movie(d, t)
@@ -245,23 +320,37 @@ def missing_baselines(session: SiloSession, baseline_dir, units=None) -> list:
     return out
 
 
-def f0_movie(moco_dir, stem: str) -> Optional[Path]:
-    """The registered movie of a trial that ``predict-registered`` reads:
-    ``.tif`` or ``.h5``, the newer where both exist (slap2-f0's
-    ``registered_movies``)."""
+def f0_movie(moco_dir: str | Path, stem: str) -> Path | None:
+    """Return the registered movie of a trial that predict-registered reads.
+
+    It is the
+    .tif or .h5, the newer where both exist (slap2-f0's
+    registered_movies).
+
+    Returns
+    -------
+    Path or None
+        The movie, or None if the trial has neither.
+    """
     chosen = None
     for ext in (".tif", ".h5"):
         p = Path(moco_dir) / f"{stem}_REGISTERED_DOWNSAMPLED-80Hz{ext}"
-        if p.exists() and (
-            chosen is None or p.stat().st_mtime > chosen.stat().st_mtime
-        ):
+        if p.exists() and (chosen is None or p.stat().st_mtime > chosen.stat().st_mtime):
             chosen = p
     return chosen
 
 
 def _check_movies(session: SiloSession, todo: list) -> None:
-    """Refuse to predict from another movie than SILo reads (a trial with
-    both a TIFF and an HDF5 movie whose newer one is not SILo's)."""
+    """Refuse to predict from another movie than SILo reads.
+
+    This is a trial with
+    both a TIFF and an HDF5 movie whose newer one is not SILo's.
+
+    Raises
+    ------
+    ValueError
+        If slap2-f0 would read another movie of a trial than SILo does.
+    """
     for _, _, movie in todo:
         stem = movie.name[: movie.name.index("_REGISTERED")]
         other = f0_movie(session.moco_dir, stem)
@@ -272,18 +361,31 @@ def _check_movies(session: SiloSession, todo: list) -> None:
             )
 
 
-def _check_kept(session, params, baseline_dir, units, todo, identity):
-    """The baseline files that are kept must fit the run: their records
+def _check_kept(
+    session: SiloSession,
+    params: SiloParams,
+    baseline_dir: str | Path,
+    units: Iterable[tuple[int, int]] | None,
+    todo: set[tuple[int, int]],
+    identity: dict,
+) -> None:
+    """Check that the baseline files that are kept fit the run.
+
+    Their records
     (:func:`check_baseline_record`), and the checkpoint they were predicted
     with must be this one (by its SHA-256), so that one run does not mix
-    the predictions of two models."""
+    the predictions of two models.
+
+    Raises
+    ------
+    ValueError
+        If a kept baseline file was predicted with another checkpoint.
+    """
     for d, t in _units(session, units):
         if (d, t) in todo:
             continue
         base = baseline_path(baseline_dir, session.movie(d, t))
-        rec = check_baseline_record(
-            base, session.movie(d, t), session.alignment(d, t), params
-        )
+        rec = check_baseline_record(base, session.movie(d, t), session.alignment(d, t), params)
         made = (rec or {}).get("checkpoint") or {}
         if made.get("sha256") and made["sha256"] != identity["sha256"]:
             raise ValueError(
@@ -295,7 +397,12 @@ def _check_kept(session, params, baseline_dir, units, todo, identity):
             )
 
 
-def _check_checkpoint(session, baseline_dir, units, ckpt: Path) -> None:
+def _check_checkpoint(
+    session: SiloSession,
+    baseline_dir: str | Path,
+    units: Iterable[tuple[int, int]] | None,
+    ckpt: Path,
+) -> None:
     """Warn when existing baseline files name another checkpoint."""
     import h5py
 
@@ -318,32 +425,43 @@ def _check_checkpoint(session, baseline_dir, units, ckpt: Path) -> None:
         )
 
 
-def _run(args: list, log: Path, verbose: bool):
-    """Run a command, its output shown or appended to ``log``."""
+def _run(args: list, log: Path, verbose: bool) -> subprocess.CompletedProcess:
+    """Run a command, its output shown or appended to log.
+
+    Returns
+    -------
+    subprocess.CompletedProcess
+        The finished process.
+    """
     env = dict(os.environ)
     if verbose:
         return subprocess.run(args, env=env)
     with open(log, "a", encoding="utf-8") as out:
         out.write(" ".join(args) + "\n")
         out.flush()
-        return subprocess.run(
-            args, stdout=out, stderr=subprocess.STDOUT, env=env
-        )
+        return subprocess.run(args, stdout=out, stderr=subprocess.STDOUT, env=env)
 
 
 def _predict_args(
-    exe,
-    session,
-    params,
-    ckpt,
-    baseline_dir,
-    todo,
-    device,
-    out_frames,
+    exe: str,
+    session: SiloSession,
+    params: SiloParams,
+    ckpt: str | Path,
+    baseline_dir: str | Path,
+    todo: list,
+    device: str,
+    out_frames: int | None,
     fast: bool = True,
 ) -> list:
-    """The ``predict-registered`` command line for the trial-paths
-    ``todo`` (the run's trial preparation settings)."""
+    """Return the predict-registered command line for the trial-paths todo.
+
+    It uses the run's trial preparation settings.
+
+    Returns
+    -------
+    list
+        The command and its arguments.
+    """
     keys = sorted({m.name[: m.name.index("_REGISTERED")] for _, _, m in todo})
     args = [
         exe,
@@ -377,22 +495,22 @@ def _predict_args(
 def predict_baselines(
     session: SiloSession,
     params: SiloParams,
-    baseline_dir,
-    ckpt,
-    units=None,
+    baseline_dir: str | Path,
+    ckpt: str | Path,
+    units: Iterable[tuple[int, int]] | None = None,
     device: str = "cuda",
-    command: Optional[str] = None,
+    command: str | None = None,
     verbose: bool = False,
-    out_frames: Optional[int] = None,
+    out_frames: int | None = None,
     digests: bool = False,
     fast: bool = True,
 ) -> dict:
-    """Predict the missing baselines with ``slap2-f0 predict-registered``.
+    """Predict the missing baselines with slap2-f0 predict-registered.
 
     One process predicts every missing trial-path (the model is loaded
     once). The prediction prepares each trial as SILo does, with the run's
-    ``activity_channel``, ``nan_thresh``, ``motion_thresh`` and
-    ``discard_initial_s``.
+    activity_channel, nan_thresh, motion_thresh and
+    discard_initial_s.
 
     Parameters
     ----------
@@ -403,17 +521,17 @@ def predict_baselines(
     ckpt : str or Path
         The slap2-f0 checkpoint.
     units : iterable of (int, int), optional
-        Zero-based ``(path, trial)`` pairs (default: every kept one).
+        Zero-based (path, trial) pairs (default: every kept one).
     device : str
-        ``predict-registered``'s device ('cuda' by default; 'cpu' works,
+        predict-registered's device ('cuda' by default; 'cpu' works,
         at many times the time; 'auto' takes the GPU if there is one).
     command : str, optional
-        The slap2-f0 executable (default: ``slap2-f0`` on the PATH).
+        The slap2-f0 executable (default: slap2-f0 on the PATH).
     verbose : bool
-        Show its output (otherwise it goes to ``predict.log`` in
-        ``baseline_dir``).
+        Show its output (otherwise it goes to predict.log in
+        baseline_dir).
     out_frames : int, optional
-        Frames per tile of the network (``--out_frames``; default: as many
+        Frames per tile of the network (--out_frames; default: as many
         as fit in 85% of the free GPU memory). On a GPU that also drives a
         display, memory beyond what is free spills into shared system
         memory instead of failing, several times slower; a fixed size
@@ -425,19 +543,21 @@ def predict_baselines(
         them after the files are copied or moved (data assets). Costs one
         read of each file.
     fast : bool
-        Pass ``--fast`` to ``predict-registered`` (streaming inference,
+        Pass --fast to predict-registered (streaming inference,
         prefetch and chunked HDF5 reads; about three times faster, with
-        the same baselines to float16 rounding) when ``out_frames`` is not
+        the same baselines to float16 rounding) when out_frames is not
         given.
 
     Returns
     -------
     dict
-        ``predicted`` (one-based ``[path, trial]`` pairs), ``seconds``,
-        ``checkpoint`` (:func:`checkpoint_identity`).
+        predicted (one-based [path, trial] pairs), seconds,
+        checkpoint (:func:`checkpoint_identity`).
 
     Raises
     ------
+    FileNotFoundError
+        If ckpt is not a file.
     RuntimeError
         If the command fails or leaves a file missing.
     """

@@ -15,10 +15,11 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Generator
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from giant_python import (
@@ -53,7 +54,13 @@ class PreparedRun:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Describe explicit input roots, safe staging, and split run options."""
+    """Describe explicit input roots, safe staging, and split run options.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        Parser defining the input roots, staging modes, and run options.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trial-table", type=Path, required=True)
     parser.add_argument(
@@ -119,7 +126,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def require_directory(path: Path) -> Path:
-    """Resolve a source directory and fail before staging if it is missing."""
+    """Resolve a source directory and fail before staging if it is missing.
+
+    Returns
+    -------
+    Path
+        The resolved, existing directory path.
+
+    Raises
+    ------
+    NotADirectoryError
+        If the resolved path is not a directory.
+    """
     resolved = path.resolve(strict=True)
     if not resolved.is_dir():
         raise NotADirectoryError(path)
@@ -127,7 +145,13 @@ def require_directory(path: Path) -> Path:
 
 
 def validate_relative_names(values: object, field: str) -> None:
-    """Reject names that would bypass the explicitly selected input roots."""
+    """Reject names that would bypass the explicitly selected input roots.
+
+    Raises
+    ------
+    ValueError
+        If a name is absolute, has a drive anchor, or contains '..'.
+    """
     import numpy as np
 
     for entry in np.asarray(values, dtype=object).flat:
@@ -136,12 +160,7 @@ def validate_relative_names(values: object, field: str) -> None:
         name = str(entry)
         posix = PurePosixPath(name)
         windows = PureWindowsPath(name)
-        if (
-            posix.is_absolute()
-            or windows.anchor
-            or ".." in posix.parts
-            or ".." in windows.parts
-        ):
+        if posix.is_absolute() or windows.anchor or ".." in posix.parts or ".." in windows.parts:
             raise ValueError(
                 f"{field} must contain relative filenames without '..': "
                 f"{name!r}. Rebase the metadata explicitly before staging; "
@@ -150,7 +169,15 @@ def validate_relative_names(values: object, field: str) -> None:
 
 
 def stage_directory(source: Path, destination: Path, mode: str) -> None:
-    """Copy or link a directory without replacing any existing destination."""
+    """Copy or link a directory without replacing any existing destination.
+
+    Raises
+    ------
+    FileExistsError
+        If the destination already exists or is a symlink.
+    ValueError
+        If `mode` is neither "copy" nor "symlink".
+    """
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
     if mode == "copy":
@@ -172,7 +199,18 @@ def validate_annotation_arguments(
 
 
 def require_file(path: Path) -> Path:
-    """Resolve a required metadata file without creating anything."""
+    """Resolve a required metadata file without creating anything.
+
+    Returns
+    -------
+    Path
+        The resolved, existing file path.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the resolved path is not a file.
+    """
     resolved = path.resolve(strict=True)
     if not resolved.is_file():
         raise FileNotFoundError(path)
@@ -180,7 +218,20 @@ def require_file(path: Path) -> Path:
 
 
 def validate_destination(requested: Path, sources: tuple[Path, ...]) -> Path:
-    """Refuse existing destinations and recursive staging into input trees."""
+    """Refuse existing destinations and recursive staging into input trees.
+
+    Returns
+    -------
+    Path
+        The resolved, not-yet-existing destination directory.
+
+    Raises
+    ------
+    FileExistsError
+        If the requested destination already exists or is a symlink.
+    ValueError
+        If the resolved destination lies inside any of the source directories.
+    """
     if requested.exists() or requested.is_symlink():
         raise FileExistsError(f"Choose a fresh --results-dir: {requested}")
     results = requested.resolve()
@@ -191,7 +242,13 @@ def validate_destination(requested: Path, sources: tuple[Path, ...]) -> Path:
 
 
 def validate_paths(args: argparse.Namespace) -> InputPaths:
-    """Check all paths without modifying files or the environment."""
+    """Check all paths without modifying files or the environment.
+
+    Returns
+    -------
+    InputPaths
+        Resolved table, data, motion, results, annotation and joblib paths.
+    """
     table = require_file(args.trial_table)
     data = require_directory(args.data_dir)
     motion = require_directory(args.motion_correction)
@@ -203,16 +260,24 @@ def validate_paths(args: argparse.Namespace) -> InputPaths:
         require_file(annotations / "annotations.h5")
         sources += (annotations,)
     results = validate_destination(args.results_dir, sources)
-    joblib_temp = (
-        require_directory(args.joblib_temp)
-        if args.joblib_temp is not None
-        else None
-    )
+    joblib_temp = require_directory(args.joblib_temp) if args.joblib_temp is not None else None
     return InputPaths(table, data, motion, results, annotations, joblib_temp)
 
 
 def prepare_run(args: argparse.Namespace) -> PreparedRun:
-    """Validate metadata and options before staging or environment changes."""
+    """Validate metadata and options before staging or environment changes.
+
+    Returns
+    -------
+    PreparedRun
+        Validated paths, the loaded trial table, and the run settings.
+
+    Raises
+    ------
+    ValueError
+        If the trial table lacks SLAP2 info, motion correction metadata, or
+        `motion_correction/fn_adata`.
+    """
     paths = validate_paths(args)
     from giant_python import (
         AnnotationOptions,
@@ -227,9 +292,7 @@ def prepare_run(args: argparse.Namespace) -> PreparedRun:
     if "fn_adata" not in table.motion_correction:
         raise ValueError("The table requires motion_correction/fn_adata")
     validate_relative_names(table.filename, "filename")
-    validate_relative_names(
-        table.motion_correction["fn_adata"], "motion_correction/fn_adata"
-    )
+    validate_relative_names(table.motion_correction["fn_adata"], "motion_correction/fn_adata")
     params = BandSiloParams(
         analyze_hz=args.analyze_hz,
         decay_tau_s=args.decay_tau_s,
@@ -285,9 +348,7 @@ def stage_and_extract(run: PreparedRun, args: argparse.Namespace) -> None:
     results_dir.mkdir(parents=True, exist_ok=False)
     staged_table = results_dir / "input_trial_table.h5"
     shutil.copy2(paths.table, staged_table)
-    stage_directory(
-        paths.motion, results_dir / "motion_correction", args.stage_motion
-    )
+    stage_directory(paths.motion, results_dir / "motion_correction", args.stage_motion)
     if args.stage_data != "none":
         staged_data = results_dir / "input"
         stage_directory(data_dir, staged_data, args.stage_data)
@@ -311,7 +372,13 @@ def stage_and_extract(run: PreparedRun, args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Validate first, then stage a fresh run and extract registered bands."""
+    """Validate first, then stage a fresh run and extract registered bands.
+
+    Returns
+    -------
+    int
+        Process exit code; always 0 on success.
+    """
     parser = build_parser()
     args = parser.parse_args(argv)
     validate_annotation_arguments(args, parser)

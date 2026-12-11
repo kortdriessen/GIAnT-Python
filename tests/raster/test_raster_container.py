@@ -1,5 +1,8 @@
 """Tests of the container: one trial-path's inputs of source extraction."""
 
+from pathlib import Path
+from typing import NoReturn
+
 import h5py
 import numpy as np
 import pytest
@@ -20,11 +23,24 @@ from giant_python.extraction.raster.trial_data import (
 SHAPE = (12, 15)  # consensus frame
 
 
-def make_trial(n_frames=40, seed=0):
-    """A small trial with two blobs of selected pixels and three sources.
+def make_trial(
+    n_frames: int = 40, seed: int = 0
+) -> tuple[TrialData, np.ndarray, list[np.ndarray], list[np.ndarray], np.ndarray]:
+    """Build a small trial with two blobs of selected pixels and three sources.
 
-    Returns the trial, the sources and each subproblem's pixels and
-    sources: the two blobs' subproblems share the pixels of column 7.
+    Returns
+    -------
+    trial : TrialData
+        The trial.
+    sources_rc : np.ndarray
+        The sources' [row, col] positions.
+    pixels : list of np.ndarray
+        The pixels (indices into the trial's selected pixels) of each subproblem.
+    sources : list of np.ndarray
+        The sources (indices into sources_rc) of each subproblem; the two
+        blobs' subproblems share the pixels of column 7.
+    sel : np.ndarray
+        The selected-pixel map of the consensus frame.
     """
     rng = np.random.default_rng(seed)
     sel = np.zeros(SHAPE, dtype=bool)
@@ -56,7 +72,7 @@ def make_trial(n_frames=40, seed=0):
 
 
 @pytest.mark.parametrize("compression", ["lzf", "gzip", None])
-def test_round_trip_is_exact(tmp_path, compression):
+def test_round_trip_is_exact(tmp_path: Path, compression: str | None) -> None:
     """Everything written is read back unchanged, whole or by subproblem."""
     trial, sources_rc, pixels, sources, sel = make_trial()
     params = {"loader": TrialLoadParams(), "lambda": 0.9, "k": np.arange(3.0)}
@@ -120,9 +136,7 @@ def test_round_trip_is_exact(tmp_path, compression):
             ]
             assert not (sp.sel & ~box).any()  # within the selected map
             cols, rows = np.nonzero(sp.sel.T)
-            np.testing.assert_array_equal(
-                np.stack([rows + sp.row0, cols + sp.col0], 1), rc
-            )
+            np.testing.assert_array_equal(np.stack([rows + sp.row0, cols + sp.col0], 1), rc)
             np.testing.assert_array_equal(
                 sp.sources_rc, sources_rc[sources[k]] - [sp.row0, sp.col0]
             )
@@ -136,12 +150,10 @@ def test_round_trip_is_exact(tmp_path, compression):
         assert f.attrs["format_version"] == FORMAT_VERSION
 
 
-def test_baseline_is_reserved_and_can_be_filled(tmp_path):
+def test_baseline_is_reserved_and_can_be_filled(tmp_path: Path) -> None:
     """The F0 network's baseline has empty, resizable datasets."""
     trial, sources_rc, pixels, sources, _ = make_trial()
-    path = write_container(
-        tmp_path / "trial.h5", trial, sources_rc, pixels, sources, SHAPE
-    )
+    path = write_container(tmp_path / "trial.h5", trial, sources_rc, pixels, sources, SHAPE)
     n_px = trial.y.shape[1]
     with h5py.File(path, "r+") as f:
         g = f["baseline"]
@@ -162,7 +174,7 @@ def test_baseline_is_reserved_and_can_be_filled(tmp_path):
     )
 
 
-def test_settings_hash_ignores_key_order_only():
+def test_settings_hash_ignores_key_order_only() -> None:
     """The same settings hash alike however they are ordered or typed."""
     a = {"lambda": 0.9, "loader": TrialLoadParams(), "k": np.array([1.0, 2.0])}
     b = {
@@ -184,7 +196,7 @@ def test_settings_hash_ignores_key_order_only():
     assert settings_hash({}) != settings_hash({"lambda": 0.9})
 
 
-def test_subproblem_lists_are_checked(tmp_path):
+def test_subproblem_lists_are_checked(tmp_path: Path) -> None:
     """Index lists must match, increase and stay inside their lists."""
     trial, sources_rc, pixels, sources, _ = make_trial()
     path = tmp_path / "trial.h5"
@@ -207,9 +219,7 @@ def test_subproblem_lists_are_checked(tmp_path):
     # whole numbers held as floating point are indices
     as_float = [v.astype(np.float64) for v in pixels]
     write_container(path, trial, sources_rc, as_float, sources, SHAPE)
-    np.testing.assert_array_equal(
-        read_container(path, data=False).subproblem_pixels[1], pixels[1]
-    )
+    np.testing.assert_array_equal(read_container(path, data=False).subproblem_pixels[1], pixels[1])
     write_container(path, trial, sources_rc, pixels, sources, SHAPE)
     # the same indices are refused in memory and from the file
     whole = read_container(path)
@@ -219,27 +229,23 @@ def test_subproblem_lists_are_checked(tmp_path):
                 read_subproblem(source, k)
 
 
-def test_empty_grouping_and_foreign_files(tmp_path):
-    """A container may hold no subproblems, or an empty one; other HDF5
-    files and newer formats are refused."""
-    trial, sources_rc, pixels, sources, _ = make_trial()
-    path = write_container(
-        tmp_path / "none.h5", trial, sources_rc[:0], [], [], SHAPE
-    )
+def test_empty_grouping_and_foreign_files(tmp_path: Path) -> None:
+    """A container may hold no subproblems, or an empty one.
+
+    Other HDF5 files and newer formats are refused.
+    """
+    trial, sources_rc, pixels, _sources, _ = make_trial()
+    path = write_container(tmp_path / "none.h5", trial, sources_rc[:0], [], [], SHAPE)
     c = read_container(path)
     assert c.n_subproblems == 0 and c.crops.shape == (0, 4)
     assert c.sources_rc.shape == (0, 2)
     empty = [np.zeros(0, int), pixels[1]]
-    path = write_container(
-        tmp_path / "empty.h5", trial, sources_rc, empty, [[], [1, 2]], SHAPE
-    )
+    path = write_container(tmp_path / "empty.h5", trial, sources_rc, empty, [[], [1, 2]], SHAPE)
     sp = read_subproblem(path, 0)
     assert sp.y.shape == (2, 0, trial.y.shape[2]) and sp.sel.shape == (0, 0)
     assert sp.sources_rc.shape == (0, 2)
     np.testing.assert_array_equal(crop_of(trial.pixel_rc[:0]), [0, 0, 0, 0])
-    np.testing.assert_array_equal(
-        read_subproblem(path, 1).y, trial.y[:, pixels[1]]
-    )
+    np.testing.assert_array_equal(read_subproblem(path, 1).y, trial.y[:, pixels[1]])
     other = tmp_path / "other.h5"
     with h5py.File(other, "w") as f:
         f["data"] = np.arange(3)
@@ -252,9 +258,11 @@ def test_empty_grouping_and_foreign_files(tmp_path):
 
 
 @pytest.mark.parametrize("compression", ["lzf", None])
-def test_trial_without_selected_pixels_round_trips(tmp_path, compression):
-    """A path without sources has no selected pixels: its container holds
-    the frames and traces, and empty data."""
+def test_trial_without_selected_pixels_round_trips(tmp_path: Path, compression: str | None) -> None:
+    """A path without sources has no selected pixels.
+
+    Its container holds the frames and traces, and empty data.
+    """
     full, *_ = make_trial()
     n_f = full.frame_lines.size
     trial = TrialData(
@@ -292,18 +300,23 @@ def test_trial_without_selected_pixels_round_trips(tmp_path, compression):
         read_subproblem(path, 0)
 
 
-def test_interrupted_write_leaves_the_old_container(tmp_path, monkeypatch):
-    """A failed write keeps an existing container and no partial file under
-    its name."""
+def test_interrupted_write_leaves_the_old_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed write keeps an existing container and no partial file under its name."""
     trial, sources_rc, pixels, sources, _ = make_trial()
-    path = write_container(
-        tmp_path / "trial.h5", trial, sources_rc, pixels, sources, SHAPE
-    )
+    path = write_container(tmp_path / "trial.h5", trial, sources_rc, pixels, sources, SHAPE)
     before = path.read_bytes()
     from giant_python.extraction.raster import container
 
-    def fail(*args, **kwargs):
-        """Stand in for a failure late in the write."""
+    def fail(*args: object, **kwargs: object) -> NoReturn:
+        """Stand in for a failure late in the write.
+
+        Raises
+        ------
+        OSError
+            Always.
+        """
         raise OSError("disk full")
 
     monkeypatch.setattr(container, "_reserve_baseline", fail)

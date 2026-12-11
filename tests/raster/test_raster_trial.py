@@ -16,9 +16,12 @@ from giant_python.extraction.raster.trial import (
 PLAN_FIXTURE = Path(__file__).parent / "data" / "matlab_plan.h5"
 
 
-def test_discard_frames_around_a_motion_event():
-    """A jump of recNegErr discards it and neighbours above half the
-    threshold (MATLAB: dilate by ~50 ms, keep above half, close)."""
+def test_discard_frames_around_a_motion_event() -> None:
+    """Discard a motion event and its neighbours.
+
+    A jump of recNegErr discards it and neighbours above half the
+    threshold (MATLAB: dilate by ~50 ms, keep above half, close).
+    """
     rne = -0.5 + 0.01 * np.random.default_rng(0).standard_normal(800)
     rne[400:402] += 0.2  # registration error jumps for two frames
     d = discard_frames(rne, 80.0, motion_thresh=2.0)
@@ -29,11 +32,14 @@ def test_discard_frames_around_a_motion_event():
 
 
 @pytest.mark.parametrize("layout", ["one_series", "page_by_page"])
-def test_load_registered_trial(tmp_path, layout):
-    """Channels are deinterleaved, pages transposed to MATLAB's rows and
+def test_load_registered_trial(tmp_path: Path, layout: str) -> None:
+    """Load a registered trial.
+
+    Channels are deinterleaved, pages transposed to MATLAB's rows and
     columns, discards set to NaN, the variance factor read. The TIFF may
     hold one series of all pages (MATLAB's Fast_BigTiff_Write) or one per
-    page (GIAnT-Python's registration writes each page on its own)."""
+    page (GIAnT-Python's registration writes each page on its own).
+    """
     tifffile = pytest.importorskip("tifffile")
     n, rows, cols = 400, 6, 9  # MATLAB rows x cols; n > the 4 s median
     rng = np.random.default_rng(0)
@@ -59,9 +65,7 @@ def test_load_registered_trial(tmp_path, layout):
         f["alignHz"] = np.array([[80.0]])
         f["recNegErr"] = rne[None, :]
         f["slap2/varFacDS"] = vf  # MATLAB rows x cols x frames, reversed
-    tr = load_registered_trial(
-        tmp_path, f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.tif", 2
-    )
+    tr = load_registered_trial(tmp_path, f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.tif", 2)
     assert tr.movie.shape == (n, rows, cols) and tr.align_hz == 80.0
     keep = ~tr.discard
     assert tr.discard[200] and keep.sum() > n - 8
@@ -72,9 +76,12 @@ def test_load_registered_trial(tmp_path, layout):
 
 
 @pytest.mark.parametrize("save_tif", [False, True])
-def test_load_registration_movie(tmp_path, save_tif):
-    """Movies written by GIAnT-Python's registration, HDF5 (the default) or
-    TIFF, load as the same frames in MATLAB's rows and columns."""
+def test_load_registration_movie(tmp_path: Path, save_tif: bool) -> None:
+    """Load movies written by GIAnT-Python's registration.
+
+    Movies written by GIAnT-Python's registration, HDF5 (the default) or
+    TIFF, load as the same frames in MATLAB's rows and columns.
+    """
     if save_tif:
         pytest.importorskip("tifffile")
     from giant_python.registration.outputs import MovieWriter
@@ -85,9 +92,7 @@ def test_load_registration_movie(tmp_path, save_tif):
     act[3, 2, 4] = np.nan
     other = np.full((n, rows, cols), 100, np.float32)
     stem = "E1T1DMD1"
-    name = f"{stem}_REGISTERED_DOWNSAMPLED-80Hz" + (
-        ".tif" if save_tif else ".h5"
-    )
+    name = f"{stem}_REGISTERED_DOWNSAMPLED-80Hz" + (".tif" if save_tif else ".h5")
     movie = MovieWriter(tmp_path / name, (rows, cols), 2 * n, save_tif)
     for a, o in zip(act, other):
         movie.write(a)
@@ -102,23 +107,35 @@ def test_load_registration_movie(tmp_path, save_tif):
     np.testing.assert_allclose(tr.mean_im[..., 1], 100)
 
 
-def test_localize_trial_retries_numerical_failures(monkeypatch):
-    """Any failure of the localization itself is retried with the outer
-    rows and columns NaN (MATLAB's catch); invalid inputs are not."""
+def test_localize_trial_retries_numerical_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retry any failure of the localization itself.
+
+    Any failure of the localization itself is retried with the outer
+    rows and columns NaN (MATLAB's catch); invalid inputs are not.
+    """
     import giant_python.extraction.raster.trial as trial_mod
     from giant_python.extraction.raster.localization import (
         RasterLocalizationParams,
     )
 
     movie = np.ones((20, 6, 7), np.float32)
-    fake = trial_mod.RegisteredTrial(
-        movie, None, np.ones((6, 7, 1)), np.zeros(20, bool), 80.0
-    )
+    fake = trial_mod.RegisteredTrial(movie, None, np.ones((6, 7, 1)), np.zeros(20, bool), 80.0)
     monkeypatch.setattr(trial_mod, "load_registered_trial", lambda *a: fake)
     seen = []
 
-    def flaky(mov, *args, **kwargs):
-        """Fails like a numerical error unless the edges are NaN."""
+    def flaky(mov: np.ndarray, *args: object, **kwargs: object) -> str:
+        """Fail like a numerical error unless the edges are NaN.
+
+        Returns
+        -------
+        str
+            "ok", when the first row of mov is all NaN.
+
+        Raises
+        ------
+        ValueError
+            If the first row of mov is not all NaN.
+        """
         seen.append(bool(np.isnan(mov[:, 0, :]).all()))
         if not seen[-1]:
             raise ValueError("non-finite residuals")
@@ -138,9 +155,14 @@ def test_localize_trial_retries_numerical_failures(monkeypatch):
     "num_channels, activity_channel",
     [(2, 0), (2, 3), (0, 1), (2.0, 1), (2, True), (1, -1)],
 )
-def test_channel_arguments_checked(tmp_path, num_channels, activity_channel):
-    """Channel arguments outside 1..num_channels (0 would select the last
-    channel), or not integers, raise before anything is read."""
+def test_channel_arguments_checked(
+    tmp_path: Path, num_channels: float, activity_channel: int
+) -> None:
+    """Check the channel arguments.
+
+    Channel arguments outside 1..num_channels (0 would select the last
+    channel), or not integers, raise before anything is read.
+    """
     with pytest.raises(ValueError, match="channel"):
         load_registered_trial(
             tmp_path,
@@ -150,7 +172,7 @@ def test_channel_arguments_checked(tmp_path, num_channels, activity_channel):
         )
 
 
-def test_page_count_not_a_multiple_of_channels(tmp_path):
+def test_page_count_not_a_multiple_of_channels(tmp_path: Path) -> None:
     """An incomplete last frame is left out, with a warning."""
     tifffile = pytest.importorskip("tifffile")
     n, rows, cols = 400, 4, 5
@@ -165,15 +187,16 @@ def test_page_count_not_a_multiple_of_channels(tmp_path):
         f["alignHz"] = np.array([[80.0]])
         f["recNegErr"] = np.full((1, n), -0.5)
     with pytest.warns(UserWarning, match="not a multiple"):
-        tr = load_registered_trial(
-            tmp_path, f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.tif", 2
-        )
+        tr = load_registered_trial(tmp_path, f"{stem}_REGISTERED_DOWNSAMPLED-80Hz.tif", 2)
     assert tr.movie.shape == (n, rows, cols)
 
 
-def test_trial_halves_match_matlab():
-    """trialHalves.m of GIAnT-MATLAB: alternating blocks, then the larger
-    half's last frames move over until the halves are equal to a frame."""
+def test_trial_halves_match_matlab() -> None:
+    """Match trialHalves.m of GIAnT-MATLAB.
+
+    Alternating blocks, then the larger
+    half's last frames move over until the halves are equal to a frame.
+    """
     cases = {
         (10, 3): [1, 1, 1, 2, 2, 2, 1, 1, 2, 2],
         (7, 2): [1, 1, 2, 2, 1, 1, 2],
@@ -189,9 +212,12 @@ def test_trial_halves_match_matlab():
         assert abs(int((half == 0).sum()) - int((half == 1).sum())) <= 1
 
 
-def test_half_mean_images_match_matlab():
-    """The half-trial mean images of MATLAB's loadAndProcessTrialAsync on
-    a small movie with missing pixels (exactly: sums of whole counts)."""
+def test_half_mean_images_match_matlab() -> None:
+    """Match the half-trial mean images of MATLAB's loadAndProcessTrialAsync.
+
+    The check is on
+    a small movie with missing pixels (exactly: sums of whole counts).
+    """
     with h5py.File(PLAN_FIXTURE, "r") as f:
         g = f["halves"]
         stack, half, ref = g["stack"][()], g["half"][()], g["half_ims"][()]
@@ -202,9 +228,12 @@ def test_half_mean_images_match_matlab():
     np.testing.assert_array_equal(out, ref)
 
 
-def test_load_registered_trial_half_images(tmp_path):
-    """Half images are returned only when asked for; their mean is the
-    trial's mean image where nothing is missing."""
+def test_load_registered_trial_half_images(tmp_path: Path) -> None:
+    """Return half images only when asked for.
+
+    Half images are returned only when asked for; their mean is the
+    trial's mean image where nothing is missing.
+    """
     n, rows, cols = 120, 5, 6
     rng = np.random.default_rng(3)
     data = rng.poisson(20, (2 * n, cols, rows)).astype(np.float32)
@@ -222,15 +251,16 @@ def test_load_registered_trial_half_images(tmp_path):
     np.testing.assert_allclose(tr.half_ims.mean(axis=0), tr.mean_im, rtol=1e-6)
     stack = data.transpose(0, 2, 1).reshape(n, 2, rows, cols)
     first = np.r_[0:40, 80:100]
-    np.testing.assert_allclose(
-        tr.half_ims[0, :, :, 1], stack[first, 1].mean(axis=0), rtol=1e-6
-    )
+    np.testing.assert_allclose(tr.half_ims[0, :, :, 1], stack[first, 1].mean(axis=0), rtol=1e-6)
 
 
-def test_channel_means_equal_the_joint_nanmean():
-    """The mean image and the missing pixels, one channel at a time, are
-    those of ``nanmean`` and ``isnan(...).mean`` over all channels at once,
-    bit for bit (pixels without samples included)."""
+def test_channel_means_equal_the_joint_nanmean() -> None:
+    """Match the joint nanmean with the channel means.
+
+    The mean image and the missing pixels, one channel at a time, are
+    those of nanmean and isnan(...).mean over all channels at once,
+    bit for bit (pixels without samples included).
+    """
     from giant_python.extraction.raster.trial import _channel_means
 
     rng = np.random.default_rng(3)
@@ -248,10 +278,13 @@ def test_channel_means_equal_the_joint_nanmean():
     np.testing.assert_array_equal(missing, gaps > 0.33)
 
 
-def test_lazy_loading_gives_the_same_trial(tmp_path):
-    """Read 256 frames at a time, with the variance factor left on disk: the
+def test_lazy_loading_gives_the_same_trial(tmp_path: Path) -> None:
+    """Read 256 frames at a time with lazy loading.
+
+    The variance factor is left on disk: the
     movie, the mean image and the half images of the whole-movie read, bit
-    for bit; the reader gives the array's values at chosen pixels."""
+    for bit; the reader gives the array's values at chosen pixels.
+    """
     from giant_python.extraction.raster.trial import PixelReader, SparseMovie
 
     n, rows, cols = 600, 7, 9  # more than two blocks of 256 frames
@@ -271,9 +304,7 @@ def test_lazy_loading_gives_the_same_trial(tmp_path):
         f["slap2/varFacDS"] = vf
     for ch in (1, 2):
         a = load_registered_trial(tmp_path, name, 2, ch, half_ims=True)
-        b = load_registered_trial(
-            tmp_path, name, 2, ch, half_ims=True, lazy=True
-        )
+        b = load_registered_trial(tmp_path, name, 2, ch, half_ims=True, lazy=True)
         assert isinstance(b.movie, SparseMovie)
         assert np.asarray(b.movie).dtype == a.movie.dtype
         assert b.mean_im.dtype == a.mean_im.dtype
@@ -305,9 +336,12 @@ def test_lazy_loading_gives_the_same_trial(tmp_path):
             assert got.flags["F_CONTIGUOUS"] == want.flags["F_CONTIGUOUS"]
 
 
-def test_pixel_reader_reads_only_the_tiles_it_needs(tmp_path):
-    """A dataset stored in small tiles is read tile by tile: the values of
-    the whole array at the pixels asked for."""
+def test_pixel_reader_reads_only_the_tiles_it_needs(tmp_path: Path) -> None:
+    """Read a dataset stored in small tiles tile by tile.
+
+    The values of
+    the whole array at the pixels asked for.
+    """
     from giant_python.extraction.raster.trial import PixelReader
 
     rng = np.random.default_rng(6)

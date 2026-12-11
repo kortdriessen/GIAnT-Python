@@ -1,11 +1,11 @@
 """Registration templates: the initial consensus template and its growth.
 
-The initial template follows GIAnT-MATLAB ``MultiRoiRegistration``: frames
+The initial template follows GIAnT-MATLAB MultiRoiRegistration: frames
 spread over the trial are matched pairwise; the frame with the highest median
 correlation is the reference, and the frames correlating with it at least as
 well as that median are shifted onto it and averaged. The running template is
 the square root of the mean of all registered frames added so far (pixels
-with fewer than ``min_samples`` contributions are NaN); frames are matched to
+with fewer than min_samples contributions are NaN); frames are matched to
 the average of the initial and the running template.
 
 Initial frames without valid samples are left out of the consensus (in
@@ -13,6 +13,7 @@ MATLAB their undefined correlations make every median NaN, so that no frame
 is averaged and the template is empty).
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -29,10 +30,10 @@ class ConsensusResult:
     Attributes
     ----------
     correlation : ndarray
-        ``(n, n)`` peak correlations between frames (1 on the diagonal).
+        (n, n) peak correlations between frames (1 on the diagonal).
     motion : ndarray
-        ``(2, n, n)`` [row, col] motion; ``motion[:, i, j]`` matches frame
-        ``j`` to frame ``i`` as template.
+        (2, n, n) [row, col] motion; motion[:, i, j] matches frame
+        j to frame i as template.
     reference : int
         Zero-based index of the reference frame (-1 if no frame has
         samples).
@@ -46,8 +47,16 @@ class ConsensusResult:
     members: np.ndarray
 
 
-def window_image(values: torch.Tensor, index: torch.Tensor, shape, fill):
-    """Place per-pixel values into ``(..., H, W)`` images."""
+def window_image(
+    values: torch.Tensor, index: torch.Tensor, shape: Sequence[int], fill: float
+) -> torch.Tensor:
+    """Place per-pixel values into (..., H, W) images.
+
+    Returns
+    -------
+    torch.Tensor
+        The images of shape, holding values at the pixels index and fill elsewhere.
+    """
     lead = values.shape[:-1]
     out = torch.full(
         lead + (shape[0] * shape[1],),
@@ -66,17 +75,17 @@ def consensus(
     rows: torch.Tensor,
     cols: torch.Tensor,
     search: int,
-    dtype=torch.float32,
-    keep=None,
+    dtype: torch.dtype = torch.float32,
+    keep: np.ndarray | None = None,
 ) -> ConsensusResult:
     """Match every pair of initial frames and choose the consensus set.
 
     Parameters
     ----------
     frames, freshness : torch.Tensor
-        ``(n, pixels)`` frame values (NaN where invalid) and freshness.
+        (n, pixels) frame values (NaN where invalid) and freshness.
     images : torch.Tensor
-        ``(n, H, W)`` the same frames as window images.
+        (n, H, W) the same frames as window images.
     rows, cols : torch.Tensor of int
         Zero-based pixel positions in the window.
     search : int
@@ -101,14 +110,10 @@ def consensus(
         if idx.size == 0:
             return ConsensusResult(corr, mot, -1, idx)
         sel = torch.as_tensor(idx, device=frames.device)
-        sub = consensus(
-            frames[sel], freshness[sel], images[sel], rows, cols, search, dtype
-        )
+        sub = consensus(frames[sel], freshness[sel], images[sel], rows, cols, search, dtype)
         corr[np.ix_(idx, idx)] = sub.correlation
         mot[:, idx[:, None], idx[None, :]] = sub.motion
-        return ConsensusResult(
-            corr, mot, int(idx[sub.reference]), idx[sub.members]
-        )
+        return ConsensusResult(corr, mot, int(idx[sub.reference]), idx[sub.members])
     corr = np.ones((n, n))
     mot = np.zeros((2, n, n))
     weights = torch.where(torch.isnan(frames), 0.0, freshness)
@@ -140,16 +145,22 @@ class TemplateState:
     Parameters
     ----------
     total : torch.Tensor
-        ``(H + 2m, W + 2m)`` float64 sum of registered frames (NaN skipped).
+        (H + 2m, W + 2m) float64 sum of registered frames (NaN skipped).
     count : torch.Tensor
         Same shape: number of frames contributing to each pixel.
     initial : torch.Tensor
-        The initial template ``T0``.
+        The initial template T0.
     min_samples : int
         Pixels with fewer contributions are NaN in the template.
     """
 
-    def __init__(self, total, count, initial, min_samples: int):
+    def __init__(
+        self,
+        total: torch.Tensor,
+        count: torch.Tensor,
+        initial: torch.Tensor | None,
+        min_samples: int,
+    ) -> None:
         """Store the sums and compute the template."""
         self.total = total
         self.count = count
@@ -158,21 +169,26 @@ class TemplateState:
         self.template = self._template()
 
     def _template(self) -> torch.Tensor:
-        """``sqrt(total / count)``, NaN below ``min_samples``."""
+        """sqrt(total / count), NaN below min_samples.
+
+        Returns
+        -------
+        torch.Tensor
+            The template: the root of the mean of the frames' sums, NaN where fewer than
+            min_samples frames contribute.
+        """
         t = torch.sqrt(self.total / self.count)
         return t.masked_fill(self.count < self.min_samples, float("nan"))
 
     def add(self, image: torch.Tensor) -> None:
         """Add one registered frame (NaN pixels are skipped)."""
         sel = ~torch.isnan(image)
-        self.total = self.total + torch.where(sel, image, 0.0).to(
-            self.total.dtype
-        )
+        self.total = self.total + torch.where(sel, image, 0.0).to(self.total.dtype)
         self.count = self.count + sel
         self.template = self._template()
 
     def update(self, images: torch.Tensor, sign: int = 1) -> None:
-        """Add (``sign=1``) or remove (``-1``) a stack of registered frames.
+        """Add (sign=1) or remove (-1) a stack of registered frames.
 
         The template is recomputed once, after all frames.
         """
@@ -184,9 +200,20 @@ class TemplateState:
         self.count = self.count + sign * sel.sum(0)
         self.template = self._template()
 
-    def matching_template(self) -> torch.Tensor:
-        """Mean of the initial and running templates, ignoring NaNs."""
+    def matching_template(self, part: tuple[slice, slice] | None = None) -> torch.Tensor:
+        """Mean of the initial and running templates, ignoring NaNs.
+
+        ``part`` (a pair of slices, rows and columns) gives that part of
+        it only, without forming the rest.
+
+        Returns
+        -------
+        torch.Tensor
+            The mean of the two templates; where one is NaN, the other.
+        """
         a, b = self.initial, self.template
+        if part is not None:
+            a, b = a[part], b[part]
         both = (a + b) / 2
         out = torch.where(torch.isnan(a), b, both)
         return torch.where(torch.isnan(b), a, out)
@@ -204,19 +231,19 @@ def initial_template(
     Parameters
     ----------
     images, fresh_images : torch.Tensor
-        ``(n, H, W)`` initial frames (NaN where unsampled) and freshness
+        (n, H, W) initial frames (NaN where unsampled) and freshness
         (0 where unsampled).
     result : ConsensusResult
         Output of :func:`consensus`.
     margin : int
-        Padding of the output grid (``maxshift``).
+        Padding of the output grid (maxshift).
     min_samples : int
         Minimum contributions for a template pixel.
 
     Returns
     -------
     TemplateState
-        Sums of the shifted consensus frames, with ``T0`` as both initial
+        Sums of the shifted consensus frames, with T0 as both initial
         and running template (empty, all NaN, without members).
     """
     ref = result.reference

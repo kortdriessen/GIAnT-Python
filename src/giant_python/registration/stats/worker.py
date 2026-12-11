@@ -13,9 +13,14 @@ results are equal bit for bit.
 import logging
 import threading
 import time
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from .accumulate import TrialStatsAccumulator
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +37,10 @@ to 300 s on a 780125 trial)."""
 
 
 class StatsWorker:
-    """Set up and accumulate a trial's statistics, on a thread (and, on a
-    GPU, a CUDA stream) of their own where :data:`THREADED` says so.
+    """Set up and accumulate a trial's statistics, on a thread of their own.
+
+    They get a thread (and, on a GPU, a CUDA stream) of their own where
+    :data:`THREADED` says so.
 
     A step that fails is logged and stops the statistics; registration goes
     on without them (:attr:`failed`, and :meth:`finish` gives
@@ -49,8 +56,12 @@ class StatsWorker:
         a thread.
     """
 
-    def __init__(self, setup, device="cpu"):
-        """Start the worker with ``setup``."""
+    def __init__(
+        self,
+        setup: Callable[[], "TrialStatsAccumulator"],
+        device: torch.device | str = "cpu",
+    ) -> None:
+        """Start the worker with setup."""
         self.seconds = 0.0
         self.failed = False
         self._acc = None
@@ -65,18 +76,37 @@ class StatsWorker:
                 self._stream = torch.cuda.Stream(device)
         self._submit(self._setup, None, setup)
 
-    def _setup(self, setup) -> None:
+    def _setup(self, setup: Callable[[], "TrialStatsAccumulator"]) -> None:
         """Make the accumulator."""
         self._acc = setup()
 
-    def _call(self, name: str, *args):
-        """Call the accumulator's method ``name``."""
+    def _call(self, name: str, *args: object) -> object:
+        """Call the accumulator's method name.
+
+        Returns
+        -------
+        object
+            Whatever the accumulator's method returns for args.
+        """
         return getattr(self._acc, name)(*args)
 
-    def _submit(self, fn, tensors, *args) -> Future:
-        """Queue a step (waits while :data:`BACKLOG` steps are queued), or
-        run it now without a thread. ``tensors`` (made on the caller's
-        stream) are what the step reads."""
+    def _submit(
+        self,
+        fn: Callable[..., object],
+        tensors: Iterable[torch.Tensor] | None,
+        *args: object,
+    ) -> Future:
+        """Queue a step (waits while :data:`BACKLOG` steps are queued).
+
+        Without a thread, run it now. tensors (made on the caller's stream)
+        are what the step reads.
+
+        Returns
+        -------
+        Future
+            The step's future: already resolved when there is no thread, otherwise the
+            pool's future for the queued step.
+        """
         if self._pool is None:
             done = Future()
             done.set_result(self._step(fn, None, None, *args))
@@ -94,8 +124,20 @@ class StatsWorker:
             self._slots.release()
             raise
 
-    def _step(self, fn, ready, tensors, *args):
-        """Run a step unless an earlier one failed; time it."""
+    def _step(
+        self,
+        fn: Callable[..., object],
+        ready: torch.cuda.Event | None,
+        tensors: Iterable[torch.Tensor] | None,
+        *args: object,
+    ) -> object:
+        """Run a step unless an earlier one failed; time it.
+
+        Returns
+        -------
+        object
+            The step's result, or :data:`FAILED` if an earlier step or this one failed.
+        """
         try:
             if self.failed:
                 return FAILED
@@ -118,21 +160,34 @@ class StatsWorker:
             if self._pool is not None:
                 self._slots.release()
 
-    def add(self, k: int, regs, var_factor, motion) -> None:
-        """Queue registered frame ``k`` (see
-        :meth:`~.accumulate.TrialStatsAccumulator.add`). The tensors must
-        not be changed afterwards."""
+    def add(
+        self,
+        k: int,
+        regs: Iterable[torch.Tensor],
+        var_factor: torch.Tensor,
+        motion: tuple[float, float],
+    ) -> None:
+        """Queue registered frame k.
+
+        See :meth:`~.accumulate.TrialStatsAccumulator.add`. The tensors must
+        not be changed afterwards.
+        """
         if not self.failed:
             regs = list(regs)
             tensors = [t for t in regs + [var_factor] if t.is_cuda]
-            self._submit(
-                self._call, tensors, "add", k, regs, var_factor, motion
-            )
+            self._submit(self._call, tensors, "add", k, regs, var_factor, motion)
 
     def finish(self) -> Future:
-        """Queue the maps after the last frame; the future's result is
-        :meth:`~.accumulate.TrialStatsAccumulator.finish`'s, or
-        :data:`FAILED`. Later calls return the same future."""
+        """Queue the maps after the last frame.
+
+        The future's result is :meth:`~.accumulate.TrialStatsAccumulator.finish`'s,
+        or :data:`FAILED`. Later calls return the same future.
+
+        Returns
+        -------
+        Future
+            The future of the maps (or of :data:`FAILED`); the same one on every call.
+        """
         if self._done is None and self.failed:
             self._done = Future()
             self._done.set_result(FAILED)
@@ -143,8 +198,10 @@ class StatsWorker:
         return self._done
 
     def cancel(self) -> None:
-        """Give up: queued steps are dropped (a running one completes on
-        its own)."""
+        """Give up: queued steps are dropped.
+
+        A running one completes on its own.
+        """
         self.failed = True
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)

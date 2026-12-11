@@ -13,20 +13,20 @@ through the same filters and score:
   1 row and column, and the skew, from the residual (movie - baseline) of the
   dimmer half of the valid pixels;
 * :func:`null_movie` draws filtered compound Poisson noise with that model,
-  ``y = b + s (k * (N - lambda))``, ``N ~ Poisson(lambda)`` per voxel and ``k``
+  y = b + s (k * (N - lambda)), N ~ Poisson(lambda) per voxel and k
   a separable kernel with the measured correlations; its mean is the baseline,
-  its variance ``gain * b * v`` (scaled per voxel where the rate varies across
-  the kernel, in space or time), and its skew ``q`` times that of filtered
+  its variance gain * b * v (scaled per voxel where the rate varies across
+  the kernel, in space or time), and its skew q times that of filtered
   Poisson noise at that gain (larger photon events, as in
-  ``slap2_f0.simulate``);
+  slap2_f0.simulate);
 * :func:`null_calibration` scores the null movies like the trial and returns
-  ``(act_im - m0) / s0``, with ``m0`` and ``s0`` the null image's centre and
+  (act_im - m0) / s0, with m0 and s0 the null image's centre and
   scale among pixels of similar brightness (12 equal-count bins of log photons
   per frame, fewer if a bin would hold under 500 null values). By default
-  (``null_scale="tail"``) they are the median and the distance from it to
+  (null_scale="tail") they are the median and the distance from it to
   the 99.5th percentile in Gaussian units, so every
   brightness has the same upper tail: at 0.03-0.3 photons the null image is
-  so heavy-tailed that a bin's SD hangs on a few pixels. ``"sd"`` uses the
+  so heavy-tailed that a bin's SD hangs on a few pixels. "sd" uses the
   mean and SD.
 """
 
@@ -34,13 +34,20 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import numpy as np
 
+if TYPE_CHECKING:
+    from .localization import RasterLocalizationParams
+
 
 class NullUnavailable(ValueError):
-    """A trial has too few pixels with enough frames for the noise model or
-    the null calibration (a trial of a few frames, or almost unimaged)."""
+    """A trial has too few pixels with enough frames for the noise model or the null calibration.
+
+    That is a trial of a few frames, or almost unimaged.
+    """
 
 
 _N_BINS = 12
@@ -50,7 +57,13 @@ _TAIL_Z = 2.5758293035489004  # standard normal quantile at 0.995
 
 
 def _pooled_corr(a: np.ndarray, b: np.ndarray) -> float:
-    """Pooled correlation of centred values (sum of products over norms)."""
+    """Return the pooled correlation of centred values (sum of products over norms).
+
+    Returns
+    -------
+    float
+        The correlation; 0 where it is undefined.
+    """
     ok = ~np.isnan(a) & ~np.isnan(b)
     a = np.where(ok, a, 0.0)
     b = np.where(ok, b, 0.0)
@@ -60,18 +73,29 @@ def _pooled_corr(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def spatial_kernel(rho: float) -> np.ndarray:
-    """``[a, 1, a] / (1 + 2a)``, whose neighbour correlation is ``rho``."""
+    """Return [a, 1, a] / (1 + 2a), whose neighbour correlation is rho.
+
+    Returns
+    -------
+    np.ndarray
+        The three taps of the kernel.
+    """
     rho = float(np.clip(rho, 0.0, 0.7))
     a = 0.0 if rho == 0 else (1 - np.sqrt(1 - 2 * rho**2)) / (2 * rho)
     return np.array([a, 1.0, a]) / (1 + 2 * a)
 
 
 def temporal_kernel(t1: float, t2: float) -> np.ndarray:
-    """Seven symmetric taps fitted to the correlations at 1 and 2 frames.
+    """Return seven symmetric taps fitted to the correlations at 1 and 2 frames.
 
-    As ``slap2_f0.simulate.noise_kernels`` without its long-average term; short
+    As slap2_f0.simulate.noise_kernels without its long-average term; short
     kernels are preferred where the two lags leave taps free. Sums to 1; only
     taps whose raw sum is at least 0.5 are considered, so it stays finite.
+
+    Returns
+    -------
+    np.ndarray
+        The seven taps of the kernel.
     """
     t1 = float(np.clip(t1, 0.0, 0.9))
     t2 = float(np.clip(t2, -0.2, 0.8))
@@ -85,11 +109,7 @@ def temporal_kernel(t1: float, t2: float) -> np.ndarray:
     r0 = 1 + 2 * (k1**2 + k2**2 + k3**2)
     r1 = 2 * (k1 + k1 * k2 + k2 * k3)
     r2 = 2 * k2 + k1**2 + 2 * k1 * k3
-    err = (
-        (r1 / r0 - t1) ** 2
-        + (r2 / r0 - t2) ** 2
-        + 1e-6 * (k1**2 + k2**2 + k3**2)
-    )
+    err = (r1 / r0 - t1) ** 2 + (r2 / r0 - t2) ** 2 + 1e-6 * (k1**2 + k2**2 + k3**2)
     # only kernels that can be normalised: a sum near 0 (negative lag-2
     # correlations) would blow the taps up
     err = np.where(1 + 2 * (k1 + k2 + k3) >= 0.5, err, np.inf)
@@ -115,7 +135,7 @@ def noise_model(
         Movie minus baseline, the baseline (counts) and the variance factor
         at the valid pixels (NaN where not imaged).
     vidx : ndarray of int
-        Flat index of each valid pixel in the frame (``shape2d``).
+        Flat index of each valid pixel in the frame (shape2d).
     shape2d : tuple
         Frame shape (rows, cols).
     frames : ndarray of int, optional
@@ -124,11 +144,16 @@ def noise_model(
     Returns
     -------
     dict
-        ``gain`` (single-frame variance / (baseline x variance factor)),
-        ``rho`` (correlations at 1, 2 frames, 1 row, 1 column), kernels ``kt``,
-        ``kr``, ``kc``, their ``W2 = sum k^2``, ``q`` (photon event size
-        against Poisson, 1-3) and the medians ``skew_measured`` and
-        ``skew_poisson``.
+        gain (single-frame variance / (baseline x variance factor)),
+        rho (correlations at 1, 2 frames, 1 row, 1 column), kernels kt,
+        kr, kc, their W2 = sum k^2, q (photon event size
+        against Poisson, 1-3) and the medians skew_measured and
+        skew_poisson.
+
+    Raises
+    ------
+    NullUnavailable
+        If too few imaged pixels are available to measure the noise model.
     """
     sel = slice(None) if frames is None else frames
     r = resid[sel].astype(np.float64)
@@ -147,9 +172,7 @@ def noise_model(
     if use.sum() >= 10:
         use &= b_mean <= np.median(b_mean[use])
     if use.sum() < 10:
-        raise NullUnavailable(
-            "too few imaged pixels to measure the noise model"
-        )
+        raise NullUnavailable("too few imaged pixels to measure the noise model")
     gain = float(np.median(var[use] / bv_mean[use]))
 
     # lags in recorded frames: each measured frame is paired with the one k
@@ -183,21 +206,27 @@ def noise_model(
     skew_poisson = float(np.median(skew_p))
     q = skew_measured / skew_poisson if skew_poisson > 0 else 1.0
     q = float(np.clip(q, 1.0, 3.0)) if np.isfinite(q) else 1.0
-    return dict(
-        gain=gain,
-        rho=np.array(rho),
-        kt=kt,
-        kr=kr,
-        kc=kc,
-        W2=w2,
-        q=q,
-        skew_measured=skew_measured,
-        skew_poisson=skew_poisson,
-    )
+    return {
+        "gain": gain,
+        "rho": np.array(rho),
+        "kt": kt,
+        "kr": kr,
+        "kc": kc,
+        "W2": w2,
+        "q": q,
+        "skew_measured": skew_measured,
+        "skew_poisson": skew_poisson,
+    }
 
 
-def _filter_rows_cols(d: np.ndarray, kr: np.ndarray, kc: np.ndarray):
-    """Zero-padded 'same' convolution of each frame with ``kr`` and ``kc``."""
+def _filter_rows_cols(d: np.ndarray, kr: np.ndarray, kc: np.ndarray) -> np.ndarray:
+    """Return the zero-padded 'same' convolution of each frame with kr and kc.
+
+    Returns
+    -------
+    np.ndarray
+        The filtered frames, shaped like d.
+    """
     from scipy import ndimage
 
     out = ndimage.correlate1d(d, kr, axis=1, mode="constant", cval=0.0)
@@ -205,8 +234,16 @@ def _filter_rows_cols(d: np.ndarray, kr: np.ndarray, kc: np.ndarray):
 
 
 def _fill_unobserved(lam: np.ndarray) -> np.ndarray:
-    """Rates at non-finite voxels from the nearest earlier observed frame of
-    the same pixel (the next later one before the first); 0 if never."""
+    """Return rates with non-finite voxels filled.
+
+    A voxel takes the rate from the nearest earlier observed frame of the same
+    pixel (the next later one before the first); 0 if never.
+
+    Returns
+    -------
+    np.ndarray
+        The rates, without non-finite voxels.
+    """
     ok = np.isfinite(lam)
     if ok.all():
         return lam
@@ -221,17 +258,32 @@ def _fill_unobserved(lam: np.ndarray) -> np.ndarray:
     return out
 
 
-def _variance_factor(lam, a, b, h, vidx, rows, cols, kt, kr, kc):
-    """Per-voxel factor (frames a..b-1) that gives each voxel the variance
-    ``gain * b * v``.
+def _variance_factor(
+    lam: np.ndarray,
+    a: int,
+    b: int,
+    h: int,
+    vidx: np.ndarray,
+    rows: int,
+    cols: int,
+    kt: np.ndarray,
+    kr: np.ndarray,
+    kc: np.ndarray,
+) -> np.ndarray:
+    """Return the per-voxel factor (frames a..b-1) giving each voxel variance gain * b * v.
 
     The kernels mix the neighbouring voxels' Poisson fluctuations into a
     voxel, in space and time, so where the rate changes across the kernel
     (next to bright structures, or where the baseline changes within a few
     frames) the variance would follow the neighbours' rates. This scales each
-    voxel by ``sqrt(sum(k^2) lam / (k^2 * lam))`` (1 where the rates are
+    voxel by sqrt(sum(k^2) lam / (k^2 * lam)) (1 where the rates are
     uniform, 0 at a zero rate), with zero rates outside the trial as in the
     draw.
+
+    Returns
+    -------
+    np.ndarray
+        The factor for frames a to b - 1 at the valid pixels.
     """
     n_t = lam.shape[0]
     lo, hi = max(0, a - h), min(n_t, b + h)
@@ -255,9 +307,22 @@ def _variance_factor(lam, a, b, h, vidx, rows, cols, kt, kr, kc):
 
 
 def _build_shot_arrays(
-    baseline, var_factor, std, noise_var, noise, block: int = 256
-):
-    """Build float32 ``(lam_all, gain_z)`` in bounded frame blocks."""
+    baseline: np.ndarray,
+    var_factor: np.ndarray,
+    std: np.ndarray,
+    noise_var: np.ndarray,
+    noise: dict,
+    block: int = 256,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build float32 (lam_all, gain_z) in bounded frame blocks.
+
+    Returns
+    -------
+    lam_all : np.ndarray
+        The Poisson rate at each sample.
+    gain_z : np.ndarray
+        The scale of the shot noise in Z-score units at each sample.
+    """
     n_t = baseline.shape[0]
     lam_scale = noise["W2"] / (noise["q"] ** 2 * noise["gain"])
     w2 = noise["W2"]
@@ -271,11 +336,7 @@ def _build_shot_arrays(
             vf_blk = var_factor[a:b].astype(np.float64)
             nv_blk = noise_var[a:b].astype(np.float64)
             st_blk = std[a:b].astype(np.float64)
-            nan_in = (
-                ~np.isfinite(nv_blk)
-                | ~np.isfinite(b_blk)
-                | ~np.isfinite(vf_blk)
-            )
+            nan_in = ~np.isfinite(nv_blk) | ~np.isfinite(b_blk) | ~np.isfinite(vf_blk)
             nv = np.maximum(0.0, nv_blk)
             b_pos = np.maximum(0.0, b_blk)
             shot = np.minimum(nv, np.maximum(0.0, gain * b_pos * vf_blk))
@@ -294,10 +355,25 @@ def _build_shot_arrays(
 
 
 def _build_add_arrays(
-    baseline, var_factor, std, noise_var, noise, block: int = 256
-):
-    """Build float32 ``(add_all, inv_std)`` in blocks when additive variance
-    exists, else ``(None, None)`` with zero full-trial allocation."""
+    baseline: np.ndarray,
+    var_factor: np.ndarray,
+    std: np.ndarray,
+    noise_var: np.ndarray,
+    noise: dict,
+    block: int = 256,
+) -> tuple[np.ndarray, np.ndarray] | tuple[None, None]:
+    """Build float32 (add_all, inv_std) in blocks when additive variance exists.
+
+    Without additive variance, (None, None) with zero full-trial
+    allocation.
+
+    Returns
+    -------
+    add_all : np.ndarray or None
+        The additive noise variance at each sample.
+    inv_std : np.ndarray or None
+        The inverse of the Z-score's SD at each sample.
+    """
     n_t = baseline.shape[0]
     gain = noise["gain"]
     any_add = False
@@ -305,11 +381,7 @@ def _build_add_arrays(
         for a in range(0, n_t, block):
             b = min(n_t, a + block)
             nv = noise_var[a:b]
-            p_v = (
-                np.float32(gain)
-                * np.fmax(np.float32(0), baseline[a:b])
-                * var_factor[a:b]
-            )
+            p_v = np.float32(gain) * np.fmax(np.float32(0), baseline[a:b]) * var_factor[a:b]
             if np.any(nv > p_v):
                 any_add = True
                 break
@@ -324,35 +396,44 @@ def _build_add_arrays(
             vf_blk = var_factor[a:b].astype(np.float64)
             nv_blk = noise_var[a:b].astype(np.float64)
             st_blk = std[a:b].astype(np.float64)
-            nan_in = (
-                ~np.isfinite(nv_blk)
-                | ~np.isfinite(b_blk)
-                | ~np.isfinite(vf_blk)
-            )
+            nan_in = ~np.isfinite(nv_blk) | ~np.isfinite(b_blk) | ~np.isfinite(vf_blk)
             nv = np.maximum(0.0, nv_blk)
             b_pos = np.maximum(0.0, b_blk)
             shot = np.minimum(nv, np.maximum(0.0, gain * b_pos * vf_blk))
             adv = np.maximum(0.0, nv - shot)
             adv[nan_in] = np.nan
             add_all[a:b] = adv.astype(np.float32)
-            inv_std[a:b] = np.where(st_blk > 0, 1.0 / st_blk, 0.0).astype(
-                np.float32
-            )
+            inv_std[a:b] = np.where(st_blk > 0, 1.0 / st_blk, 0.0).astype(np.float32)
     add_all = _fill_unobserved(add_all)
     add_all[~(add_all > 0)] = 0.0
     return add_all, inv_std
 
 
-def _filter_block(drawn, a, b, h, n_t, rows, cols, kr, kc, kt):
-    """Apply spatial ``(kr, kc)`` and temporal ``kt`` kernels to ``drawn``."""
+def _filter_block(
+    drawn: np.ndarray,
+    a: int,
+    b: int,
+    h: int,
+    n_t: int,
+    rows: int,
+    cols: int,
+    kr: np.ndarray,
+    kc: np.ndarray,
+    kt: np.ndarray,
+) -> np.ndarray:
+    """Apply spatial (kr, kc) and temporal kt kernels to drawn.
+
+    Returns
+    -------
+    np.ndarray
+        The filtered movie of frames a to b - 1, (frames, rows, cols).
+    """
     f = _filter_rows_cols(drawn.reshape(-1, rows, cols), kr, kc)
-    f = np.concatenate(
-        [
-            np.zeros((max(0, h - a), rows, cols), np.float32),
-            f,
-            np.zeros((max(0, b + h - n_t), rows, cols), np.float32),
-        ]
-    )
+    f = np.concatenate([
+        np.zeros((max(0, h - a), rows, cols), np.float32),
+        f,
+        np.zeros((max(0, b + h - n_t), rows, cols), np.float32),
+    ])
     n_out = f.shape[0] - kt.size + 1  # 'valid' in time: frames a .. b-1
     g = np.zeros((n_out, rows, cols), np.float32)
     for j, w in enumerate(kt[::-1]):
@@ -361,8 +442,17 @@ def _filter_block(drawn, a, b, h, n_t, rows, cols, kr, kc, kt):
 
 
 def _accumulate_component(
-    flat_out, rate, scale_z, vidx, n_t, rows, cols, noise, block, draw_fn
-):
+    flat_out: np.ndarray,
+    rate: np.ndarray,
+    scale_z: np.ndarray,
+    vidx: np.ndarray,
+    n_t: int,
+    rows: int,
+    cols: int,
+    noise: dict,
+    block: int,
+    draw_fn: Callable[[np.ndarray], np.ndarray],
+) -> None:
     """Draw, filter, and variance-correct one latent noise component."""
     kt, kr, kc = noise["kt"], noise["kr"], noise["kc"]
     h = (kt.size - 1) // 2
@@ -382,9 +472,7 @@ def _accumulate_component(
             d0 += drop
         f = _filter_block(drawn, a, b, h, n_t, rows, cols, kr, kc, kt)
         corr = _variance_factor(rate, a, b, h, vidx, rows, cols, kt, kr, kc)
-        flat_out[a:b, vidx] += (
-            f.reshape(b - a, -1)[:, vidx] * scale_z[a:b] * corr
-        )
+        flat_out[a:b, vidx] += f.reshape(b - a, -1)[:, vidx] * scale_z[a:b] * corr
 
 
 def null_movie(
@@ -398,7 +486,7 @@ def null_movie(
     block: int = 256,
     noise_var: np.ndarray | None = None,
 ) -> np.ndarray:
-    """A Z-scored noise movie with the trial's baseline and noise model.
+    """Draw a Z-scored noise movie with the trial's baseline and noise model.
 
     Parameters
     ----------
@@ -418,14 +506,14 @@ def null_movie(
     noise_var : ndarray of shape (frames, n_valid), optional
         Target single-frame noise variance at the valid pixels (before any
         variance floor). Splits into compound-Poisson shot noise up to
-        ``gain * max(0, baseline) * var_factor`` plus zero-mean correlated
+        gain * max(0, baseline) * var_factor plus zero-mean correlated
         Gaussian additive noise for any remaining variance (including at
         nonpositive baselines).
 
     Returns
     -------
-    ndarray of float32, shape of ``nans``
-        ``(y - baseline) / std``: what the localization sees after its
+    ndarray of float32, shape of nans
+        (y - baseline) / std: what the localization sees after its
         high-pass if the trial held only noise.
     """
     rng = np.random.default_rng(seed)
@@ -437,9 +525,7 @@ def null_movie(
         s = noise["q"] * noise["gain"] / noise["W2"]
         lam_scale = noise["W2"] / (noise["q"] ** 2 * noise["gain"])
         with np.errstate(invalid="ignore", divide="ignore"):
-            lam_all = (
-                baseline.astype(np.float64) * lam_scale / var_factor
-            ).astype(np.float32)
+            lam_all = (baseline.astype(np.float64) * lam_scale / var_factor).astype(np.float32)
             gain_z = (s * var_factor / std).astype(np.float32)
         lam_all = _fill_unobserved(lam_all)
         lam_all[~(lam_all > 0)] = 0.0
@@ -457,9 +543,7 @@ def null_movie(
         )
         del lam_all, gain_z
     else:
-        lam_all, gain_z = _build_shot_arrays(
-            baseline, var_factor, std, noise_var, noise, block
-        )
+        lam_all, gain_z = _build_shot_arrays(baseline, var_factor, std, noise_var, noise, block)
         if (lam_all > 0).any():
             _accumulate_component(
                 flat_out,
@@ -474,9 +558,7 @@ def null_movie(
                 lambda lam: (rng.poisson(lam) - lam).astype(np.float32),
             )
         del lam_all, gain_z
-        add_all, inv_std = _build_add_arrays(
-            baseline, var_factor, std, noise_var, noise, block
-        )
+        add_all, inv_std = _build_add_arrays(baseline, var_factor, std, noise_var, noise, block)
         if add_all is not None:
             inv_w2 = 1.0 / np.sqrt(noise["W2"])
             _accumulate_component(
@@ -489,9 +571,9 @@ def null_movie(
                 cols,
                 noise,
                 block,
-                lambda av: (
-                    rng.standard_normal(av.shape) * np.sqrt(av) * inv_w2
-                ).astype(np.float32),
+                lambda av: (rng.standard_normal(av.shape) * np.sqrt(av) * inv_w2).astype(
+                    np.float32
+                ),
             )
             del add_all, inv_std
     out[nans] = np.nan
@@ -499,18 +581,31 @@ def null_movie(
 
 
 def _pixel_index(valid: np.ndarray) -> np.ndarray:
-    """Each valid pixel's number among the valid ones (row-major), -1
-    elsewhere."""
+    """Return each valid pixel's number among the valid ones (row-major).
+
+    Returns
+    -------
+    np.ndarray
+        The numbers, -1 elsewhere.
+    """
     index = np.full(valid.shape, -1, np.int64)
     index[valid] = np.arange(int(valid.sum()))
     return index
 
 
 def _tile_views(valid: np.ndarray, index: np.ndarray, reach: int) -> list:
-    """For rectangles around the valid pixels grown by ``reach``
-    (:func:`~giant_python.extraction.raster.localization.score_tiles`):
+    """Return the views for rectangles around the valid pixels grown by reach.
+
+    The rectangles are those of
+    :func:`~giant_python.extraction.raster.localization.score_tiles`. A view is
     the grown rectangle's shape, where its valid pixels sit in it and their
-    numbers, and the same for the pixels of the rectangle itself."""
+    numbers, and the same for the pixels of the rectangle itself.
+
+    Returns
+    -------
+    list
+        One view per rectangle.
+    """
     from .localization import score_tiles
 
     rows, cols = valid.shape
@@ -522,20 +617,26 @@ def _tile_views(valid: np.ndarray, index: np.ndarray, reach: int) -> list:
         pr, pc = np.nonzero(sub >= 0)
         own = index[r0:r1, c0:c1]
         qr, qc = np.nonzero(own >= 0)
-        views.append(
-            (
-                (a1 - a0, b1 - b0),
-                (pr, pc, sub[pr, pc]),
-                (qr + r0 - a0, qc + c0 - b0, own[qr, qc]),
-            )
-        )
+        views.append((
+            (a1 - a0, b1 - b0),
+            (pr, pc, sub[pr, pc]),
+            (qr + r0 - a0, qc + c0 - b0, own[qr, qc]),
+        ))
     return views
 
 
-def _filter_valid(x: np.ndarray, views: list, kr, kc) -> np.ndarray:
-    """:func:`_filter_rows_cols` of frames that hold ``x`` (frames, valid
-    pixels) at the valid pixels and zeros elsewhere, at the valid pixels:
-    filtered on rectangles around them, the same sums."""
+def _filter_valid(x: np.ndarray, views: list, kr: np.ndarray, kc: np.ndarray) -> np.ndarray:
+    """Return :func:`_filter_rows_cols` of frames that hold x at the valid pixels.
+
+    x is (frames, valid pixels) with zeros elsewhere in the frames; the
+    result is at the valid pixels, filtered on rectangles around them, the
+    same sums.
+
+    Returns
+    -------
+    np.ndarray
+        The filtered values, (frames, valid pixels).
+    """
     out = np.empty(x.shape, np.float32)
     for shape, (pr, pc, col), (qr, qc, own) in views:
         crop = np.zeros((x.shape[0],) + shape, np.float32)
@@ -544,9 +645,25 @@ def _filter_valid(x: np.ndarray, views: list, kr, kc) -> np.ndarray:
     return out
 
 
-def _variance_factor_valid(lam, a, b, h, views, kt, kr, kc):
-    """:func:`_variance_factor` from rates at the valid pixels (frames,
-    valid pixels), at the valid pixels: the same values."""
+def _variance_factor_valid(
+    lam: np.ndarray,
+    a: int,
+    b: int,
+    h: int,
+    views: list,
+    kt: np.ndarray,
+    kr: np.ndarray,
+    kc: np.ndarray,
+) -> np.ndarray:
+    """Return :func:`_variance_factor` from rates at the valid pixels.
+
+    The rates are (frames, valid pixels), at the valid pixels: the same values.
+
+    Returns
+    -------
+    np.ndarray
+        The per-voxel factor for frames a to b - 1 at the valid pixels.
+    """
     n_t, n_v = lam.shape
     lo, hi = max(0, a - h), min(n_t, b + h)
     full = np.zeros((b - a + 2 * h, n_v), np.float32)
@@ -566,12 +683,20 @@ def _variance_factor_valid(lam, a, b, h, views, kt, kr, kc):
 
 
 def _accumulate_component_valid(
-    out, rate, scale_z, views, noise, block, draw_fn
-):
-    """:func:`_accumulate_component` at the valid pixels: ``out``, ``rate``
-    and ``scale_z`` are (frames, valid pixels); the draws are the same, the
-    filters in space run on rectangles around the valid pixels and the
-    filter in time per pixel."""
+    out: np.ndarray,
+    rate: np.ndarray,
+    scale_z: np.ndarray,
+    views: list,
+    noise: dict,
+    block: int,
+    draw_fn: Callable[[np.ndarray], np.ndarray],
+) -> None:
+    """Run :func:`_accumulate_component` at the valid pixels.
+
+    out, rate and scale_z are (frames, valid pixels); the draws
+    are the same, the filters in space run on rectangles around the valid
+    pixels and the filter in time per pixel.
+    """
     kt, kr, kc = noise["kt"], noise["kr"], noise["kc"]
     h = (kt.size - 1) // 2
     n_t, n_v = out.shape
@@ -589,13 +714,11 @@ def _accumulate_component_valid(
             drawn = drawn[drop:]
             d0 += drop
         f = _filter_valid(drawn, views, kr, kc)
-        f = np.concatenate(
-            [
-                np.zeros((max(0, h - a), n_v), np.float32),
-                f,
-                np.zeros((max(0, b + h - n_t), n_v), np.float32),
-            ]
-        )
+        f = np.concatenate([
+            np.zeros((max(0, h - a), n_v), np.float32),
+            f,
+            np.zeros((max(0, b + h - n_t), n_v), np.float32),
+        ])
         n_out = f.shape[0] - kt.size + 1  # 'valid' in time: frames a .. b-1
         g = np.zeros((n_out, n_v), np.float32)
         for j, w in enumerate(kt[::-1]):
@@ -641,36 +764,32 @@ def null_movie_valid(
     views = _tile_views(valid, _pixel_index(valid), max(kr.size, kc.size) // 2)
     out = np.zeros(nan_v.shape, dtype=np.float32)
 
-    def shot(lam):
-        """Compound-Poisson draws around their rate."""
+    def shot(lam: np.ndarray) -> np.ndarray:
+        """Return compound-Poisson draws around their rate.
+
+        Returns
+        -------
+        np.ndarray
+            The draws (float32), centred on zero.
+        """
         return (rng.poisson(lam) - lam).astype(np.float32)
 
     if noise_var is None:
         s = noise["q"] * noise["gain"] / noise["W2"]
         lam_scale = noise["W2"] / (noise["q"] ** 2 * noise["gain"])
         with np.errstate(invalid="ignore", divide="ignore"):
-            lam_all = (
-                baseline.astype(np.float64) * lam_scale / var_factor
-            ).astype(np.float32)
+            lam_all = (baseline.astype(np.float64) * lam_scale / var_factor).astype(np.float32)
             gain_z = (s * var_factor / std).astype(np.float32)
         lam_all = _fill_unobserved(lam_all)
         lam_all[~(lam_all > 0)] = 0.0
-        _accumulate_component_valid(
-            out, lam_all, gain_z, views, noise, block, shot
-        )
+        _accumulate_component_valid(out, lam_all, gain_z, views, noise, block, shot)
         del lam_all, gain_z
     else:
-        lam_all, gain_z = _build_shot_arrays(
-            baseline, var_factor, std, noise_var, noise, block
-        )
+        lam_all, gain_z = _build_shot_arrays(baseline, var_factor, std, noise_var, noise, block)
         if (lam_all > 0).any():
-            _accumulate_component_valid(
-                out, lam_all, gain_z, views, noise, block, shot
-            )
+            _accumulate_component_valid(out, lam_all, gain_z, views, noise, block, shot)
         del lam_all, gain_z
-        add_all, inv_std = _build_add_arrays(
-            baseline, var_factor, std, noise_var, noise, block
-        )
+        add_all, inv_std = _build_add_arrays(baseline, var_factor, std, noise_var, noise, block)
         if add_all is not None:
             inv_w2 = 1.0 / np.sqrt(noise["W2"])
             _accumulate_component_valid(
@@ -680,9 +799,9 @@ def null_movie_valid(
                 views,
                 noise,
                 block,
-                lambda av: (
-                    rng.standard_normal(av.shape) * np.sqrt(av) * inv_w2
-                ).astype(np.float32),
+                lambda av: (rng.standard_normal(av.shape) * np.sqrt(av) * inv_w2).astype(
+                    np.float32
+                ),
             )
             del add_all, inv_std
     out[nan_v] = np.nan
@@ -690,47 +809,64 @@ def null_movie_valid(
 
 
 def _edge_valid(nan_v: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Pixels whose 3x3 neighbourhood holds a sample not imaged (or a pixel
-    outside the frame) in more than half the frames, from the valid pixels'
-    samples: the whole-frame filter's values at the valid pixels (True
-    elsewhere)."""
+    """Return the pixels whose 3x3 neighbourhood holds a sample not imaged.
+
+    A pixel outside the frame counts too, in more than half the frames, from
+    the valid pixels' samples: the whole-frame filter's values at the valid
+    pixels (True elsewhere).
+
+    Returns
+    -------
+    np.ndarray
+        Boolean map of the frame, True at such pixels (and at pixels that are
+        not valid).
+    """
     from scipy import ndimage
 
     edge = np.ones(valid.shape, bool)
     rows_of, cols_of = np.nonzero(valid)
-    for shape, (pr, pc, col), (qr, qc, own) in _tile_views(
-        valid, _pixel_index(valid), 1
-    ):
+    for shape, (pr, pc, col), (qr, qc, own) in _tile_views(valid, _pixel_index(valid), 1):
         nans = np.ones((nan_v.shape[0],) + shape, bool)
         nans[:, pr, pc] = nan_v[:, col]
-        part = (
-            ndimage.maximum_filter(
-                nans, size=(1, 3, 3), mode="constant", cval=1
-            ).mean(0)
-            > 0.5
-        )
+        part = ndimage.maximum_filter(nans, size=(1, 3, 3), mode="constant", cval=1).mean(0) > 0.5
         edge[rows_of[own], cols_of[own]] = part[qr, qc]
     return edge
 
 
-def _brightness_bins(lp: np.ndarray, draws: int):
-    """Bins of log brightness, each holding at least ``_MIN_BIN_VALUES``
-    null values (pixels x draws) when there are that many in all.
+def _brightness_bins(lp: np.ndarray, draws: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return bins of log brightness, each holding at least _MIN_BIN_VALUES null values.
 
-    Up to ``_N_BINS`` equal-count bins by value, so tied pixels stay
+    The null values are pixels x draws, when there are that many in all.
+
+    Up to _N_BINS equal-count bins by value, so tied pixels stay
     together; a bin left under the minimum (ties collapse edges, or a few
     pixels sit below a tied block) is merged with its smaller neighbour until
     none is. With few values, a bin's 99.5th percentile would be its maximum.
 
-    Returns each pixel's bin and the null values per bin.
+    Returns
+    -------
+    bins : np.ndarray
+        Each pixel's bin.
+    counts : np.ndarray
+        The null values per bin.
     """
     n0 = int(np.clip(lp.size * draws // _MIN_BIN_VALUES, 1, _N_BINS))
     edges = np.unique(np.quantile(lp, np.linspace(0, 1, n0 + 1)))
     if edges.size == 1:  # a single brightness: one bin
         edges = np.repeat(edges, 2)
 
-    def assign(edges):
-        """Bin of each pixel and values per bin; the top value goes last."""
+    def assign(edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the bin of each pixel and the values per bin.
+
+        The top value goes last.
+
+        Returns
+        -------
+        b : np.ndarray
+            The bin of each pixel.
+        counts : np.ndarray
+            The null values per bin.
+        """
         b = np.clip(np.searchsorted(edges, lp, side="right") - 1, 0, None)
         b = np.minimum(b, edges.size - 2)
         return b, np.bincount(b, minlength=edges.size - 1) * draws
@@ -746,10 +882,22 @@ def _brightness_bins(lp: np.ndarray, draws: int):
     return bins, counts
 
 
-def _calibration_maps(photons, centre, m0, s0):
-    """Per-pixel null centre and scale: linear in log photons between the
-    bins' centres, constant beyond the outer ones. Zero or negative
-    brightness takes the dimmest bin; undefined (NaN) the middle one."""
+def _calibration_maps(
+    photons: np.ndarray, centre: np.ndarray, m0: np.ndarray, s0: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the per-pixel null centre and scale.
+
+    They are linear in log photons between the bins' centres, constant beyond
+    the outer ones. Zero or negative brightness takes the dimmest bin;
+    undefined (NaN) the middle one.
+
+    Returns
+    -------
+    m_map : np.ndarray
+        The null centre at each pixel.
+    s_map : np.ndarray
+        The null scale at each pixel.
+    """
     with np.errstate(divide="ignore", invalid="ignore"):
         lp = np.log(photons)
     m_map = np.interp(lp, centre, m0)
@@ -762,8 +910,22 @@ def _calibration_maps(photons, centre, m0, s0):
     return m_map, s_map
 
 
-def _fit_bins(lp: np.ndarray, vals: np.ndarray, draws: int, null_scale: str):
-    """Centre, location ``m0``, scale ``s0``, and sample counts per bin."""
+def _fit_bins(
+    lp: np.ndarray, vals: np.ndarray, draws: int, null_scale: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return the centre, location m0, scale s0, and sample counts per bin.
+
+    Returns
+    -------
+    centre : np.ndarray
+        Each bin's centre, in log photons.
+    m0 : np.ndarray
+        Each bin's location.
+    s0 : np.ndarray
+        Each bin's scale.
+    used : np.ndarray
+        The number of null values in each bin.
+    """
     bins, counts = _brightness_bins(lp, draws)
     centre, m0, s0, used = [], [], [], []
     for k in range(counts.size):
@@ -785,23 +947,31 @@ def _fit_bins(lp: np.ndarray, vals: np.ndarray, draws: int, null_scale: str):
 
 
 def _dark_null_values(
-    dark_ok,
-    null_ims,
-    baseline,
-    var_factor,
-    std,
-    nans,
-    vidx,
-    noise,
-    noise_var,
-    params,
-    sd_u,
-    nan_v=None,
-):
-    """Null scores on nonpositive-baseline pixels, adding cropped draws when
-    needed to reach ``_MIN_BIN_VALUES`` samples. With ``nan_v`` (frames x
-    valid pixels) and the squared-maxima score the cropped draws are made
-    and scored at the valid pixels (the same values; ``nans`` not used)."""
+    dark_ok: np.ndarray,
+    null_ims: np.ndarray,
+    baseline: np.ndarray,
+    var_factor: np.ndarray,
+    std: np.ndarray,
+    nans: np.ndarray,
+    vidx: np.ndarray,
+    noise: dict,
+    noise_var: np.ndarray,
+    params: RasterLocalizationParams,
+    sd_u: float | None,
+    nan_v: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return null scores on nonpositive-baseline pixels.
+
+    Cropped draws are added when needed to reach _MIN_BIN_VALUES samples.
+    With nan_v (frames x valid pixels) and the squared-maxima score the
+    cropped draws are made and scored at the valid pixels (the same values;
+    nans not used).
+
+    Returns
+    -------
+    np.ndarray
+        The null scores at the dark pixels, one row per null draw.
+    """
     from .localization import activity_score, activity_score_tiled
 
     on_valid = nan_v is not None and params.score == "squared_maxima"
@@ -818,12 +988,8 @@ def _dark_null_values(
             + 3
         )
         rr, cc = np.nonzero(dark_ok)
-        r0, r1 = max(0, int(rr.min()) - pad), min(
-            rows, int(rr.max()) + pad + 1
-        )
-        c0, c1 = max(0, int(cc.min()) - pad), min(
-            cols, int(cc.max()) + pad + 1
-        )
+        r0, r1 = max(0, int(rr.min()) - pad), min(rows, int(rr.max()) + pad + 1)
+        c0, c1 = max(0, int(cc.min()) - pad), min(cols, int(cc.max()) + pad + 1)
         vr, vc = vidx // cols, vidx % cols
         in_c = (vr >= r0) & (vr < r1) & (vc >= c0) & (vc < c1)
         c_vidx = (vr[in_c] - r0) * (c1 - c0) + (vc[in_c] - c0)
@@ -866,10 +1032,29 @@ def _dark_null_values(
 
 
 def _photons_and_nv(
-    baseline, var_factor, std, noise_var, noise, shape, vidx, block: int = 256
-):
-    """Effective photons, mean ``noise_var``, and floor-attenuation maps,
-    accumulated in bounded frame blocks without full-trial float64 copies."""
+    baseline: np.ndarray,
+    var_factor: np.ndarray,
+    std: np.ndarray,
+    noise_var: np.ndarray | None,
+    noise: dict,
+    shape: tuple[int, int],
+    vidx: np.ndarray,
+    block: int = 256,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Return effective photons, mean noise_var, and floor-attenuation maps.
+
+    They are accumulated in bounded frame blocks without full-trial float64
+    copies.
+
+    Returns
+    -------
+    photons : np.ndarray
+        The effective photons per frame, as a frame-shaped map.
+    nv_map : np.ndarray or None
+        The mean noise_var map; None without noise_var.
+    al_map : np.ndarray or None
+        The floor-attenuation map; None without noise_var.
+    """
     n_t, n_px = baseline.shape
     gain = noise["gain"]
     if noise_var is None:
@@ -878,9 +1063,7 @@ def _photons_and_nv(
         with np.errstate(invalid="ignore", divide="ignore"):
             for a in range(0, n_t, block):
                 b = min(n_t, a + block)
-                q = baseline[a:b].astype(np.float64) / (
-                    gain * var_factor[a:b].astype(np.float64)
-                )
+                q = baseline[a:b].astype(np.float64) / (gain * var_factor[a:b].astype(np.float64))
                 ok_q = np.isfinite(q)
                 ph_sum += np.where(ok_q, q, 0.0).sum(0)
                 cnt += ok_q.sum(0)
@@ -902,9 +1085,7 @@ def _photons_and_nv(
             vf_blk = var_factor[a:b].astype(np.float64)
             nv_blk = noise_var[a:b].astype(np.float64)
             st_blk = std[a:b].astype(np.float64)
-            ok_v = (
-                np.isfinite(nv_blk) & np.isfinite(b_blk) & np.isfinite(vf_blk)
-            )
+            ok_v = np.isfinite(nv_blk) & np.isfinite(b_blk) & np.isfinite(vf_blk)
             nv = np.maximum(0.0, nv_blk)
             b_pos = np.maximum(0.0, b_blk)
             shot = np.minimum(nv, np.maximum(0.0, gain * b_pos * vf_blk))
@@ -922,9 +1103,7 @@ def _photons_and_nv(
         sv_m = np.where(cnt > 0, sv_sum / cnt, np.nan)
         nv_m = np.where(cnt > 0, nv_sum / cnt, np.nan)
         al_m = np.where(cnt_al > 0, al_sum / cnt_al, np.nan)
-        ph = np.where(
-            (sv_m > 0) & (ph_raw > 0), ph_raw * (nv_m / sv_m) ** 3, 0.0
-        )
+        ph = np.where((sv_m > 0) & (ph_raw > 0), ph_raw * (nv_m / sv_m) ** 3, 0.0)
         ph[np.isnan(nv_m)] = np.nan
     n_all = shape[0] * shape[1]
     photons, nv_map, al_map = (np.full(n_all, np.nan) for _ in range(3))
@@ -936,8 +1115,16 @@ def _photons_and_nv(
     )
 
 
-def _alpha_bands(al_ok: np.ndarray, draws: int):
-    """Band index per pixel for ``alpha_map``, keeping imbalanced plateaus."""
+def _alpha_bands(al_ok: np.ndarray, draws: int) -> tuple[np.ndarray, int]:
+    """Return the band index per pixel for alpha_map, keeping imbalanced plateaus.
+
+    Returns
+    -------
+    bins : np.ndarray
+        The band of each pixel.
+    n_bands : int
+        The number of bands.
+    """
     n_bands = int(np.clip(al_ok.size * draws // _MIN_BIN_VALUES, 2, 4))
     u_al = np.unique(al_ok)
     if u_al.size <= n_bands:
@@ -946,16 +1133,22 @@ def _alpha_bands(al_ok: np.ndarray, draws: int):
     else:
         edges = np.linspace(float(al_ok.min()), float(al_ok.max()), 8 + 1)
 
-    def assign(ed):
-        """Band of each pixel and null sample count per band."""
+    def assign(ed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the band of each pixel and the null sample count per band.
+
+        Returns
+        -------
+        b : np.ndarray
+            The band of each pixel.
+        counts : np.ndarray
+            The null sample count per band.
+        """
         b = np.clip(np.searchsorted(ed, al_ok, side="right") - 1, 0, None)
         b = np.minimum(b, ed.size - 2)
         return b, np.bincount(b, minlength=ed.size - 1) * draws
 
     bins, counts = assign(edges)
-    while counts.size > 1 and (
-        counts.min() < _MIN_BIN_VALUES or counts.size > n_bands
-    ):
+    while counts.size > 1 and (counts.min() < _MIN_BIN_VALUES or counts.size > n_bands):
         if counts.min() < _MIN_BIN_VALUES:
             k = int(np.argmin(counts))
         else:
@@ -972,9 +1165,23 @@ def _alpha_bands(al_ok: np.ndarray, draws: int):
     return bins, counts.size
 
 
-def _positive_maps_soft_th(photons, alpha_map, ok, null_ims, params):
-    """2-D ``(alpha, log_photons)`` calibration maps when ``soft_threshold``
-    makes floor attenuation nonlinear."""
+def _positive_maps_soft_th(
+    photons: np.ndarray,
+    alpha_map: np.ndarray,
+    ok: np.ndarray,
+    null_ims: np.ndarray,
+    params: RasterLocalizationParams,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return 2-D (alpha, log_photons) calibration maps.
+
+    Used when soft_threshold makes floor attenuation nonlinear.
+
+    Returns
+    -------
+    tuple of np.ndarray or None
+        The null centre map and scale map, and the bins' centres, locations
+        m0, scales s0 and null value counts; None if no bin was fitted.
+    """
     al_ok = alpha_map[ok]
     if not (al_ok.size >= 4 and al_ok.max() > 1.05 * max(al_ok.min(), 1e-12)):
         c, m0, s0, u = _fit_bins(
@@ -1016,9 +1223,7 @@ def _positive_maps_soft_th(photons, alpha_map, ok, null_ims, params):
         return m_stack[0], s_stack[0], *first_fit
     ac = np.asarray(al_centres)
     ms, ss = np.stack(m_stack), np.stack(s_stack)
-    al_clamped = np.clip(
-        np.where(np.isfinite(alpha_map), alpha_map, ac[0]), ac[0], ac[-1]
-    )
+    al_clamped = np.clip(np.where(np.isfinite(alpha_map), alpha_map, ac[0]), ac[0], ac[-1])
     hi = np.clip(np.searchsorted(ac, al_clamped, side="right"), 1, ac.size - 1)
     lo = hi - 1
     den = np.maximum(ac[hi] - ac[lo], 1e-12)
@@ -1029,8 +1234,21 @@ def _positive_maps_soft_th(photons, alpha_map, ok, null_ims, params):
     return m_map, s_map, *first_fit
 
 
-def _fit_positive_maps(photons, alpha_map, ok, work_ims, params):
-    """Fit positive-baseline calibration maps and bin summary tuple."""
+def _fit_positive_maps(
+    photons: np.ndarray,
+    alpha_map: np.ndarray | None,
+    ok: np.ndarray,
+    work_ims: np.ndarray,
+    params: RasterLocalizationParams,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit positive-baseline calibration maps and bin summary tuple.
+
+    Returns
+    -------
+    tuple
+        The null centre map and scale map (None if no bin was fitted) and the
+        bins' centres, locations m0, scales s0 and null value counts.
+    """
     if ok.sum() < 2:
         empty = np.array([])
         return None, None, empty, empty, empty, empty
@@ -1053,27 +1271,36 @@ def _fit_positive_maps(photons, alpha_map, ok, work_ims, params):
 
 
 def _apply_dark_calibration(
-    m_map,
-    s_map,
-    dark_pos,
-    dark_ok,
-    nv_map,
-    scale_div,
-    null_ims,
-    baseline,
-    var_factor,
-    std,
-    nans,
-    vidx,
-    noise,
-    noise_var,
-    params,
-    sd_u,
-    fallback_ms,
-    nan_v=None,
-):
-    """Fill ``(m_map, s_map)`` at nonpositive-baseline pixels and return the
-    dark-region bin tuple when fitted."""
+    m_map: np.ndarray | None,
+    s_map: np.ndarray | None,
+    dark_pos: np.ndarray,
+    dark_ok: np.ndarray,
+    nv_map: np.ndarray | None,
+    scale_div: np.ndarray | None,
+    null_ims: np.ndarray,
+    baseline: np.ndarray,
+    var_factor: np.ndarray,
+    std: np.ndarray,
+    nans: np.ndarray,
+    vidx: np.ndarray,
+    noise: dict,
+    noise_var: np.ndarray | None,
+    params: RasterLocalizationParams,
+    sd_u: float | None,
+    fallback_ms: tuple[float, float] | None,
+    nan_v: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Fill (m_map, s_map) at nonpositive-baseline pixels.
+
+    The maps are filled in place, and the dark-region bin tuple is returned
+    when fitted.
+
+    Returns
+    -------
+    tuple of np.ndarray or None
+        The dark-region bins' centres, locations m0, scales s0 and null
+        value counts; None if no bin was fitted.
+    """
     dark_fit = None
     if dark_ok.sum() >= 2:
         d_vals = _dark_null_values(
@@ -1119,30 +1346,47 @@ def null_calibration(
     valid: np.ndarray,
     vidx: np.ndarray,
     noise: dict,
-    params,
+    params: RasterLocalizationParams,
     sd_u: float | None,
     noise_var: np.ndarray | None = None,
     nan_v: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Calibrate a trial's activity image per pixel brightness.
 
-    Runs ``params.null_draws`` null movies (:func:`null_movie`) through the
-    trial's activity score (with the trial's ``sd_u``) and returns
-    ``(act_im - m0) / s0``: ``m0`` and ``s0`` are the null image's centre and
+    Runs params.null_draws null movies (:func:`null_movie`) through the
+    trial's activity score (with the trial's sd_u) and returns
+    (act_im - m0) / s0: m0 and s0 are the null image's centre and
     scale among pixels of similar brightness (12 equal-count bins of the log
     mean photons per frame, fewer if a bin would hold under 500 null values;
     linear in between, constant beyond the outer bins'
-    centres): with ``params.null_scale`` "tail" the median and
-    ``(q99.5 - median) / 2.576``, with "sd" the mean and SD. Also returns
-    the noise model, bin brightness (photons per frame), ``m0``, ``s0``,
-    the null images calibrated the same way (``null_im``, ``(draws, rows,
-    cols)`` float32, NaN outside the valid pixels) and the seconds taken.
+    centres): with params.null_scale "tail" the median and
+    (q99.5 - median) / 2.576, with "sd" the mean and SD. Also returns
+    the noise model, bin brightness (photons per frame), m0, s0,
+    the null images calibrated the same way (null_im, (draws, rows,
+    cols) float32, NaN outside the valid pixels) and the seconds taken.
 
-    With ``nan_v`` (the samples not imaged, frames x valid pixels) and the
+    With nan_v (the samples not imaged, frames x valid pixels) and the
     squared-maxima score, the null movies are made and scored at the valid
     pixels (:func:`null_movie_valid`,
     :func:`~giant_python.extraction.raster.localization.activity_score_tiled`):
-    the same values without whole frames; ``nans`` is then not used.
+    the same values without whole frames; nans is then not used.
+
+    Returns
+    -------
+    out : np.ndarray
+        The calibrated activity image (act_im - m0) / s0.
+    info : dict
+        The noise model (noise), the bin brightness (photons, photons
+        per frame), m0, s0, the null values per bin (counts), the
+        number of null movies (draws), the calibrated null images
+        (null_im) and the seconds taken (seconds).
+
+    Raises
+    ------
+    NullUnavailable
+        If too few imaged pixels remain for the null calibration.
+    ValueError
+        If the null activity image has no spread.
     """
     from .localization import activity_score, activity_score_tiled
 
@@ -1192,12 +1436,7 @@ def null_calibration(
     else:
         from scipy import ndimage
 
-        edge = (
-            ndimage.maximum_filter(
-                nans, size=(1, 3, 3), mode="constant", cval=1
-            ).mean(0)
-            > 0.5
-        )
+        edge = ndimage.maximum_filter(nans, size=(1, 3, 3), mode="constant", cval=1).mean(0) > 0.5
     finite_null = np.isfinite(null_ims).all(0)
     ok = valid & ~edge & (photons > 0) & finite_null
     dark_pos = (
@@ -1245,16 +1484,16 @@ def null_calibration(
         m_map = m_map * scale_div
         s_map = s_map * scale_div
     out = (act_im - m_map) / s_map
-    info = dict(
-        noise=noise,
-        photons=np.exp(centre),
-        m0=m0,
-        s0=s0,
-        counts=used,
-        draws=params.null_draws,
+    info = {
+        "noise": noise,
+        "photons": np.exp(centre),
+        "m0": m0,
+        "s0": s0,
+        "counts": used,
+        "draws": params.null_draws,
         # the null movies' activity images, calibrated like the trial's:
         # what the calibrated image would be if the trial held only noise
-        null_im=((null_ims - m_map) / s_map).astype(np.float32),
-        seconds=time.time() - t0,
-    )
+        "null_im": ((null_ims - m_map) / s_map).astype(np.float32),
+        "seconds": time.time() - t0,
+    }
     return out, info

@@ -16,7 +16,7 @@ from giant_python.extraction.raster.seeding import (
 FIXTURE = Path(__file__).parent / "data" / "matlab_plan.h5"
 
 
-def test_disk_strel_matches_matlab():
+def test_disk_strel_matches_matlab() -> None:
     """strel('disk', r).Neighborhood of MATLAB R2024b for r = 0 .. 39."""
     with h5py.File(FIXTURE, "r") as f:
         g = f["strel_disk"]
@@ -26,13 +26,14 @@ def test_disk_strel_matches_matlab():
             )
 
 
-def test_disk_strel_shapes():
-    """MATLAB's disk is smaller than its radius says: radius 3 is a full
-    5 x 5 square, radius 6 an 11 x 11 octagon (SiLo's selRadius)."""
+def test_disk_strel_shapes() -> None:
+    """MATLAB's disk is smaller than its radius says.
+
+    Radius 3 is a full
+    5 x 5 square, radius 6 an 11 x 11 octagon (SiLo's selRadius).
+    """
     assert disk_strel(0).shape == (1, 1)
-    np.testing.assert_array_equal(
-        disk_strel(1), [[0, 1, 0], [1, 1, 1], [0, 1, 0]]
-    )
+    np.testing.assert_array_equal(disk_strel(1), [[0, 1, 0], [1, 1, 1], [0, 1, 0]])
     np.testing.assert_array_equal(disk_strel(3), np.ones((5, 5), bool))
     d6 = disk_strel(6)
     assert d6.shape == (11, 11) and d6.sum() == 109
@@ -49,19 +50,20 @@ def test_disk_strel_shapes():
         disk_strel(5, 5)
 
 
-def test_sources_from_seeds_rounds_and_prunes():
-    """Positions round as MATLAB's (halves up in its one-based
+def test_sources_from_seeds_rounds_and_prunes() -> None:
+    """Positions round as MATLAB's, the first seed of a pixel wins.
+
+    Positions round as MATLAB's (halves up in its one-based
     coordinates), the first seed of a pixel wins, order is kept, and
-    positions are clamped to the image."""
-    seeds = np.array(
-        [
-            [5.0, 3.5, 7.49, 0.4],  # MATLAB 4.5, 8.49 -> pixel (5, 8)
-            [2.0, 9.2, 1.0, 0.4],
-            [9.0, 3.6, 7.2, 0.4],  # same pixel as the first: dropped
-            [1.0, -0.5, 19.5, 0.4],  # MATLAB 0.5, 20.5 -> (1, 21): clamped
-            [4.0, 2.5 - 1e-12, 0.0, 0.4],
-        ]
-    )
+    positions are clamped to the image.
+    """
+    seeds = np.array([
+        [5.0, 3.5, 7.49, 0.4],  # MATLAB 4.5, 8.49 -> pixel (5, 8)
+        [2.0, 9.2, 1.0, 0.4],
+        [9.0, 3.6, 7.2, 0.4],  # same pixel as the first: dropped
+        [1.0, -0.5, 19.5, 0.4],  # MATLAB 0.5, 20.5 -> (1, 21): clamped
+        [4.0, 2.5 - 1e-12, 0.0, 0.4],
+    ])
     rows, cols, values = sources_from_seeds(seeds, (12, 20))
     np.testing.assert_array_equal(rows, [4, 9, 0, 2])
     np.testing.assert_array_equal(cols, [7, 1, 19, 0])
@@ -70,10 +72,12 @@ def test_sources_from_seeds_rounds_and_prunes():
     assert all(x.size == 0 for x in empty)
 
 
-def test_select_source_pixels():
-    """A source's pixels are MATLAB's disk within the image and the valid
-    pixels, in column-major order; sources that lose their own pixel or
-    nearly all pixels are pruned."""
+def test_select_source_pixels() -> None:
+    """A source's pixels are MATLAB's disk within the image and the valid pixels.
+
+    They are in column-major order; sources that lose their own pixel or
+    nearly all pixels are pruned.
+    """
     valid = np.ones((30, 40), bool)
     valid[:, 25:] = False
     valid[12, 10] = False
@@ -104,10 +108,13 @@ def test_select_source_pixels():
     assert more.pixels[0].size == 6 and more.keep[0]
 
 
-def test_seed_sources():
-    """The default method seeds blobs; the soma mask excludes them; unknown
+def test_seed_sources() -> None:
+    """The default method seeds blobs; the soma mask excludes them.
+
+    Unknown
     and unported methods are refused; an image without usable pixels gives
-    no seeds."""
+    no seeds.
+    """
     rng = np.random.default_rng(0)
     im = rng.normal(0, 0.3, (40, 50))
     rr, cc = np.mgrid[:40, :50]
@@ -115,17 +122,13 @@ def test_seed_sources():
         im += 20 * np.exp(-((rr - r0) ** 2 + (cc - c0) ** 2) / (2 * 1.3**2))
     seeds = seed_sources(im, 8.0)
     assert seeds.shape == (2, 4)
-    np.testing.assert_allclose(
-        seeds[np.argsort(seeds[:, 1]), 1:3], [(10, 12), (28, 35)], atol=0.3
-    )
+    np.testing.assert_allclose(seeds[np.argsort(seeds[:, 1]), 1:3], [(10, 12), (28, 35)], atol=0.3)
     soma = np.zeros(im.shape, bool)
     soma[20:, 25:] = True
     masked = seed_sources(im, 8.0, soma)
     assert masked.shape == (1, 4) and abs(masked[0, 1] - 10) < 0.3
     # an all-false mask is no mask
-    np.testing.assert_array_equal(
-        seed_sources(im, 8.0, np.zeros(im.shape, bool)), seeds
-    )
+    np.testing.assert_array_equal(seed_sources(im, 8.0, np.zeros(im.shape, bool)), seeds)
     assert seed_sources(np.full((5, 5), np.nan), 3.0).shape == (0, 4)
     assert seed_sources(im, 8.0, np.ones(im.shape, bool)).shape == (0, 4)
     with pytest.raises(ValueError, match="WMF needs aligned per-trial"):

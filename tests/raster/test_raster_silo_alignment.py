@@ -1,8 +1,11 @@
-"""The affine and patchwise across-trial alignments in giant silo's stages:
-half images in the localization files, staged and streamed runs, the
-plan's maps in the summaries, ROIs and per-trial peaks."""
+"""The affine and patchwise across-trial alignments in giant silo's stages.
+
+Half images in the localization files, staged and streamed runs, the plan's
+maps in the summaries, ROIs and per-trial peaks.
+"""
 
 from dataclasses import replace
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -45,20 +48,21 @@ from .test_raster_silo_stages import (  # noqa: F401
     make_session,
 )
 
-PATCHWISE = replace(
-    PARAMS, inter_trial_alignment="patchwise", align_patch_px=200
-)
+PATCHWISE = replace(PARAMS, inter_trial_alignment="patchwise", align_patch_px=200)
 
 
 @pytest.fixture
-def halves(fake):  # noqa: F811
-    """The fake session's localization (half images when asked)."""
+def halves(fake: None) -> None:  # noqa: F811
+    """Provide the fake session's localization (half images when asked)."""
 
 
-def test_patchwise_streamed_and_staged_runs_agree(tmp_path, halves):
-    """Under patchwise alignment the streaming driver and the stages give
-    the same results and summaries; the localization files hold the half
-    images, the plans a patchwise field, the summary its displacements."""
+def test_patchwise_streamed_and_staged_runs_agree(tmp_path: Path, halves: None) -> None:
+    """Patchwise alignment: the streaming driver and the stages agree.
+
+    Under patchwise alignment the streaming driver and the stages give the
+    same results and summaries; the localization files hold the half images,
+    the plans a patchwise field, the summary its displacements.
+    """
     table = make_session(tmp_path / "streamed")
     silo.run_silo(table, PATCHWISE, EX)
     s1 = SiloSession.open(table)
@@ -88,11 +92,13 @@ def test_patchwise_streamed_and_staged_runs_agree(tmp_path, halves):
     )
 
 
-def test_localize_redoes_files_without_halves(tmp_path, halves):
-    """Files localized for a rigid plan lack the half images: a patchwise
-    plan refuses them and the patchwise localize stage redoes them. Rigid
-    and affine runs accept files with and without half images and redo
-    neither, so existing localizations stay usable."""
+def test_localize_redoes_files_without_halves(tmp_path: Path, halves: None) -> None:
+    """Files localized for a rigid plan lack the half images.
+
+    A patchwise plan refuses them and the patchwise localize stage redoes
+    them. Rigid and affine runs accept files with and without half images and
+    redo neither, so existing localizations stay usable.
+    """
     s = SiloSession.open(make_session(tmp_path))
     rigid = replace(PATCHWISE, inter_trial_alignment="rigid")
     affine = replace(PATCHWISE, inter_trial_alignment="affine")
@@ -116,9 +122,11 @@ def test_localize_redoes_files_without_halves(tmp_path, halves):
     assert all(r.half_ims is not None for r in silo._plan_inputs(s, 0, True))
 
 
-def test_later_stages_refuse_another_alignment(tmp_path, halves):
-    """Prepare and collect use the plan's maps and record the settings:
-    another alignment, or another patch size for patchwise, is refused."""
+def test_later_stages_refuse_another_alignment(tmp_path: Path, halves: None) -> None:
+    """Prepare and collect use the plan's maps and record the settings.
+
+    Another alignment, or another patch size for patchwise, is refused.
+    """
     s = SiloSession.open(make_session(tmp_path))
     silo.localize(s, PATCHWISE, EX)
     silo.plan(s, PATCHWISE, EX)
@@ -139,22 +147,20 @@ def test_later_stages_refuse_another_alignment(tmp_path, halves):
 
 
 @pytest.mark.parametrize("mode", ["affine", "patchwise"])
-def test_plan_with_a_refined_alignment(tmp_path, mode):
-    """The valid trials get the refined maps (the same valid trials as
-    rigid); the aligned images are warped through them; the shifts are the
-    displacements at the canvas centre; the plan file keeps the maps."""
+def test_plan_with_a_refined_alignment(tmp_path: Path, mode: str) -> None:
+    """The valid trials get the refined maps (the same valid trials as rigid).
+
+    The aligned images are warped through them; the shifts are the
+    displacements at the canvas centre; the plan file keeps the maps.
+    """
     trials = _synthetic_trials()
     for t in trials:
         t.half_ims = np.stack([t.mean_im, t.mean_im * 1.01])
-    rigid = plan_path(
-        trials, params=PlanParams(peak_th=12.0, inter_trial_alignment="rigid")
-    )
+    rigid = plan_path(trials, params=PlanParams(peak_th=12.0, inter_trial_alignment="rigid"))
     details = {}
     plan = plan_path(
         trials,
-        params=PlanParams(
-            peak_th=12.0, inter_trial_alignment=mode, align_patch_px=600
-        ),
+        params=PlanParams(peak_th=12.0, inter_trial_alignment=mode, align_patch_px=600),
         details=details,
     )
     np.testing.assert_array_equal(plan.valid_trials, rigid.valid_trials)
@@ -164,9 +170,7 @@ def test_plan_with_a_refined_alignment(tmp_path, mode):
     x0 = np.array([(h - 1) / 2, (w - 1) / 2])
     for t in plan.aligned_trials:
         r, c = plan.warp.coords(t, x0[:1], x0[1:])
-        np.testing.assert_allclose(
-            plan.shifts[t], [r[0] - x0[0], c[0] - x0[1]], atol=1e-12
-        )
+        np.testing.assert_allclose(plan.shifts[t], [r[0] - x0[0], c[0] - x0[1]], atol=1e-12)
         np.testing.assert_array_equal(
             plan.mean_aligned[t],
             warp_trial_image(plan.mean_ims[t], plan.warp, t),
@@ -185,9 +189,8 @@ def test_plan_with_a_refined_alignment(tmp_path, mode):
     assert back.params.align_patch_px == 600
 
 
-def test_localization_file_keeps_half_images(tmp_path):
-    """The half images round-trip as float32; files without them read as
-    None."""
+def test_localization_file_keeps_half_images(tmp_path: Path) -> None:
+    """The half images round-trip as float32; files without them read as None."""
     rng = np.random.default_rng(0)
     mean = rng.random((5, 6, 2))
     halves = rng.random((2, 5, 6, 2))
@@ -205,15 +208,19 @@ def test_localization_file_keeps_half_images(tmp_path):
     np.testing.assert_array_equal(rec.half_ims, halves.astype(np.float32))
     assert rec.trial_images().half_ims is rec.half_ims
     assert read_localization(f, half_ims=False).half_ims is None
-    g = write_localization(
-        tmp_path / "b.h5", mean, mean[..., 0], mean[..., 0], [0, 1], None, {}
-    )
+    g = write_localization(tmp_path / "b.h5", mean, mean[..., 0], mean[..., 0], [0, 1], None, {})
     assert read_localization(g).half_ims is None
     assert read_localization(g).attrs["half_ims"] == 0
 
 
-def _bent_warp(n_trials=2, shape=(40, 50)):
-    """An affine map with a bent field on top, per trial."""
+def _bent_warp(n_trials: int = 2, shape: tuple[int, int] = (40, 50)) -> TrialWarp:
+    """Build an affine map with a bent field on top, per trial.
+
+    Returns
+    -------
+    TrialWarp
+        The per-trial affine maps, with the displacements of six random nodes.
+    """
     rng = np.random.default_rng(1)
     nodes = rng.uniform([5, 5], [shape[0] - 5, shape[1] - 5], (6, 2))
     affine = np.zeros((n_trials, 2, 3))
@@ -226,9 +233,12 @@ def _bent_warp(n_trials=2, shape=(40, 50)):
     return TrialWarp(affine, nodes, 8.0, disp)
 
 
-def test_rois_through_a_full_map():
-    """Masks take the trial mask's value at each consensus pixel's mapped
-    position; geometry goes through the inverse map (one-based [x, y])."""
+def test_rois_through_a_full_map() -> None:
+    """ROIs go through a full map.
+
+    Masks take the trial mask's value at each consensus pixel's mapped
+    position; geometry goes through the inverse map (one-based [x, y]).
+    """
     warp = _bent_warp()
     mask = np.zeros((40, 50), bool)
     mask[18:23, 20:26] = True
@@ -239,34 +249,27 @@ def test_rois_through_a_full_map():
         fn="E1T2DMD1",
         rois=[UserRoi("SOMA a", "circle", mask, center=center)],
     )
-    rois = rois_to_consensus(
-        ann, ["E1T1DMD1.tif", "E1T2DMD1.tif"], warp, (40, 50)
-    )
-    np.testing.assert_array_equal(
-        rois[0].mask, mask_to_consensus(mask, warp, 1, (40, 50))
-    )
+    rois = rois_to_consensus(ann, ["E1T1DMD1.tif", "E1T2DMD1.tif"], warp, (40, 50))
+    np.testing.assert_array_equal(rois[0].mask, mask_to_consensus(mask, warp, 1, (40, 50)))
     r, c = warp.coords(1, rois[0].center[1:] - 1, rois[0].center[:1] - 1)
     np.testing.assert_allclose([c[0] + 1, r[0] + 1], center, atol=1e-6)
 
 
-def test_per_trial_peaks_into_the_consensus_frame():
-    """Through the inverse of a non-shift map, minus the shift of a rigid
-    one."""
+def test_per_trial_peaks_into_the_consensus_frame() -> None:
+    """Through the inverse of a non-shift map, minus the shift of a rigid one."""
 
     class Plan:
         """What _peaks_to_consensus reads of a plan."""
 
-        def __init__(self, warp, shifts):
-            """A warp and its shifts."""
+        def __init__(self, warp: TrialWarp, shifts: np.ndarray) -> None:
+            """Store a warp and its shifts."""
             self.warp, self.shifts = warp, shifts
 
     peaks = np.array([[1.0, 10.0, 12.0, 0.5], [2.0, 30.5, 40.25, 0.5]])
     warp = _bent_warp()
     out = _peaks_to_consensus(Plan(warp, np.zeros((2, 2))), 1, peaks)
     r, c = warp.coords(1, out[:, 0], out[:, 1])
-    np.testing.assert_allclose(
-        np.column_stack([r, c]), peaks[:, 1:3], atol=1e-6
-    )
+    np.testing.assert_allclose(np.column_stack([r, c]), peaks[:, 1:3], atol=1e-6)
     rigid = TrialWarp.from_shifts([[0.5, -1.0], [1.0, 2.0]])
     shifts = np.array([[0.5, -1], [1, 2]])
     out = _peaks_to_consensus(Plan(rigid, shifts), 1, peaks)

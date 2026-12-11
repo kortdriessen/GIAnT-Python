@@ -1,0 +1,17 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: '4346961'
+_src_path: https://github.com/AllenNeuralDynamics/python-templates
+author_name: Neural Dynamics accelerator at the Allen Institute
+initial_version: 0.0.0
+level_of_support: Supported
+max_python_target_version: '3.14'
+min_python_target_version: '3.10'
+package_name: giant_python
+project_created_date: '2026-03-27'
+project_description: Glutamate Imaging Analysis Toolbox, Python implementation
+project_name: GIAnT-Python
+project_url: ''
+release_type: GitHub
+repo_visibility: public
+template_type: library-template
+

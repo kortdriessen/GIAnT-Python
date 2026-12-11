@@ -1,6 +1,6 @@
 """SILo for SLAP2 multi-ROI raster recordings: stages and the streaming driver.
 
-GIAnT-MATLAB's ``SILo.m`` (main 5a0673b) as stages, each a function from
+GIAnT-MATLAB's SILo.m (main 5a0673b) as stages, each a function from
 files to files that runs for any subset of its units and skips units whose
 outputs exist and were made with the same settings:
 
@@ -10,28 +10,28 @@ stage      unit        reads                        writes
 baseline   trial-path  registered movie             ``*_BASELINE-80Hz.h5``
                                                     (slap2-f0, optional)
 localize   trial-path  registered movie, alignment  ``localize/*.h5``
-plan       path        localization files,          ``plan/path<d>.h5``
+plan       path        localization files,          plan/path<d>.h5
                        annotations, seeds
-prepare    trial-path  raw ``.dat``, plan,          ``containers/*.h5``
+prepare    trial-path  raw .dat, plan,          ``containers/*.h5``
                        network baseline
-dispatch   session     containers                   ``jobs/job_*.json``
+dispatch   session     containers                   jobs/job_*.json
 solve      job         container(s), job file       ``results/*.h5``
-collect    session     plans, results, localization ``experiment_summary.h5``,
-                       and alignment files          ``per_trial_summary.h5``,
+collect    session     plans, results, localization experiment_summary.h5,
+                       and alignment files          per_trial_summary.h5,
                                                     trial table fields
 =========  ==========  ===========================  ========================
 
 :func:`run_silo` runs them on one machine the way MATLAB does: per path,
 trials are loaded one ahead of the solver and their subproblems solved in a
 local process pool; no containers are written unless asked for. With
-``SiloExecution.prepare_workers`` or ``trial_workers`` it instead prepares
+SiloExecution.prepare_workers or trial_workers it instead prepares
 the trials in several processes and solves each whole in one of several
 solver processes (:func:`stream_local`), which uses a many-core workstation
 far better. Every way of running gives the same results files, and
 :func:`collect` makes the summaries from them.
 
-With ``SiloParams.baseline_source='network'`` the F0 network's baselines
-(``--baseline-dir``, or predicted with ``--f0-ckpt``) are used to localize
+With SiloParams.baseline_source='network' the F0 network's baselines
+(--baseline-dir, or predicted with --f0-ckpt) are used to localize
 and, mapped onto each trial's selected pixels
 (:mod:`~giant_python.extraction.raster.baseline_map`), to extract. Each
 stage checks that the stage before it used the same baseline.
@@ -48,13 +48,15 @@ import os
 import threading
 import time
 import warnings
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePath
-from typing import Iterable, Optional, Sequence
+from typing import TYPE_CHECKING, Iterable, Optional, Sequence
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 
 from ..models.params import (
     SiloExecution,
@@ -64,67 +66,117 @@ from ..models.params import (
 from .silo_session import (
     NO_DATA,
     SiloSession,
-)
-from .silo_session import attr as _attr
-from .silo_session import file_id as _file_id
-from .silo_session import (
     make_pool,
     pool_failure,
     recording_ids,
     run_jobs,
     skip_hash,
+    write_skip,
 )
+from .silo_session import attr as _attr
+from .silo_session import file_id as _file_id
 from .silo_session import stage_hash as _hash
-from .silo_session import write_skip
+
+if TYPE_CHECKING:
+    from ..extraction.raster.baseline_map import TrialBaseline
+    from ..extraction.raster.plan import ExtractionPlan
+    from ..extraction.raster.results import TrialRecord
+    from ..extraction.raster.solver import SolverOptions
+    from ..extraction.raster.solver_setup import SolverParams, Subproblem
+    from ..extraction.raster.trial_data import TrialData
 
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- localize
 
 
-def _localize_hash(session: SiloSession, params: SiloParams, d, t, baseline):
-    """Settings hash of one localization."""
-    return _hash(
-        {
-            "stage": "localize",
-            "settings": params.stage_settings("localize"),
-            "movie": _file_id(session.movie(d, t)),
-            "alignment": _file_id(session.alignment(d, t)),
-            "baseline": baseline,
-        }
-    )
+def _localize_hash(
+    session: SiloSession, params: SiloParams, d: int, t: int, baseline: dict | None
+) -> str:
+    """Return the settings hash of one localization.
+
+    Returns
+    -------
+    str
+        The hash of the stage, its settings, the movie, the alignment and the baseline.
+    """
+    return _hash({
+        "stage": "localize",
+        "settings": params.stage_settings("localize"),
+        "movie": _file_id(session.movie(d, t)),
+        "alignment": _file_id(session.alignment(d, t)),
+        "baseline": baseline,
+    })
 
 
-def _baseline_file(baseline_dir, movie: Path) -> Optional[Path]:
-    """The network baseline of a registered movie."""
+def _baseline_file(baseline_dir: str | Path | None, movie: Path) -> Path | None:
+    """Return the network baseline of a registered movie.
+
+    Returns
+    -------
+    Path or None
+        The baseline file's path; None without baseline_dir.
+    """
     if baseline_dir is None:
         return None
     stem = movie.name[: movie.name.index("_REGISTERED")]
     return Path(baseline_dir) / f"{stem}_BASELINE-80Hz.h5"
 
 
-def baseline_folder(session: SiloSession, baseline_dir=None) -> Path:
-    """The folder of the network's baselines: ``baseline_dir``, or the
-    session's default (``<work-dir>/baselines``, where ``--f0-ckpt`` puts
-    them)."""
+def baseline_folder(session: SiloSession, baseline_dir: str | Path | None = None) -> Path:
+    """Return the folder of the network's baselines.
+
+    It is baseline_dir, or the session's default (<work-dir>/baselines, where
+    --f0-ckpt puts them).
+
+    Returns
+    -------
+    Path
+        The folder.
+    """
     return Path(baseline_dir) if baseline_dir else session.baselines_dir
 
 
 def registered_name(session: SiloSession, d: int, t: int) -> Path:
-    """The registered movie's file name that the trial table records
-    (``fn_reg_ds``), whether or not the movie is here."""
+    """Return the registered movie's file name that the trial table records.
+
+    The name is that of fn_reg_ds, whether or not the movie is here.
+
+    Returns
+    -------
+    Path
+        The movie's file name, without its folder.
+    """
     return Path(PurePath(str(session.fn_reg_ds[d, t]).replace("\\", "/")).name)
 
 
-def _network_baseline(session, params, d, t, baseline_dir) -> Path:
-    """The baseline file of trial-path ``(d, t)``; it must exist and have
-    been predicted from the movie that SILo reads (and, if it has a record,
-    with this run's settings: ``check_baseline_record``)."""
+def _network_baseline(
+    session: SiloSession,
+    params: SiloParams,
+    d: int,
+    t: int,
+    baseline_dir: str | Path | None,
+) -> Path:
+    """Return the baseline file of trial-path (d, t).
+
+    It must exist and have been predicted from the movie that SILo reads (and, if it has a
+    record, with this run's settings: check_baseline_record).
+
+    Returns
+    -------
+    Path
+        The baseline file.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the baseline file does not exist.
+    ValueError
+        If the baseline was predicted from another movie than the one SILo reads.
+    """
     from .silo_baseline import check_baseline_record
 
-    base = _baseline_file(
-        baseline_folder(session, baseline_dir), registered_name(session, d, t)
-    )
+    base = _baseline_file(baseline_folder(session, baseline_dir), registered_name(session, d, t))
     if not base.exists():
         raise FileNotFoundError(
             f"no network baseline: {base} (predict it with --f0-ckpt, or "
@@ -144,9 +196,16 @@ def _network_baseline(session, params, d, t, baseline_dir) -> Path:
     return base
 
 
-def _recorded(path, name: str, default: str = "median") -> str:
-    """A stage file's record of the baseline it used (files made before
-    the network baseline was wired in used the moving median)."""
+def _recorded(path: Path, name: str, default: str = "median") -> str:
+    """Return a stage file's record of the baseline it used.
+
+    Files made before the network baseline was wired in used the moving median.
+
+    Returns
+    -------
+    str
+        The recorded value, or default when the file has none.
+    """
     value = _attr(path, name)
     if isinstance(value, bytes):
         value = value.decode()
@@ -154,9 +213,15 @@ def _recorded(path, name: str, default: str = "median") -> str:
 
 
 def _check_same(
-    what: str, used, given, option: str, flag: str = "--baseline"
+    what: str, used: object, given: object, option: str, flag: str = "--baseline"
 ) -> None:
-    """Refuse a stage whose settings differ from the stage before it."""
+    """Refuse a stage whose settings differ from the stage before it.
+
+    Raises
+    ------
+    ValueError
+        If used and given differ.
+    """
     if used != given:
         raise ValueError(
             f"{what} was made with {option}={used!r}, these settings have "
@@ -166,20 +231,35 @@ def _check_same(
 
 
 def _needs_halves(params: SiloParams) -> bool:
-    """Whether the plan needs each trial's half images (the patchwise
-    alignment weights its patches with them)."""
+    """Return whether the plan needs each trial's half images.
+
+    The patchwise alignment weights its patches with them.
+
+    Returns
+    -------
+    bool
+        True when the inter-trial alignment is patchwise.
+    """
     return params.inter_trial_alignment == "patchwise"
 
 
-def _has_halves(path) -> bool:
-    """Whether a localization file holds the trial's half images."""
+def _has_halves(path: Path) -> bool:
+    """Return whether a localization file holds the trial's half images.
+
+    Returns
+    -------
+    bool
+        True when the file holds them.
+    """
     return bool(_attr(path, "half_ims"))
 
 
-def check_plan_alignment(what: str, plan, params: SiloParams) -> None:
-    """Refuse to extract or collect with another across-trial alignment
-    than the plan's: the trials are read through the plan's maps, and the
-    summaries record these settings."""
+def check_plan_alignment(what: str, plan: ExtractionPlan, params: SiloParams) -> None:
+    """Refuse to extract or collect with another across-trial alignment than the plan's.
+
+    The trials are read through the plan's maps, and the
+    summaries record these settings.
+    """
     _check_same(
         what,
         plan.params.inter_trial_alignment,
@@ -197,8 +277,14 @@ def check_plan_alignment(what: str, plan, params: SiloParams) -> None:
         )
 
 
-def check_plan_seeding(what: str, plan, params: SiloParams) -> None:
-    """Check the seeding settings used by the summary and evidence test."""
+def check_plan_seeding(what: str, plan: ExtractionPlan, params: SiloParams) -> None:
+    """Check the seeding settings used by the summary and evidence test.
+
+    Raises
+    ------
+    ValueError
+        If the plan was seeded with other settings than params.
+    """
     used, given = float(plan.params.peak_th), float(params.peak_th)
     if used != given:
         raise ValueError(
@@ -221,9 +307,11 @@ def check_plan_seeding(what: str, plan, params: SiloParams) -> None:
             )
 
 
-def check_plan_support(what: str, plan, params: SiloParams) -> None:
-    """Refuse to extract with a footprint support other than the one the
-    plan's zones were made for (``valid_kernel``: one per run)."""
+def check_plan_support(what: str, plan: ExtractionPlan, params: SiloParams) -> None:
+    """Refuse to extract with a footprint support other than the plan's.
+
+    The support is the one the plan's zones were made for (valid_kernel: one per run).
+    """
     _check_same(
         what,
         int(plan.params.valid_kernel),
@@ -234,19 +322,32 @@ def check_plan_support(what: str, plan, params: SiloParams) -> None:
 
 
 def trial_null_seed(base: int, d: int, t: int, draws: int = 1) -> int:
-    """The first null seed of trial-path ``(d, t)`` (zero-based) when the
-    run keeps its null images: ``base`` plus a trial-path offset, so that
+    """Return the first null seed of trial-path (d, t) (zero-based).
+
+    This is for a run that keeps its null images: base plus a trial-path offset, so that
     the trials' null movies are independent draws (with one seed for all
     trials the same random stream recurs in every trial, and the combined
-    null keeps much of one trial's spread). A trial-path's ``draws`` seeds
-    (``seed .. seed + draws - 1``) never overlap another's: offsets are
-    ``max(1000, draws)`` apart."""
+    null keeps much of one trial's spread). A trial-path's draws seeds
+    (seed .. seed + draws - 1) never overlap another's: offsets are
+    max(1000, draws) apart.
+
+    Returns
+    -------
+    int
+        The first seed of the trial-path.
+    """
     width = max(1000, int(draws))
     return int(base) + width * (1 + int(t) + 100000 * int(d))
 
 
 def _localize_job(job: dict) -> dict:
-    """Localize one trial-path and write its file (a pool task)."""
+    """Localize one trial-path and write its file (a pool task).
+
+    Returns
+    -------
+    dict
+        unit, seconds and peak_seconds of the task.
+    """
     from ..extraction.raster.peaks import get_act_im_peaks
     from ..extraction.raster.stage_files import write_localization
     from ..extraction.raster.trial import localize_trial
@@ -257,9 +358,7 @@ def _localize_job(job: dict) -> dict:
     if p.localization_keep_null:
         lp = replace(
             lp,
-            null_seed=trial_null_seed(
-                lp.null_seed, *job["unit"], draws=lp.null_draws
-            ),
+            null_seed=trial_null_seed(lp.null_seed, *job["unit"], draws=lp.null_draws),
         )
     loc, trial = localize_trial(
         job["moco_dir"],
@@ -307,7 +406,13 @@ def _localize_job(job: dict) -> dict:
 
 
 def _peaks_job(job: dict) -> dict:
-    """Fit one localized trial's peaks and add them to its file."""
+    """Fit one localized trial's peaks and add them to its file.
+
+    Returns
+    -------
+    dict
+        unit and seconds of the task.
+    """
     from ..extraction.raster.peaks import get_act_im_peaks
     from ..extraction.raster.stage_files import add_peaks, read_localization
 
@@ -325,14 +430,20 @@ def _peaks_job(job: dict) -> dict:
     return {"unit": job["unit"], "seconds": time.perf_counter() - t0}
 
 
-def _units(session: SiloSession, units, paths=None) -> list:
-    """Kept trial-paths ``(d, t)``, zero-based, of ``units`` or all."""
+def _units(
+    session: SiloSession,
+    units: Iterable[tuple[int, int]] | None,
+    paths: Collection[int] | None = None,
+) -> list:
+    """Return the kept trial-paths (d, t), zero-based, of units or all.
+
+    Returns
+    -------
+    list of tuple of int
+        The kept (path, trial) pairs.
+    """
     if units is None:
-        units = [
-            (d, t)
-            for d in range(session.n_paths)
-            for t in range(session.n_trials)
-        ]
+        units = [(d, t) for d in range(session.n_paths) for t in range(session.n_trials)]
     out = []
     for d, t in units:
         if paths is not None and d not in paths:
@@ -345,22 +456,22 @@ def _units(session: SiloSession, units, paths=None) -> list:
 def localize_jobs(
     session: SiloSession,
     params: SiloParams,
-    units=None,
-    baseline_dir=None,
+    units: Iterable[tuple[int, int]] | None = None,
+    baseline_dir: str | Path | None = None,
     fit_peaks: bool = True,
     overwrite: bool = False,
 ) -> list:
-    """The localization tasks still to do (stage ``localize``).
+    """Return the localization tasks still to do (stage localize).
 
     Parameters
     ----------
     session : SiloSession
     params : SiloParams
     units : iterable of (int, int), optional
-        Zero-based ``(path, trial)`` pairs (default: every kept one).
+        Zero-based (path, trial) pairs (default: every kept one).
     baseline_dir : str or Path, optional
-        Folder of the network baseline files (``localization_baseline =
-        'network'``; default: the session's ``baselines`` folder).
+        Folder of the network baseline files (localization_baseline =
+        'network'; default: the session's baselines folder).
     fit_peaks : bool
         Fit the per-trial peaks in the same task (otherwise
         :func:`peaks_jobs` does it later).
@@ -376,67 +487,65 @@ def localize_jobs(
     jobs = []
     for d, t in _units(session, units):
         movie = session.movie(d, t)
-        base = (
-            _network_baseline(session, params, d, t, baseline_dir)
-            if network
-            else None
-        )
-        h = _localize_hash(
-            session, params, d, t, None if base is None else _file_id(base)
-        )
+        base = _network_baseline(session, params, d, t, baseline_dir) if network else None
+        h = _localize_hash(session, params, d, t, None if base is None else _file_id(base))
         out = session.localize_file(d, t)
         if (
             not overwrite
             and _attr(out, "settings_hash") == h
             # files made before the baseline was recorded: those made with
             # the network are redone (the plan stage would refuse them)
-            and _recorded(out, "localization_baseline")
-            == params.localization_baseline
+            and _recorded(out, "localization_baseline") == params.localization_baseline
             # the patchwise alignment needs the half images, which files
             # localized for another alignment lack
             and (not _needs_halves(params) or _has_halves(out))
         ):
             continue
         out.parent.mkdir(parents=True, exist_ok=True)
-        jobs.append(
-            {
-                "unit": (d, t),
-                "params": asdict(params),
-                "moco_dir": str(session.moco_dir),
+        jobs.append({
+            "unit": (d, t),
+            "params": asdict(params),
+            "moco_dir": str(session.moco_dir),
+            "movie": movie.name,
+            "num_channels": session.num_channels,
+            "align_hz": session.align_hz,
+            "baseline_dir": (str(base.parent) if base is not None else None),
+            "fit_peaks": fit_peaks,
+            "out": str(out),
+            "attrs": {
+                "settings_hash": h,
                 "movie": movie.name,
-                "num_channels": session.num_channels,
+                "path": d + 1,
+                "trial": t + 1,
                 "align_hz": session.align_hz,
-                "baseline_dir": (
-                    str(base.parent) if base is not None else None
+                "num_channels": session.num_channels,
+                "localization_baseline": params.localization_baseline,
+                # the file localized with (extraction must use it too)
+                # and its network, for the summary
+                "network_baseline": (
+                    json.dumps(baseline_provenance(base), sort_keys=True)
+                    if base is not None
+                    else ""
                 ),
-                "fit_peaks": fit_peaks,
-                "out": str(out),
-                "attrs": {
-                    "settings_hash": h,
-                    "movie": movie.name,
-                    "path": d + 1,
-                    "trial": t + 1,
-                    "align_hz": session.align_hz,
-                    "num_channels": session.num_channels,
-                    "localization_baseline": params.localization_baseline,
-                    # the file localized with (extraction must use it too)
-                    # and its network, for the summary
-                    "network_baseline": (
-                        json.dumps(baseline_provenance(base), sort_keys=True)
-                        if base is not None
-                        else ""
-                    ),
-                },
-            }
-        )
+            },
+        })
     return jobs
 
 
-def peaks_jobs(session: SiloSession, params: SiloParams, units=None) -> list:
-    """Peak fits still to do: localization files without peaks (in the
-    file or its ``.peaks.h5`` sidecar, where :func:`_peaks_job` writes
+def peaks_jobs(
+    session: SiloSession, params: SiloParams, units: Iterable[tuple[int, int]] | None = None
+) -> list:
+    """Return the peak fits still to do: localization files without peaks.
+
+    The peaks are in the file or its .peaks.h5 sidecar, where :func:`_peaks_job` writes
     them so that the localization file is not written while the plan stage
-    reads it)."""
+    reads it.
+
+    Returns
+    -------
+    list of dict
+        Tasks for :func:`_peaks_job`.
+    """
     from ..extraction.raster.stage_files import localization_attrs
 
     if not params.trial_peaks:
@@ -447,27 +556,25 @@ def peaks_jobs(session: SiloSession, params: SiloParams, units=None) -> list:
         f = session.localize_file(d, t)
         attrs = localization_attrs(f)
         if attrs is not None and not int(attrs.get("peaks_fitted", 0)):
-            jobs.append(
-                {
-                    "unit": (d, t),
-                    "file": str(f),
-                    "peak_th": loc.peak_th,
-                    "min_peak_distance": loc.min_peak_distance,
-                    "seed_fit": params.seed_fit,
-                    "seed_merge_px": params.seed_merge_px,
-                }
-            )
+            jobs.append({
+                "unit": (d, t),
+                "file": str(f),
+                "peak_th": loc.peak_th,
+                "min_peak_distance": loc.min_peak_distance,
+                "seed_fit": params.seed_fit,
+                "seed_merge_px": params.seed_merge_px,
+            })
     return jobs
 
 
 def localize(
     session: SiloSession,
     params: SiloParams,
-    execution: Optional[SiloExecution] = None,
-    units=None,
-    baseline_dir=None,
+    execution: SiloExecution | None = None,
+    units: Iterable[tuple[int, int]] | None = None,
+    baseline_dir: str | Path | None = None,
 ) -> list:
-    """Stage ``localize``: one localization file per trial-path.
+    """Stage localize: one localization file per trial-path.
 
     Units whose files exist with the same settings are kept, but their
     per-trial peaks are fitted if they are missing.
@@ -475,43 +582,55 @@ def localize(
     Returns
     -------
     list of dict
-        Per localized unit (and per peak fit): ``unit`` and ``seconds``.
+        Per localized unit (and per peak fit): unit and seconds.
     """
     ex = execution or SiloExecution()
-    jobs = localize_jobs(
-        session, params, units, baseline_dir, True, ex.overwrite
-    )
+    jobs = localize_jobs(session, params, units, baseline_dir, True, ex.overwrite)
     threads = max(1, (os.cpu_count() or 1) // max(1, ex.workers))
     done = run_jobs(_localize_job, jobs, ex.workers, threads)
     # peaks still missing (e.g. a streaming run stopped before its
     # background fits ended): fit them now
-    done += run_jobs(
-        _peaks_job, peaks_jobs(session, params, units), ex.workers, threads
-    )
+    done += run_jobs(_peaks_job, peaks_jobs(session, params, units), ex.workers, threads)
     return done
 
 
 # ---------------------------------------------------------------- plan
 
 
-def _plan_inputs(session: SiloSession, d: int, half_ims: bool = False):
-    """The localization records of path ``d`` (None for trials without);
-    the half images only with ``half_ims``."""
+def _plan_inputs(session: SiloSession, d: int, half_ims: bool = False) -> list:
+    """Return the localization records of path d (None for trials without).
+
+    The half images only with half_ims.
+
+    Returns
+    -------
+    list
+        One localization record per trial, None for trials not kept.
+    """
     from ..extraction.raster.stage_files import read_localization
 
     recs = []
     for t in range(session.n_trials):
         f = session.localize_file(d, t)
         recs.append(
-            read_localization(f, peaks=False, half_ims=half_ims)
-            if session.keep[d, t]
-            else None
+            read_localization(f, peaks=False, half_ims=half_ims) if session.keep[d, t] else None
         )
     return recs
 
 
-def _localization_hashes(session, d) -> dict:
-    """The settings hashes of path ``d``'s localization files, by trial."""
+def _localization_hashes(session: SiloSession, d: int) -> dict:
+    """Return the settings hashes of path d's localization files, by trial.
+
+    Returns
+    -------
+    dict
+        The settings hash of each kept trial's localization file, by trial index.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a kept trial is not localized.
+    """
     locs = {}
     for t in range(session.n_trials):
         if session.keep[d, t]:
@@ -522,11 +641,18 @@ def _localization_hashes(session, d) -> dict:
     return locs
 
 
-def check_plan_localizations(session, d) -> None:
-    """Refuse a plan whose trials were localized again since it was made
-    (their peaks and baselines would not be the plan's): the plan records
+def check_plan_localizations(session: SiloSession, d: int) -> None:
+    """Refuse a plan whose trials were localized again since it was made.
+
+    Their peaks and baselines would not be the plan's: the plan records
     its localizations' settings hashes (plans made before that are not
-    checked)."""
+    checked).
+
+    Raises
+    ------
+    ValueError
+        If a trial was localized again since the plan was made.
+    """
     made = _attr(session.plan_file(d), "localization_hashes")
     if not made:
         return
@@ -543,11 +669,24 @@ def check_plan_localizations(session, d) -> None:
 
 
 def _plan_hash(
-    session, params, d, seeds, annotations, frame_origins=None
+    session: SiloSession,
+    params: SiloParams,
+    d: int,
+    seeds: npt.ArrayLike | None,
+    annotations: dict | None,
+    frame_origins: npt.ArrayLike | None = None,
 ) -> str:
-    """Settings hash of a path's plan. The trials' frame origins enter it
+    """Return the settings hash of a path's plan.
+
+    The trials' frame origins enter it
     only when they differ among the kept trials (so that plans of sessions
-    whose ROIs never changed keep their hash)."""
+    whose ROIs never changed keep their hash).
+
+    Returns
+    -------
+    str
+        The hash of the stage, its settings, the localizations, the seeds and the annotations.
+    """
     locs = _localization_hashes(session, d)
     record = {
         "stage": "plan",
@@ -564,11 +703,18 @@ def _plan_hash(
     return _hash(record)
 
 
-def trial_frame_origins(session, d: int) -> np.ndarray:
-    """Raster start ``[row, col]`` of the registered image of every trial
-    of path ``d`` (NaN for trials without an alignment file or without
-    the fields), see
-    :func:`~giant_python.extraction.raster.plan.read_frame_origins`."""
+def trial_frame_origins(session: SiloSession, d: int) -> np.ndarray:
+    """Return the raster start [row, col] of the registered image of every trial of path d.
+
+    NaN for trials without an alignment file or without
+    the fields, see
+    :func:`~giant_python.extraction.raster.plan.read_frame_origins`.
+
+    Returns
+    -------
+    np.ndarray
+        The raster start [row, col] of each trial's registered image.
+    """
     from ..extraction.raster.plan import read_frame_origins
 
     files = []
@@ -578,10 +724,12 @@ def trial_frame_origins(session, d: int) -> np.ndarray:
     return read_frame_origins(files)
 
 
-def write_user_rois(path: Path, labels: Sequence[str], masks) -> None:
-    """Add the user ROIs in the consensus frame to a plan file
-    (``/user_rois``: ``labels`` JSON attribute, ``masks`` (rois, rows,
-    cols) uint8)."""
+def write_user_rois(path: Path, labels: Sequence[str], masks: npt.ArrayLike) -> None:
+    """Add the user ROIs in the consensus frame to a plan file.
+
+    They are stored as /user_rois: labels JSON attribute, masks (rois, rows,
+    cols) uint8.
+    """
     with h5py.File(path, "a") as f:
         if "user_rois" in f:
             del f["user_rois"]
@@ -591,12 +739,20 @@ def write_user_rois(path: Path, labels: Sequence[str], masks) -> None:
         g.create_dataset(
             "masks",
             data=m,
-            **(dict(compression="gzip", compression_opts=4) if m.size else {}),
+            **({"compression": "gzip", "compression_opts": 4} if m.size else {}),
         )
 
 
 def read_user_rois(path: Path) -> tuple[list, list]:
-    """The user ROIs of a plan file: labels and masks."""
+    """Return the user ROIs of a plan file: labels and masks.
+
+    Returns
+    -------
+    labels : list
+        The ROIs' labels.
+    masks : list of np.ndarray
+        The ROIs' boolean masks.
+    """
     with h5py.File(path, "r") as f:
         if "user_rois" not in f:
             return [], []
@@ -606,7 +762,7 @@ def read_user_rois(path: Path) -> tuple[list, list]:
     return labels, masks
 
 
-def _warn_frame_offsets(plan, d: int) -> None:
+def _warn_frame_offsets(plan: ExtractionPlan, d: int) -> None:
     """Say so when a path's trials start at different raster positions."""
     if plan.frame_offset is None or not plan.frame_offset.any():
         return
@@ -624,11 +780,11 @@ def plan_one(
     session: SiloSession,
     params: SiloParams,
     d: int,
-    seeds: Optional[np.ndarray] = None,
+    seeds: np.ndarray | None = None,
     overwrite: bool = False,
     refine_workers: int = 1,
-) -> Optional[Path]:
-    """Stage ``plan`` for path ``d``: ``plan/path<d>.h5``.
+) -> Path | None:
+    """Stage plan for path d: plan/path<d>.h5.
 
     Parameters
     ----------
@@ -637,8 +793,8 @@ def plan_one(
     d : int
         Zero-based path.
     seeds : ndarray of shape (n, 4), optional
-        Zero-based ``[amplitude, row, col, sigma]`` used instead of the
-        plan's own seeding (MATLAB's ``thetaf``, for parity runs).
+        Zero-based [amplitude, row, col, sigma] used instead of the
+        plan's own seeding (MATLAB's thetaf, for parity runs).
     overwrite : bool
         Redo a plan made with the same settings.
     refine_workers : int
@@ -706,9 +862,7 @@ def plan_one(
         write_user_rois(
             tmp,
             [r.label for r in rois],
-            np.array([r.mask for r in rois]).reshape(
-                (len(rois),) + plan.shape
-            ),
+            np.array([r.mask for r in rois]).reshape((len(rois),) + plan.shape),
         )
         with h5py.File(tmp, "a") as f:
             f.attrs["settings_hash"] = h
@@ -726,10 +880,18 @@ def plan_one(
     return out
 
 
-def _check_localizations(session: SiloSession, params: SiloParams, d: int):
-    """Refuse to plan path ``d`` from localizations made with another
+def _check_localizations(session: SiloSession, params: SiloParams, d: int) -> None:
+    """Refuse to plan path d from localizations that do not fit these settings.
+
+    These are localizations made with another
     baseline than these settings', or without the half images that a
-    patchwise alignment needs."""
+    patchwise alignment needs.
+
+    Raises
+    ------
+    ValueError
+        If a localization lacks the half images that the patchwise alignment needs.
+    """
     for t in np.flatnonzero(session.keep[d]):
         f = session.localize_file(d, int(t))
         if f.exists():
@@ -748,7 +910,13 @@ def _check_localizations(session: SiloSession, params: SiloParams, d: int):
 
 
 def _z_depth(session: SiloSession, d: int) -> float:
-    """``Z_depths`` of path ``d`` (first kept trial's alignment file)."""
+    """Return Z_depths of path d (first kept trial's alignment file).
+
+    Returns
+    -------
+    float
+        The depth; NaN when no trial is kept.
+    """
     from ..extraction.raster.summary import read_alignment_record
 
     kept = np.flatnonzero(session.keep[d])
@@ -763,17 +931,31 @@ alignment (the plan's longest step on a long session)."""
 
 
 def refine_workers(threads: int, workers: int) -> int:
-    """Worker processes for a path's per-trial refits, given the threads
-    its plan has and the run's ``workers`` (``SiloExecution.workers``):
+    """Return the worker processes for a path's per-trial refits.
+
+    These are given the threads
+    its plan has and the run's workers (SiloExecution.workers):
     up to :data:`REFINE_WORKERS`; none (1) when the run has one worker,
-    which keeps the whole plan in one process."""
+    which keeps the whole plan in one process.
+
+    Returns
+    -------
+    int
+        The number of worker processes.
+    """
     if workers <= 1:
         return 1
     return max(1, min(REFINE_WORKERS, int(threads)))
 
 
-def _plan_job(job: dict):
-    """:func:`plan_one` as a pool task."""
+def _plan_job(job: dict) -> dict:
+    """Run :func:`plan_one` as a pool task.
+
+    Returns
+    -------
+    dict
+        path, file and seconds of the task.
+    """
     session = job["session"]
     t0 = time.perf_counter()
     out = plan_one(
@@ -790,40 +972,40 @@ def _plan_job(job: dict):
 def plan(
     session: SiloSession,
     params: SiloParams,
-    execution: Optional[SiloExecution] = None,
-    paths: Optional[Iterable[int]] = None,
-    seeds: Optional[list] = None,
+    execution: SiloExecution | None = None,
+    paths: Iterable[int] | None = None,
+    seeds: list | None = None,
     workers_from_here: bool = False,
 ) -> list:
-    """Stage ``plan`` for several paths (in parallel processes).
+    """Stage plan for several paths (in parallel processes).
 
-    With ``execution.workers`` 1 the paths are planned here, one after
+    With execution.workers 1 the paths are planned here, one after
     another, without child processes. With more, the paths are planned in
-    a pool of up to ``execution.workers`` processes (a process plans more
+    a pool of up to execution.workers processes (a process plans more
     than one path when there are fewer), and each path's patchwise
     alignment refits its trials in up to :data:`REFINE_WORKERS` more
     (:func:`refine_workers`). A single path is planned here, and then
-    starts no process either unless ``workers_from_here`` is set.
+    starts no process either unless workers_from_here is set.
 
     Parameters
     ----------
     paths : iterable of int, optional
         Zero-based paths (default: all).
     seeds : list of (ndarray or None), optional
-        Per path, seeds to use instead of seeding (``read_seeds``).
+        Per path, seeds to use instead of seeding (read_seeds).
     workers_from_here : bool
         Whether a single path, which is planned in this process, may
         start the refit workers from it. False by default, so that a call
         that plans one path starts no process, as before there were refit
-        workers; ``giant silo-plan`` sets it. A script that sets it must
-        call this under ``if __name__ == "__main__":`` (the workers are
+        workers; giant silo-plan sets it. A script that sets it must
+        call this under if __name__ == "__main__": (the workers are
         spawned and import the script), as one that plans several paths
         with several workers must.
 
     Returns
     -------
     list of dict
-        ``path``, ``file`` and ``seconds`` of each path.
+        path, file and seconds of each path.
     """
     ex = execution or SiloExecution()
     paths = list(range(session.n_paths)) if paths is None else list(paths)
@@ -846,18 +1028,22 @@ def plan(
     # idle BLAS threads sleep: the plan's many small calls left 64 threads
     # per path spinning (the thread count is kept: it can change the seeds'
     # last bits)
-    return run_jobs(
-        _plan_job, jobs, min(ex.workers, len(jobs)), threads, blas_idle=True
-    )
+    return run_jobs(_plan_job, jobs, min(ex.workers, len(jobs)), threads, blas_idle=True)
 
 
 # ---------------------------------------------------------------- prepare
 
 
 def load_trial_for(
-    session: SiloSession, params: SiloParams, plan, d, t, rois, device="cpu"
-):
-    """Trial ``t`` of path ``d`` at the plan's selected pixels.
+    session: SiloSession,
+    params: SiloParams,
+    plan: ExtractionPlan,
+    d: int,
+    t: int,
+    rois: Sequence[np.ndarray],
+    device: str = "cpu",
+) -> TrialData:
+    """Load trial t of path d at the plan's selected pixels.
 
     Returns
     -------
@@ -885,13 +1071,21 @@ def _prepare_hash(
     session: SiloSession,
     params: SiloParams,
     plan_hash: str,
-    d,
-    t,
-    baseline: Optional[Path] = None,
+    d: int,
+    t: int,
+    baseline: Path | None = None,
 ) -> str:
-    """Settings hash of a container: the prepare settings, the plan, the
+    """Return the settings hash of a container.
+
+    It covers the prepare settings, the plan, the
     raw recording's files, the trial's lines and its alignment file, and
-    the network baseline file mapped into it (when the solver uses one)."""
+    the network baseline file mapped into it (when the solver uses one).
+
+    Returns
+    -------
+    str
+        The hash.
+    """
     from ..extraction.raster.baseline_map import MIN_WEIGHT
     from ..extraction.raster.trial_data import regstats_sidecar
 
@@ -919,12 +1113,28 @@ def _prepare_hash(
     return _hash(record)
 
 
-def _extraction_baseline(session, params, d, t, baseline_dir):
-    """The baseline file the solver's mode needs for ``(d, t)``, or None.
+def _extraction_baseline(
+    session: SiloSession,
+    params: SiloParams,
+    d: int,
+    t: int,
+    baseline_dir: str | Path | None,
+) -> Path | None:
+    """Return the baseline file the solver's mode needs for (d, t), or None.
 
     It must be the file the trial was localized with, when it was localized
     with the network's baseline (one baseline per run, whichever folders
     the stages were given).
+
+    Returns
+    -------
+    Path or None
+        The baseline file; None when the solver fits the baseline.
+
+    Raises
+    ------
+    ValueError
+        If the trial was localized with another baseline file.
     """
     if params.baseline_mode == "fit":
         return None
@@ -940,9 +1150,17 @@ def _extraction_baseline(session, params, d, t, baseline_dir):
 
 
 def baseline_provenance(base: Path) -> dict:
-    """A baseline file's identity and its network: the checkpoint's path
+    """Return a baseline file's identity and its network.
+
+    The network is the checkpoint's path
     and step that slap2-f0 records, and its identity at prediction time
-    from the file's record (when it was predicted here)."""
+    from the file's record (when it was predicted here).
+
+    Returns
+    -------
+    dict
+        file, network and, when the file has a record, checkpoint.
+    """
     from .silo_baseline import record_path
 
     network = {}
@@ -959,9 +1177,16 @@ def baseline_provenance(base: Path) -> dict:
     return out
 
 
-def localization_baseline(session: SiloSession, d: int, t: int):
-    """The network baseline trial-path ``(d, t)`` was localized with
-    (:func:`baseline_provenance`), or None."""
+def localization_baseline(session: SiloSession, d: int, t: int) -> dict | None:
+    """Return the network baseline trial-path (d, t) was localized with, or None.
+
+    See :func:`baseline_provenance`.
+
+    Returns
+    -------
+    dict or None
+        The baseline's provenance; None when the localization recorded none.
+    """
     v = _attr(session.localize_file(d, t), "network_baseline")
     if isinstance(v, bytes):
         v = v.decode()
@@ -969,9 +1194,9 @@ def localization_baseline(session: SiloSession, d: int, t: int):
 
 
 def load_trial_baseline(
-    session: SiloSession, params: SiloParams, trial, base: Path, d, t
-):
-    """The network's baseline at a loaded trial's selected pixels.
+    session: SiloSession, params: SiloParams, trial: TrialData, base: Path, d: int, t: int
+) -> TrialBaseline:
+    """Load the network's baseline at a loaded trial's selected pixels.
 
     :func:`~giant_python.extraction.raster.baseline_map.read_trial_baseline`,
     with the checkpoint's identity and the prediction's settings added from
@@ -980,6 +1205,11 @@ def load_trial_baseline(
     trial's slope of the law
     (:func:`~giant_python.extraction.raster.baseline_map.trial_noise_slope`,
     ``TrialBaseline.noise_slope``) is computed too.
+
+    Returns
+    -------
+    TrialBaseline
+        The trial's baseline.
     """
     from ..extraction.raster.baseline_map import (
         apply_trial_sd_finv,
@@ -1054,8 +1284,38 @@ def _attach_trial_extras(subs: list, groups: list, trial) -> list:
     return subs
 
 
-def trial_subproblems(plan, trial, solver_params, baseline=None) -> list:
-    """The plan's subproblems on a loaded trial.
+def _attach_trial_extras(subs: list, groups: list, trial) -> list:
+    """Attach physical trial metadata and ``finv_ch2`` to subproblems."""
+    from ..extraction.raster.container import _build_finv_ch2, _infer_fill_finv
+
+    ch2 = getattr(trial, "ch2_filled", None)
+    fv = getattr(trial, "_fill_finv", None)
+    if fv is None and ch2 is not None:
+        fv = _infer_fill_finv(trial.finv)
+    psk = getattr(trial, "pulse_skew", None)
+    dt_l = getattr(trial, "dt_lines", None)
+    lpc = getattr(trial, "lines_per_cycle", None)
+    for sub, g in zip(subs, groups):
+        if psk is not None:
+            sub.pulse_skew = float(psk)
+        if dt_l is not None:
+            sub.dt_lines = float(dt_l)
+        if lpc is not None:
+            sub.lines_per_cycle = int(lpc)
+        if ch2 is not None:
+            sub.finv_ch2 = _build_finv_ch2(
+                trial.finv[g.pixels], ch2[g.pixels], fv
+            )
+    return subs
+
+
+def trial_subproblems(
+    plan: ExtractionPlan,
+    trial: TrialData,
+    solver_params: SolverParams,
+    baseline: TrialBaseline | None = None,
+) -> list:
+    """Return the plan's subproblems on a loaded trial.
 
     With a solver mode that uses an external baseline, each gets the
     network's (``baseline``, a
@@ -1064,6 +1324,16 @@ def trial_subproblems(plan, trial, solver_params, baseline=None) -> list:
     (``TrialBaseline.noise_slope``, ``TrialBaseline.noise_intercept``): the
     same as a container of the trial gives
     (:meth:`~giant_python.extraction.raster.container.Container.subproblem`).
+
+    Returns
+    -------
+    list of Subproblem
+        One subproblem per source group of the plan.
+
+    Raises
+    ------
+    ValueError
+        If the solver's baseline mode needs the network's baseline and baseline is None.
     """
     from ..extraction.raster.baseline_map import subproblem_baseline
 
@@ -1098,12 +1368,20 @@ def trial_subproblems(plan, trial, solver_params, baseline=None) -> list:
     return _attach_trial_extras(subs, plan.groups, trial)
 
 
-def _path_plan(session: SiloSession, params: SiloParams, plans: dict, d):
-    """Path ``d``'s plan, user-ROI masks and settings hash, read and
-    checked against the settings once (kept in ``plans``). The plan's
-    per-trial image stacks stay in the file (``read_plan(...,
-    trial_images=False)``): a trial's aligned mean image is read when the
-    trial is loaded."""
+def _path_plan(session: SiloSession, params: SiloParams, plans: dict, d: int) -> tuple:
+    """Return path d's plan, user-ROI masks and settings hash.
+
+    They are read and
+    checked against the settings once (kept in plans). The plan's
+    per-trial image stacks stay in the file (read_plan(...,
+    trial_images=False)): a trial's aligned mean image is read when the
+    trial is loaded.
+
+    Returns
+    -------
+    tuple
+        The plan, the user-ROI masks and the plan file's settings hash.
+    """
     from ..extraction.raster.plan import read_plan
 
     if d not in plans:
@@ -1132,15 +1410,20 @@ def _prepare_unit(
     plans: dict,
     d: int,
     t: int,
-    baseline_dir=None,
-) -> Optional[dict]:
-    """Prepare trial-path ``(d, t)``: its container, or its skip marker.
+    baseline_dir: str | Path | None = None,
+) -> dict | None:
+    """Prepare trial-path (d, t): its container, or its skip marker.
 
     Returns
     -------
     dict or None
-        ``unit``, ``file`` and ``seconds`` of a container written; None
+        unit, file and seconds of a container written; None
         for a unit that is up to date or without data (marked skipped).
+
+    Raises
+    ------
+    ValueError
+        If loading the trial fails for a reason other than a lack of data.
     """
     from ..extraction.raster.container import write_container
 
@@ -1149,16 +1432,12 @@ def _prepare_unit(
     h = _prepare_hash(session, params, ph, d, t, base)
     out = session.container_file(d, t)
     skip = session.skip_file(d, t)
-    if not ex.overwrite and (
-        _attr(out, "settings_hash") == h or skip_hash(skip) == h
-    ):
+    if not ex.overwrite and (_attr(out, "settings_hash") == h or skip_hash(skip) == h):
         return None
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     try:
-        trial = load_trial_for(
-            session, params, p, d, t, rois, ex.loader_device
-        )
+        trial = load_trial_for(session, params, p, d, t, rois, ex.loader_device)
     except ValueError as exc:
         if NO_DATA not in str(exc):
             raise
@@ -1166,11 +1445,7 @@ def _prepare_unit(
         return None
     if skip.exists():
         skip.unlink()
-    tb = (
-        None
-        if base is None
-        else load_trial_baseline(session, params, trial, base, d, t)
-    )
+    tb = None if base is None else load_trial_baseline(session, params, trial, base, d, t)
     write_container(
         out,
         trial,
@@ -1198,9 +1473,17 @@ _WORKER_PLANS: dict = {}
 file and its identity: a worker reads each path's plan once."""
 
 
-def _prepare_job(job: dict) -> Optional[dict]:
-    """Prepare one trial-path in a pool worker (:func:`prepare` with
-    ``prepare_workers``): :func:`_prepare_unit` with the worker's plans."""
+def _prepare_job(job: dict) -> dict | None:
+    """Prepare one trial-path in a pool worker.
+
+    This is :func:`prepare` with
+    prepare_workers: :func:`_prepare_unit` with the worker's plans.
+
+    Returns
+    -------
+    dict or None
+        The result of :func:`_prepare_unit`.
+    """
     session, d, t = job["session"], *job["unit"]
     f = session.plan_file(d)
     key = json.dumps([str(f), _file_id(f)], sort_keys=True)
@@ -1217,15 +1500,36 @@ def _prepare_job(job: dict) -> Optional[dict]:
 
 
 def prepare_threads(workers: int) -> int:
-    """Threads of each of ``workers`` prepare processes: the cores shared
+    """Return the threads of each of workers prepare processes.
+
+    The cores are shared
     out, at most 4 (a loading trial uses few threads well) and at least
-    1."""
+    1.
+
+    Returns
+    -------
+    int
+        The number of threads.
+    """
     return max(1, min(4, (os.cpu_count() or 1) // max(1, workers)))
 
 
-def _prepare_pending(session, params, ex, units, baseline_dir) -> list:
-    """The selected valid ``units`` whose container or skip marker is not
-    up to date, after checking each path's plan against its localizations."""
+def _prepare_pending(
+    session: SiloSession,
+    params: SiloParams,
+    ex: SiloExecution,
+    units: Iterable[tuple[int, int]],
+    baseline_dir: str | Path | None,
+) -> list:
+    """Return the selected valid units whose container or skip marker is not up to date.
+
+    This is after checking each path's plan against its localizations.
+
+    Returns
+    -------
+    list of tuple of int
+        The (path, trial) pairs still to prepare.
+    """
     todo, hashes = [], {}
     for d, t in units:
         if d not in hashes:
@@ -1244,19 +1548,19 @@ def _prepare_pending(session, params, ex, units, baseline_dir) -> list:
 def prepare(
     session: SiloSession,
     params: SiloParams,
-    execution: Optional[SiloExecution] = None,
-    units=None,
-    baseline_dir=None,
+    execution: SiloExecution | None = None,
+    units: Iterable[tuple[int, int]] | None = None,
+    baseline_dir: str | Path | None = None,
 ) -> list:
-    """Stage ``prepare``: a container per extracted trial-path.
+    """Stage prepare: a container per extracted trial-path.
 
     The valid trials of each planned path are loaded at the plan's
     selected pixels (200 Hz, from the raw files) and written with the
-    plan's subproblems, and, when the solver's ``baseline_mode`` uses it,
+    plan's subproblems, and, when the solver's baseline_mode uses it,
     the network's baseline at those pixels. A trial in which no selected
     pixel has data gets a ``*.skip.json`` marker instead.
 
-    With ``execution.prepare_workers`` above 1 the trials are prepared in
+    With execution.prepare_workers above 1 the trials are prepared in
     that many processes at once (each reads the path's plan and the
     recording's layout once, then loads one trial at a time with
     :func:`prepare_threads` threads); the containers are the same.
@@ -1264,15 +1568,15 @@ def prepare(
     Parameters
     ----------
     units : iterable of (int, int), optional
-        Zero-based ``(path, trial)`` pairs (default: all valid trials).
+        Zero-based (path, trial) pairs (default: all valid trials).
     baseline_dir : str or Path, optional
         Folder of the network baseline files (default: the session's
-        ``baselines`` folder).
+        baselines folder).
 
     Returns
     -------
     list of dict
-        Per unit: ``unit``, ``file`` and ``seconds``.
+        Per unit: unit, file and seconds.
     """
     ex = execution or SiloExecution()
     units = _valid_units(session, units)
@@ -1294,10 +1598,27 @@ def prepare(
     return done
 
 
-def _prepare_parallel(session, params, ex, todo: list, baseline_dir) -> list:
-    """:func:`prepare` of the trial-paths ``todo`` in
-    ``ex.prepare_workers`` processes; the first failure is raised once the
-    pool has stopped."""
+def _prepare_parallel(
+    session: SiloSession,
+    params: SiloParams,
+    ex: SiloExecution,
+    todo: list,
+    baseline_dir: str | Path | None,
+) -> list:
+    """Run :func:`prepare` of the trial-paths todo in ex.prepare_workers processes.
+
+    The first failure is raised once the pool has stopped.
+
+    Returns
+    -------
+    list of dict
+        The containers written, as :func:`prepare` returns them.
+
+    Raises
+    ------
+    pool_failure
+        The :class:`RuntimeError` it returns, when a worker process died.
+    """
     workers = min(ex.prepare_workers, len(todo))
     pool = None
     try:
@@ -1325,9 +1646,14 @@ def _prepare_parallel(session, params, ex, todo: list, baseline_dir) -> list:
     return [m for m in made if m is not None]
 
 
-def _mark_skipped(session, d, t, reason, prepare_hash, plan_hash) -> None:
-    """Mark a trial-path as without data; remove its earlier container and
-    results files, so that no stage uses them."""
+def _mark_skipped(
+    session: SiloSession, d: int, t: int, reason: str, prepare_hash: str, plan_hash: str
+) -> None:
+    """Mark a trial-path as without data.
+
+    Remove its earlier container and
+    results files, so that no stage uses them.
+    """
     write_skip(session.skip_file(d, t), reason, prepare_hash, plan_hash)
     stale = [session.container_file(d, t)]
     stem = f"path{d + 1}_trial{t + 1:04d}"
@@ -1343,10 +1669,22 @@ def _mark_skipped(session, d, t, reason, prepare_hash, plan_hash) -> None:
 
 
 def _container_params(
-    params: SiloParams, plan_hash: str, d: int, t: int, baseline=None
+    params: SiloParams,
+    plan_hash: str,
+    d: int,
+    t: int,
+    baseline: TrialBaseline | None = None,
 ) -> dict:
-    """What a container records of its settings (with the network: the
-    baseline source, and the identity of the baseline mapped into it)."""
+    """Return what a container records of its settings.
+
+    With the network: the
+    baseline source, and the identity of the baseline mapped into it.
+
+    Returns
+    -------
+    dict
+        The settings record.
+    """
     out = {
         "prepare": params.stage_settings("prepare"),
         "plan": plan_hash,
@@ -1363,8 +1701,14 @@ def _container_params(
     return out
 
 
-def _valid_units(session: SiloSession, units=None) -> list:
-    """Planned paths' valid trials ``(d, t)`` (of ``units`` or all)."""
+def _valid_units(session: SiloSession, units: Iterable[tuple[int, int]] | None = None) -> list:
+    """Return the planned paths' valid trials (d, t) (of units or all).
+
+    Returns
+    -------
+    list of tuple of int
+        The (path, trial) pairs.
+    """
     wanted = None if units is None else {(int(d), int(t)) for d, t in units}
     out = []
     for d in range(session.n_paths):
@@ -1395,49 +1739,61 @@ class _Pending:
     attrs: dict
     out: Path
     submitted: float = 0.0
-    done: Optional[_Done] = None
+    done: _Done | None = None
 
 
 class _Done:
     """Completion times of a trial's subproblems, from done callbacks."""
 
     def __init__(self, n: int = 1) -> None:
-        """Expect ``n`` completions (set by :func:`_submit`)."""
+        """Expect n completions (set by :func:`_submit`)."""
         self.n, self.times = n, []
         self.cond = threading.Condition()
 
-    def add(self, _future=None) -> None:
+    def add(self, _future: cf.Future | None = None) -> None:
         """Record one completion now (a done callback)."""
         with self.cond:
             self.times.append(time.perf_counter())
             self.cond.notify_all()
 
-    def last(self, timeout: float = 60.0):
-        """The last completion time once all ``n`` are in (a future's
-        result can be read before its callbacks have run), or None."""
+    def last(self, timeout: float = 60.0) -> float | None:
+        """Return the last completion time once all n are in, or None.
+
+        A future's result can be read before its callbacks have run.
+
+        Returns
+        -------
+        float or None
+            The last completion time; None when none was recorded in time.
+        """
         with self.cond:
             self.cond.wait_for(lambda: len(self.times) >= self.n, timeout)
             return max(self.times) if self.times else None
 
 
 def _finish(p: _Pending) -> float:
-    """Wait for a trial's subproblems and write its results file."""
+    """Wait for a trial's subproblems and write its results file.
+
+    Returns
+    -------
+    float
+        Seconds the wait and the write took.
+    """
     from ..extraction.raster.results import write_results
 
     t0 = time.perf_counter()
     results = p.results or [f.result() for f in p.futures]
-    solved = {
-        k: (pix, src, r)
-        for k, ((pix, src), r) in enumerate(zip(p.placements, results))
-    }
+    solved = {k: (pix, src, r) for k, ((pix, src), r) in enumerate(zip(p.placements, results))}
     write_results(p.out, p.record, solved, p.attrs)
     return time.perf_counter() - t0
 
 
 @dataclass
 class _ContainerView:
-    """What :func:`~.silo_solve.results_attrs` reads of a container, from a
-    loaded trial."""
+    """Describe what :func:`~.silo_solve.results_attrs` reads of a container.
+
+    This is from a loaded trial.
+    """
 
     trial: object
     plan: object
@@ -1448,43 +1804,54 @@ class _ContainerView:
     noise_slope: Optional[float] = None
 
     @property
-    def pixel_rc(self):
+    def pixel_rc(self) -> np.ndarray:
         """The selected pixels."""
         return self.trial.pixel_rc
 
     @property
-    def sources_rc(self):
+    def sources_rc(self) -> np.ndarray:
         """The path's sources."""
         return np.column_stack([self.plan.source_rows, self.plan.source_cols])
 
     @property
-    def photon_scale(self):
+    def photon_scale(self) -> float:
         """Counts per unit of the data."""
         return self.trial.photon_scale
 
     @property
-    def source(self):
+    def source(self) -> dict:
         """Path and trial, one-based."""
         return {"path": self.d + 1, "trial": self.t + 1}
 
     @property
-    def params(self):
-        """What the container would record: its plan's hash and the
-        baseline's identity."""
+    def params(self) -> dict:
+        """What the container would record: its plan's hash and the baseline's identity."""
         out = {"plan": self.plan_hash}
         if self.baseline is not None:
             out["baseline"] = self.baseline
         return out
 
 
-def _submit(subs, sp, options, pool, done: Optional[_Done] = None):
-    """Solve a trial's subproblems: futures from the pool (largest first),
-    or results solved here.
+def _submit(
+    subs: Sequence[Subproblem],
+    sp: SolverParams,
+    options: SolverOptions,
+    pool: cf.ProcessPoolExecutor | None,
+    done: _Done | None = None,
+) -> tuple[list, list]:
+    """Solve a trial's subproblems: futures from the pool (largest first), or results solved here.
 
-    ``done`` gets each future's completion time (its done callback is
+    done gets each future's completion time (its done callback is
     attached as soon as the future exists, so a subproblem solved while the
     rest are still submitted keeps its own time), or the time the solve
     here returned.
+
+    Returns
+    -------
+    futures : list
+        The futures of the subproblems, in their order; empty when they were solved here.
+    results : list
+        The results solved here; empty when the subproblems went to the pool.
     """
     from ..extraction.raster.solver import solve_subproblems
     from .silo_solve import _solve_one, effective_batch
@@ -1511,9 +1878,18 @@ def _submit(subs, sp, options, pool, done: Optional[_Done] = None):
 
 
 def _save_container(
-    folder, session, params, plan, ph, chash, trial, d, t, baseline=None
-):
-    """Write a loaded trial's container (``--save-subproblems``)."""
+    folder: str | Path,
+    session: SiloSession,
+    params: SiloParams,
+    plan: ExtractionPlan,
+    ph: str,
+    chash: str,
+    trial: TrialData,
+    d: int,
+    t: int,
+    baseline: TrialBaseline | None = None,
+) -> None:
+    """Write a loaded trial's container (--save-subproblems)."""
     from ..extraction.raster.container import write_container
 
     folder = Path(folder)
@@ -1535,10 +1911,17 @@ def _save_container(
         f.attrs["settings_hash"] = chash
 
 
-def _held_bytes(subs, record) -> int:
-    """Bytes of the arrays a loaded trial keeps until its results are
-    written: its subproblems' data, variance multipliers and baselines,
-    and its traces."""
+def _held_bytes(subs: Iterable[Subproblem], record: TrialRecord) -> int:
+    """Return the bytes of the arrays a loaded trial keeps until its results are written.
+
+    These are its subproblems' data, variance multipliers and baselines,
+    and its traces.
+
+    Returns
+    -------
+    int
+        The number of bytes.
+    """
     total = 0
     for s in subs:
         for a in (s.y, s.finv, s.baseline):
@@ -1551,12 +1934,14 @@ def _held_bytes(subs, record) -> int:
 
 @dataclass
 class _Unit:
-    """A trial-path the streaming driver extracts: where its results go
-    and the hashes they get."""
+    """Describe a trial-path the streaming driver extracts.
+
+    It holds where its results go and the hashes they get.
+    """
 
     d: int
     t: int
-    base: Optional[Path]
+    base: Path | None
     chash: str
     rhash: str
     out: Path
@@ -1564,21 +1949,28 @@ class _Unit:
     lines: float = 1.0
 
 
-def _loaded(units, load, execution: SiloExecution):
-    """``(unit, load(unit))`` in the units' order.
+def _loaded(
+    units: Iterable[_Unit], load: Callable[[_Unit], dict], execution: SiloExecution
+) -> Iterator[tuple[_Unit, dict]]:
+    """Yield (unit, load(unit)) in the units' order.
 
-    ``units`` is an iterable, taken from only when a unit is about to be
+    units is an iterable, taken from only when a unit is about to be
     loaded (a generator can check each unit then). With
-    ``execution.load_workers`` 1 each unit is taken and loaded when the
+    execution.load_workers 1 each unit is taken and loaded when the
     caller asks for it (after it has handed on the previous one). With
     more, later units are loaded ahead in threads of this process, at most
-    ``load_workers`` at a time and, with ``load_memory_gb``, only while the
+    load_workers at a time and, with load_memory_gb, only while the
     data of the trials loaded and not yet handed on is estimated below it
     (from the bytes per line of the loads that reported their bytes,
-    ``nbytes``, so far; until one has, one load at a time). The loads are
+    nbytes, so far; until one has, one load at a time). The loads are
     the same either way: one process, the same threads per operation. An
     error raised while taking a unit (its check) reaches the caller after
     the units before it, as with one worker.
+
+    Yields
+    ------
+    tuple of (_Unit, dict)
+        A unit and what its load returned.
     """
     if execution.load_workers <= 1:
         for u in units:
@@ -1593,10 +1985,18 @@ def _loaded(units, load, execution: SiloExecution):
     )
 
 
-def _fits(queued: list, unit: _Unit, per_line: list, limit) -> bool:
-    """Whether ``unit`` may load while the ``queued`` units wait: always
+def _fits(queued: list[_Unit], unit: _Unit, per_line: list[float], limit: float | None) -> bool:
+    """Return whether unit may load while the queued units wait.
+
+    Always
     when none waits or without a limit (bytes); otherwise only once a load
-    has given a bytes-per-line estimate and the estimate fits."""
+    has given a bytes-per-line estimate and the estimate fits.
+
+    Returns
+    -------
+    bool
+        True when the unit may load now.
+    """
     if not queued or limit is None:
         return True
     if not per_line:
@@ -1605,18 +2005,43 @@ def _fits(queued: list, unit: _Unit, per_line: list, limit) -> bool:
     return max(per_line) * lines <= limit
 
 
-def _take(source) -> tuple:
-    """``(unit, None)`` for the source's next unit, ``(None, None)`` at its
-    end, or ``(None, error)`` if taking it raised (its check failed)."""
+def _take(source: Iterator[_Unit]) -> tuple[_Unit | None, Exception | None]:
+    """Return (unit, None) for the source's next unit.
+
+    (None, None) at its
+    end, or (None, error) if taking it raised (its check failed).
+
+    Returns
+    -------
+    tuple of (_Unit or None, Exception or None)
+        The next unit and the error raised in taking it, as described above.
+    """
     try:
         return next(source, None), None
     except Exception as exc:  # handed on after the earlier units
         return None, exc
 
 
-def _loaded_ahead(source, load, workers: int, limit):
-    """:func:`_loaded` with ``workers`` loader threads and a memory
-    ``limit`` in bytes (or None)."""
+def _loaded_ahead(
+    source: Iterator[_Unit],
+    load: Callable[[_Unit], dict],
+    workers: int,
+    limit: float | None,
+) -> Iterator[tuple[_Unit, dict]]:
+    """Yield :func:`_loaded` with workers loader threads and a memory limit.
+
+    The limit is in bytes (or None).
+
+    Yields
+    ------
+    tuple of (_Unit, dict)
+        A unit and what its load returned.
+
+    Raises
+    ------
+    Exception
+        The error raised in taking a unit, once the loads before it are handed on.
+    """  # noqa: DOC502
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1630,9 +2055,7 @@ def _loaded_ahead(source, load, workers: int, limit):
             while len(queue) < workers:
                 if taken is None and error is None:
                     taken, error = _take(source)
-                if taken is None or not _fits(
-                    [v for v, _ in queue], taken, per_line, limit
-                ):
+                if taken is None or not _fits([v for v, _ in queue], taken, per_line, limit):
                     break
                 queue.append((taken, pool.submit(load, taken)))
                 taken = None
@@ -1651,26 +2074,26 @@ def _loaded_ahead(source, load, workers: int, limit):
         pool.shutdown(wait=True)
 
 
-def stream(  # noqa: C901
+def stream(
     session: SiloSession,
     params: SiloParams,
     execution: SiloExecution,
-    paths: Optional[Iterable[int]] = None,
-    pool=None,
-    save_subproblems: Optional[Path] = None,
-    clock0: Optional[float] = None,
-    baseline_dir=None,
+    paths: Iterable[int] | None = None,
+    pool: cf.ProcessPoolExecutor | None = None,
+    save_subproblems: Path | None = None,
+    clock0: float | None = None,
+    baseline_dir: str | Path | None = None,
 ) -> list:
     """Load the paths' valid trials one ahead of the solver.
 
-    As MATLAB's ``processAllTrials_Async``: while one trial's subproblems
-    are solved in ``pool``, the next trial is loaded here (also across
+    As MATLAB's processAllTrials_Async: while one trial's subproblems
+    are solved in pool, the next trial is loaded here (also across
     paths: a path's first trial is loaded while the previous path's last
     trial is solved). Each trial's results go to the results file that the
-    staged run writes (``results/path<d>_trial<tttt>.h5``, with the same
+    staged run writes (results/path<d>_trial<tttt>.h5, with the same
     settings hash), so that :func:`~.silo_collect.collect` makes the
     summaries either way. Containers are written only to
-    ``save_subproblems``, if given.
+    save_subproblems, if given.
 
     Parameters
     ----------
@@ -1679,24 +2102,24 @@ def stream(  # noqa: C901
         that yields each path once it is planned (default: every planned
         path).
     clock0 : float, optional
-        ``time.perf_counter()`` that ``submitted`` and ``solved`` count
+        time.perf_counter() that submitted and solved count
         from (default: when this starts).
     baseline_dir : str or Path, optional
         Folder of the network baseline files, when the solver's mode uses
-        them (default: the session's ``baselines`` folder).
+        them (default: the session's baselines folder).
 
     Returns
     -------
     list of dict
-        Per trial: ``unit``, ``load`` and ``wait`` seconds (the wait is
-        for the previous trial's solve), ``load_phases`` (the loader's
-        wall seconds per phase: ``setup``, ``frames``, ``roi_svd``,
-        ``finish``, and ``layout``, the part of ``setup`` spent reading the
-        recording's layout), ``submitted`` and ``solved``
-        (seconds since ``clock0`` when its subproblems went to the solver
+        Per trial: unit, load and wait seconds (the wait is
+        for the previous trial's solve), load_phases (the loader's
+        wall seconds per phase: setup, frames, roi_svd,
+        finish, and layout, the part of setup spent reading the
+        recording's layout), submitted and solved
+        (seconds since clock0 when its subproblems went to the solver
         and when the last was solved; a trial solved in this process, with
         one solver process or batches, is solved when that returns), or
-        ``skipped``.
+        skipped.
     """
     clock0 = time.perf_counter() if clock0 is None else clock0
     solve_times = {}
@@ -1707,7 +2130,7 @@ def stream(  # noqa: C901
     sp = params.solver_params()
     options = execution.solver_options()
     report = []
-    pending: Optional[_Pending] = None
+    pending: _Pending | None = None
     if paths is None:
         paths = range(session.n_paths)
     try:
@@ -1730,33 +2153,47 @@ def stream(  # noqa: C901
             placements = [(g.pixels, g.sources) for g in plan.groups]
             n_sub = len(plan.groups)
 
-            def units(d=d, ph=ph, n_sub=n_sub):
-                """The path's trial-paths to extract, each checked (baseline,
+            def units(d: int = d, ph: str = ph, n_sub: int = n_sub) -> Iterator[_Unit]:
+                """Yield the path's trial-paths to extract.
+
+                Each is checked (baseline,
                 hashes) when the loader takes it, so that a later trial's
-                missing file does not stop the earlier ones."""
+                missing file does not stop the earlier ones.
+
+                Yields
+                ------
+                _Unit
+                    A trial-path to extract, with its hashes and file names.
+                """
                 for t in (int(x) for x in plan.valid_trials):
-                    base = _extraction_baseline(
-                        session, params, d, t, baseline_dir
-                    )
+                    base = _extraction_baseline(session, params, d, t, baseline_dir)
                     chash = _prepare_hash(session, params, ph, d, t, base)
                     rhash = solve_hash(params, options, chash, (0, n_sub))
                     out = session.results_file(d, t)
                     skip = session.skip_file(d, t)
                     if not execution.overwrite and (
-                        _attr(out, "settings_hash") == rhash
-                        or skip_hash(skip) == chash
+                        _attr(out, "settings_hash") == rhash or skip_hash(skip) == chash
                     ):
-                        report.append(
-                            {"unit": (d, t), "skipped": "up to date"}
-                        )
+                        report.append({"unit": (d, t), "skipped": "up to date"})
                         continue
                     lines = session.last_line[d, t] - session.first_line[d, t]
-                    yield _Unit(
-                        d, t, base, chash, rhash, out, skip, float(lines + 1)
-                    )
+                    yield _Unit(d, t, base, chash, rhash, out, skip, float(lines + 1))
 
             def load(u: _Unit) -> dict:
-                """Load one trial and make its subproblems (a loader task)."""
+                """Load one trial and make its subproblems (a loader task).
+
+                Returns
+                -------
+                dict
+                    skipped (the reason) for a trial without data; otherwise load
+                    seconds, load_phases, record, placements, subs,
+                    attrs and, when it has subproblems, nbytes.
+
+                Raises
+                ------
+                ValueError
+                    If loading the trial fails for a reason other than a lack of data.
+                """
                 t0 = time.perf_counter()
                 try:
                     trial = load_trial_for(
@@ -1778,14 +2215,10 @@ def stream(  # noqa: C901
                 tb = (
                     None
                     if u.base is None
-                    else load_trial_baseline(
-                        session, params, trial, u.base, u.d, u.t
-                    )
+                    else load_trial_baseline(session, params, trial, u.base, u.d, u.t)
                 )
                 load_s = time.perf_counter() - t0
-                phases = {
-                    k: round(float(v), 3) for k, v in trial.timings.items()
-                }
+                phases = {k: round(float(v), 3) for k, v in trial.timings.items()}
                 record = TrialRecord.from_trial(trial)
                 if save_subproblems is not None:
                     _save_container(
@@ -1846,9 +2279,7 @@ def stream(  # noqa: C901
 
             for u, item in _loaded(units(), load, execution):
                 if "skipped" in item:
-                    report.append(
-                        {"unit": (u.d, u.t), "skipped": item["skipped"]}
-                    )
+                    report.append({"unit": (u.d, u.t), "skipped": item["skipped"]})
                     continue
                 subs = item.pop("subs")
                 submitted = time.perf_counter() - clock0
@@ -1857,9 +2288,7 @@ def stream(  # noqa: C901
                 del subs
                 if pending is not None:
                     wait_s = _finish(pending)
-                    solve_times[(pending.d, pending.t)] = _solve_span(
-                        pending, clock0
-                    )
+                    solve_times[(pending.d, pending.t)] = _solve_span(pending, clock0)
                 else:
                     wait_s = 0.0
                 u.out.parent.mkdir(parents=True, exist_ok=True)
@@ -1876,14 +2305,12 @@ def stream(  # noqa: C901
                     done,
                 )
                 load_s = item["load"]
-                report.append(
-                    {
-                        "unit": (u.d, u.t),
-                        "load": load_s,
-                        "load_phases": item["load_phases"],
-                        "wait": wait_s,
-                    }
-                )
+                report.append({
+                    "unit": (u.d, u.t),
+                    "load": load_s,
+                    "load_phases": item["load_phases"],
+                    "wait": wait_s,
+                })
                 if execution.verbose:
                     print(
                         f"SILo path {u.d + 1} trial {u.t + 1}: loaded in "
@@ -1899,9 +2326,7 @@ def stream(  # noqa: C901
                 _finish(pending)
         raise
     if pending is not None:
-        report.append(
-            {"unit": (pending.d, pending.t), "wait": _finish(pending)}
-        )
+        report.append({"unit": (pending.d, pending.t), "wait": _finish(pending)})
         solve_times[(pending.d, pending.t)] = _solve_span(pending, clock0)
     for entry in report:
         if "load" in entry and entry["unit"] in solve_times:
@@ -1909,17 +2334,37 @@ def stream(  # noqa: C901
     return report
 
 
-def plan_subproblems(path) -> int:
-    """The number of subproblems (source groups) of a plan file, read
-    without the plan."""
+def plan_subproblems(path: str | Path) -> int:
+    """Return the number of subproblems (source groups) of a plan file.
+
+    The plan is not read.
+
+    Returns
+    -------
+    int
+        The number of subproblems.
+    """
     with h5py.File(path, "r") as f:
         return int(f["groups/origin"].shape[0])
 
 
-def _local_units(session, params, execution, paths, baseline_dir, report):
-    """The trial-paths the local staged run still has to extract, as
-    ``(d, t, container hash)`` in path and trial order; those up to date
+def _local_units(
+    session: SiloSession,
+    params: SiloParams,
+    execution: SiloExecution,
+    paths: Iterable[int],
+    baseline_dir: str | Path | None,
+    report: list,
+) -> list:
+    """Return the trial-paths the local staged run still has to extract.
+
+    They are (d, t, container hash) in path and trial order; those up to date
     are reported as skipped.
+
+    Returns
+    -------
+    list of tuple
+        (d, t, container hash) of each trial-path to extract.
     """
     from .silo_solve import solve_hash
 
@@ -1938,9 +2383,7 @@ def _local_units(session, params, execution, paths, baseline_dir, report):
         )
         ph = _attr(pf, "settings_hash")
         n_sub = plan_subproblems(pf)
-        for _, t in _valid_units(
-            session, [(d, t) for t in range(session.n_trials)]
-        ):
+        for _, t in _valid_units(session, [(d, t) for t in range(session.n_trials)]):
             base = _extraction_baseline(session, params, d, t, baseline_dir)
             chash = _prepare_hash(session, params, ph, d, t, base)
             rhash = solve_hash(params, options, chash, (0, n_sub))
@@ -1954,23 +2397,24 @@ def _local_units(session, params, execution, paths, baseline_dir, report):
     return units
 
 
-def stream_local(  # noqa: C901
+def stream_local(
     session: SiloSession,
     params: SiloParams,
     execution: SiloExecution,
-    paths: Optional[Iterable[int]] = None,
-    save_subproblems: Optional[Path] = None,
-    clock0: Optional[float] = None,
-    baseline_dir=None,
+    paths: Iterable[int] | None = None,
+    save_subproblems: Path | None = None,
+    clock0: float | None = None,
+    baseline_dir: str | Path | None = None,
 ) -> list:
-    """Prepare and solve the paths' valid trials in processes of this
-    machine: the staged run's prepare and solve, started and fed here.
+    """Prepare and solve the paths' valid trials in processes of this machine.
 
-    ``execution.local_workers`` gives the two pools. The prepare
+    This is the staged run's prepare and solve, started and fed here.
+
+    execution.local_workers gives the two pools. The prepare
     processes each load one trial at a time and write its container
     (:func:`prepare`'s work, :func:`prepare_threads` threads each); as a
     container arrives, a solver process reads it, solves its subproblems
-    one after another with ``solver_threads`` threads and writes the
+    one after another with solver_threads threads and writes the
     trial's results file
     (:func:`~giant_python.pipeline.silo_solve.solve_trials`' work).
     Loading and solving therefore overlap, and neither waits on one
@@ -1979,7 +2423,7 @@ def stream_local(  # noqa: C901
     so :func:`~.silo_collect.collect` makes the same summaries.
 
     A container is removed once its results are written (or moved to
-    ``save_subproblems``, if given). At most ``prepare + 2 x solver``
+    save_subproblems, if given). At most prepare + 2 x solver
     processes' worth of trial-paths are between the start of their
     preparation and their results, so the containers waiting on disk and
     the prepare processes' lead over the solver stay bounded.
@@ -1993,7 +2437,7 @@ def stream_local(  # noqa: C901
     save_subproblems : str or Path, optional
         Keep the containers in this folder.
     clock0 : float, optional
-        ``time.perf_counter()`` that ``submitted`` and ``solved`` count
+        time.perf_counter() that submitted and solved count
         from (default: when this starts).
     baseline_dir : str or Path, optional
         Folder of the network baseline files.
@@ -2001,11 +2445,18 @@ def stream_local(  # noqa: C901
     Returns
     -------
     list of dict
-        Per trial: ``unit``; ``prepare`` and ``solve`` (seconds of its
+        Per trial: unit; prepare and solve (seconds of its
         prepare and solve tasks, None for a task that found its file up
-        to date), ``submitted`` and ``solved`` (seconds since ``clock0``
+        to date), submitted and solved (seconds since clock0
         when its container went to the solver and when its results were
-        written); or ``skipped``.
+        written); or skipped.
+
+    Raises
+    ------
+    ValueError
+        If save_subproblems is one of the stages' folders.
+    pool_failure
+        The :class:`RuntimeError` it returns, when a worker process died.
     """
     import queue
 
@@ -2013,9 +2464,7 @@ def stream_local(  # noqa: C901
 
     clock0 = time.perf_counter() if clock0 is None else clock0
     options = execution.solver_options()
-    archive = (
-        None if save_subproblems is None else Path(save_subproblems).resolve()
-    )
+    archive = None if save_subproblems is None else Path(save_subproblems).resolve()
     if archive is not None:
         # a container has the name of its trial's results and localization
         # files: moved into one of the stages' folders it would replace
@@ -2028,16 +2477,11 @@ def stream_local(  # noqa: C901
             session.jobs_dir,
         ):
             if archive == folder.resolve():
-                raise ValueError(
-                    "--save-subproblems cannot use the "
-                    f"{folder.name} directory"
-                )
+                raise ValueError(f"--save-subproblems cannot use the {folder.name} directory")
     report: list = []
     if paths is None:
         paths = range(session.n_paths)
-    todo = _local_units(
-        session, params, execution, list(paths), baseline_dir, report
-    )
+    todo = _local_units(session, params, execution, list(paths), baseline_dir, report)
     if not todo:
         return report
     n_prep, n_solve = (min(n, len(todo)) for n in execution.local_workers)
@@ -2050,11 +2494,9 @@ def stream_local(  # noqa: C901
     prep_pool = solve_pool = None
     try:
         prep_pool = make_pool(n_prep, prepare_threads(n_prep))
-        solve_pool = trial_pool(
-            replace(execution, trial_workers=n_solve), n_solve
-        )
+        solve_pool = trial_pool(replace(execution, trial_workers=n_solve), n_solve)
 
-        def feed():
+        def feed() -> None:
             """Start preparing trials while the window has room."""
             nonlocal in_flight
             while waiting and in_flight < window:
@@ -2068,9 +2510,7 @@ def stream_local(  # noqa: C901
                 }
                 preparing.add((d, t))
                 fut = prep_pool.submit(_prepare_job, job)
-                fut.add_done_callback(
-                    lambda f, u=(d, t, chash): events.put(("prepared", u, f))
-                )
+                fut.add_done_callback(lambda f, u=(d, t, chash): events.put(("prepared", u, f)))
                 in_flight += 1
 
         feed()
@@ -2101,9 +2541,7 @@ def stream_local(  # noqa: C901
                     "remove": archive is None,
                 }
                 sfut = solve_pool.submit(_solve_container_job, job)
-                sfut.add_done_callback(
-                    lambda f, u=(d, t, chash): events.put(("solved", u, f))
-                )
+                sfut.add_done_callback(lambda f, u=(d, t, chash): events.put(("solved", u, f)))
                 continue
             in_flight -= 1
             done = fut.result()
@@ -2121,14 +2559,9 @@ def stream_local(  # noqa: C901
             feed()
     except BrokenProcessPool as exc:
         units = "; ".join(
-            f"path {d + 1}, trial {t + 1}"
-            for d, t in sorted(preparing | entries.keys())
+            f"path {d + 1}, trial {t + 1}" for d, t in sorted(preparing | entries.keys())
         )
-        affected = (
-            f"trial-paths in flight: {units}"
-            if units
-            else "starting a trial pool"
-        )
+        affected = f"trial-paths in flight: {units}" if units else "starting a trial pool"
         raise pool_failure(affected) from exc
     finally:
         for pool in (prep_pool, solve_pool):
@@ -2138,37 +2571,47 @@ def stream_local(  # noqa: C901
 
 
 def _solve_span(p: _Pending, clock0: float) -> tuple:
-    """When a finished trial went to the solver and when its last
-    subproblem was solved, in seconds since ``clock0``."""
+    """Return when a finished trial went to the solver and when its last subproblem was solved.
+
+    Both are in seconds since clock0.
+
+    Returns
+    -------
+    tuple of float
+        The seconds at which the trial was submitted and at which its last subproblem was solved.
+    """
     end = p.done.last() if p.done is not None else None
     if end is None:
         end = time.perf_counter()
     return p.submitted, end - clock0
 
 
-def _ready_paths(  # noqa: C901
-    session,
-    params,
-    ex,
-    seeds,
-    baseline_dir,
-    timer,
-    peak_pool,
-    peak_futures,
-    pools,
-):
+def _ready_paths(
+    session: SiloSession,
+    params: SiloParams,
+    ex: SiloExecution,
+    seeds: list | None,
+    baseline_dir: str | Path | None,
+    timer: dict,
+    peak_pool: cf.ProcessPoolExecutor | None,
+    peak_futures: list,
+    pools: list,
+) -> Iterator[int]:
     """Localize and plan the paths; yield each path once it is planned.
 
     With several workers a path's plan starts as soon as its own trials
-    are localized, and its per-trial peak fits go to ``peak_pool``
-    (``peak_futures``) then; paths are yielded in the order their plans
+    are localized, and its per-trial peak fits go to peak_pool
+    (peak_futures) then; paths are yielded in the order their plans
     finish, so the first planned path is extracted while the other is
     still planned. With one worker everything runs here, in order.
+
+    Yields
+    ------
+    int
+        A zero-based path whose plan is written.
     """
     t0 = time.perf_counter()
-    jobs = localize_jobs(
-        session, params, None, baseline_dir, False, ex.overwrite
-    )
+    jobs = localize_jobs(session, params, None, baseline_dir, False, ex.overwrite)
     timer["localize_units"] = len(jobs)
     cpus = os.cpu_count() or 1
     paths = [d for d in range(session.n_paths) if session.keep[d].any()]
@@ -2185,9 +2628,7 @@ def _ready_paths(  # noqa: C901
         return
     loc_pool = None
     if jobs:
-        loc_pool = make_pool(
-            min(ex.workers, len(jobs)), max(1, cpus // ex.workers)
-        )
+        loc_pool = make_pool(min(ex.workers, len(jobs)), max(1, cpus // ex.workers))
         pools.append(loc_pool)
     plan_pool = make_pool(
         max(1, len(paths)),
@@ -2203,8 +2644,8 @@ def _ready_paths(  # noqa: C901
     planned = {}
     timer["plan_paths"] = {}
 
-    def start(d):
-        """Plan path ``d`` and fit its trials' peaks in the background."""
+    def start(d: int) -> None:
+        """Plan path d and fit its trials' peaks in the background."""
         planned[
             plan_pool.submit(
                 _plan_job,
@@ -2214,9 +2655,7 @@ def _ready_paths(  # noqa: C901
                     "d": d,
                     "seeds": seeds_of(d),
                     "overwrite": ex.overwrite,
-                    "refine_workers": refine_workers(
-                        cpus // max(1, len(paths)), ex.workers
-                    ),
+                    "refine_workers": refine_workers(cpus // max(1, len(paths)), ex.workers),
                 },
             )
         ] = d
@@ -2247,56 +2686,56 @@ def _ready_paths(  # noqa: C901
 
 
 def run_silo(
-    table,
-    params=None,
-    execution=None,
+    table: str | Path,
+    params: SiloParams | dict | None = None,
+    execution: SiloExecution | dict | None = None,
     *,
-    moco_dir=None,
-    data_dir=None,
-    out_dir=None,
-    work_dir=None,
-    annotations=None,
-    seeds_file=None,
-    baseline_dir=None,
-    save_subproblems=None,
+    moco_dir: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    out_dir: str | Path | None = None,
+    work_dir: str | Path | None = None,
+    annotations: str | Path | None = None,
+    seeds_file: str | Path | None = None,
+    baseline_dir: str | Path | None = None,
+    save_subproblems: str | Path | None = None,
     update_table: bool = True,
-    peak_workers: Optional[int] = None,
-    f0_ckpt=None,
+    peak_workers: int | None = None,
+    f0_ckpt: str | Path | None = None,
     f0_device: str = "cuda",
-    f0_command: Optional[str] = None,
-    f0_out_frames: Optional[int] = None,
+    f0_command: str | None = None,
+    f0_out_frames: int | None = None,
 ) -> dict:
-    """SILo on one machine (``giant silo``), streaming as MATLAB's.
+    """SILo on one machine (giant silo), streaming as MATLAB's.
 
-    0. With ``f0_ckpt``: predict the network's baselines of the trial-paths
-       that have none (``slap2-f0 predict-registered``, one process).
-    1. Localize every kept trial-path (``workers`` processes).
+    0. With f0_ckpt: predict the network's baselines of the trial-paths
+       that have none (slap2-f0 predict-registered, one process).
+    1. Localize every kept trial-path (workers processes).
     2. Plan each path (one process per path) as soon as its trials are
        localized; its per-trial peak fits, which only the per-trial
-       summary uses, start then in the background (``peak_workers``
+       summary uses, start then in the background (peak_workers
        processes, one thread each).
     3. Per path, in the order the plans finish, load each valid trial at
        the plan's selected pixels while the previous trial's subproblems
-       are solved (``solver_workers`` processes of ``solver_threads``
+       are solved (solver_workers processes of solver_threads
        threads); write each trial's results file. With
-       ``execution.prepare_workers`` or ``trial_workers`` above 0, once
+       execution.prepare_workers or trial_workers above 0, once
        every path is planned: prepare the trials in several processes and
        solve each whole in one of several solver processes
        (:func:`stream_local`); the results files are the same.
-    4. Collect: kinetics test, ``experiment_summary.h5``,
-       ``per_trial_summary.h5``, the trial table's fields.
+    4. Collect: kinetics test, experiment_summary.h5,
+       per_trial_summary.h5, the trial table's fields.
 
     Units whose outputs exist and were made with the same settings are
-    kept (unless ``execution.overwrite``).
+    kept (unless execution.overwrite).
 
     Parameters
     ----------
     table : str or Path
-        ``trial_table.h5`` (or its folder).
+        trial_table.h5 (or its folder).
     params : SiloParams or dict, optional
         Scientific settings (default: MATLAB's SILo for SLAP2). Given as a
-        dict or None, ``baseline_source`` defaults to 'network' when
-        ``baseline_dir`` or ``f0_ckpt`` is given (moving median otherwise).
+        dict or None, baseline_source defaults to 'network' when
+        baseline_dir or f0_ckpt is given (moving median otherwise).
     execution : SiloExecution or dict, optional
         How to run.
     moco_dir, data_dir, out_dir, work_dir, annotations : optional
@@ -2306,21 +2745,21 @@ def run_silo(
         (:func:`~giant_python.extraction.raster.stage_files.read_seeds`).
     baseline_dir : str or Path, optional
         Folder of the network's baselines (default
-        ``<work_dir>/baselines``).
+        <work_dir>/baselines).
     save_subproblems : str or Path, optional
         Also write each trial-path's container to this folder.
     update_table : bool
-        Write the trial table's ``source_extraction`` fields.
+        Write the trial table's source_extraction fields.
     peak_workers : int, optional
         Processes fitting per-trial peaks in the background (default: half
-        of ``workers``, at least 1).
+        of workers, at least 1).
     f0_ckpt : str or Path, optional
         A slap2-f0 checkpoint: predict the missing baselines into the
-        baselines' folder first (needs ``slap2-f0``).
+        baselines' folder first (needs slap2-f0).
     f0_device : str
         Device of the prediction ('cuda' by default, 'cpu', 'auto').
     f0_command : str, optional
-        The slap2-f0 executable (default: ``slap2-f0`` on the PATH).
+        The slap2-f0 executable (default: slap2-f0 on the PATH).
     f0_out_frames : int, optional
         Frames per tile of the prediction (see
         :func:`~giant_python.pipeline.silo_baseline.predict_baselines`).
@@ -2334,16 +2773,12 @@ def run_silo(
     from .silo_collect import collect
     from .silo_session import now
 
-    params = default_baseline_source(
-        params, baseline_dir is not None or f0_ckpt is not None
-    )
+    params = default_baseline_source(params, baseline_dir is not None or f0_ckpt is not None)
     params, ex = resolve_silo_options(params, execution)
     start = now()
     timer: dict = {"start": start}
     t_all = time.perf_counter()
-    session = SiloSession.open(
-        table, moco_dir, data_dir, out_dir, work_dir, annotations
-    )
+    session = SiloSession.open(table, moco_dir, data_dir, out_dir, work_dir, annotations)
     seeds = read_seeds(seeds_file, session.n_paths) if seeds_file else None
     bdir = baseline_folder(session, baseline_dir)
     if not params.needs_network_baseline and (baseline_dir or f0_ckpt):
@@ -2412,9 +2847,7 @@ def run_silo(
         t0 = time.perf_counter()
         timer["peaks"] = [f.result() for f in peak_futures]
         if peak_pool is None and params.trial_peaks:
-            timer["peaks"] = run_jobs(
-                _peaks_job, peaks_jobs(session, params), 1, 1
-            )
+            timer["peaks"] = run_jobs(_peaks_job, peaks_jobs(session, params), 1, 1)
         timer["peaks_wait"] = time.perf_counter() - t0
     finally:
         for p in pools + ([peak_pool] if peak_pool is not None else []):
@@ -2435,11 +2868,18 @@ def run_silo(
     return timer
 
 
-def default_baseline_source(params, network: bool):
-    """``params`` with ``baseline_source`` 'network' when the network's
-    baselines are given (``network``) and ``params`` (a dict or None)
+def default_baseline_source(params: SiloParams | dict | None, network: bool) -> SiloParams | dict:
+    """Return params with baseline_source 'network' when the network's baselines are given.
+
+    This is when network is true and params (a dict or None)
     does not set it. A :class:`SiloParams` is returned as it is: its
-    ``baseline_source`` was chosen when it was made."""
+    baseline_source was chosen when it was made.
+
+    Returns
+    -------
+    SiloParams or dict
+        params as a dict with baseline_source, or params itself.
+    """
     if not network or isinstance(params, SiloParams):
         return params
     values = dict(params or {})

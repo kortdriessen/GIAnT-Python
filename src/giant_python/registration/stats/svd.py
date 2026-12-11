@@ -9,23 +9,24 @@ centred on its mean over time and divided by its photon-noise SD,
 
     sigma_bin^2 = kappa * sum_p sigma8(p)^2 / 16,
 
-where ``sigma8(p)`` is pixel ``p``'s photon SD of an 8-frame mean and
-``kappa`` the trial's mean factor by which bilinear interpolation's shared
+where sigma8(p) is pixel p's photon SD of an 8-frame mean and
+kappa the trial's mean factor by which bilinear interpolation's shared
 raw pixels raise the variance of a 2 x 2 sum (see
-``geometry.spatial_factor``), so that photon noise has unit variance.
+geometry.spatial_factor), so that photon noise has unit variance.
 
-The top :data:`N_COMPONENTS` components of ``Y = U S V^T`` are kept, each
+The top :data:`N_COMPONENTS` components of Y = U S V^T are kept, each
 signed so that its spatial vector sums to a non-negative value (a mode that
 brightens the trial on balance has a time course that rises). Every pixel's
-weight on component ``j`` is the coefficient of ``u_j`` in a least-squares
+weight on component j is the coefficient of u_j in a least-squares
 fit of its own 8-frame bin means (movie units, its valid bins, with an
-intercept) on the time courses: ``weight`` in movie units per unit of the
-unit-norm time course, ``weight_ph`` divided by ``sigma8``.
+intercept) on the time courses: weight in movie units per unit of the
+unit-norm time course, weight_ph divided by sigma8.
 """
 
 from __future__ import annotations
 
 import numpy as np
+import torch
 
 N_COMPONENTS = 3
 """Components kept."""
@@ -41,7 +42,14 @@ MAX_CONDITION = 1e8
 
 
 def _stack_bins(bins: list, n_idx: int) -> np.ndarray:
-    """``(channels, n_bins, n_idx)`` float64, NaN-padded per block."""
+    """(channels, n_bins, n_idx) float64, NaN-padded per block.
+
+    Returns
+    -------
+    np.ndarray
+        The blocks' bin means concatenated along the bin axis, each padded with NaN to
+        n_idx pixels; (0, 0, n_idx) zeros without blocks.
+    """
     parts = []
     for b in bins:
         b = b.numpy().astype(np.float64)
@@ -52,9 +60,11 @@ def _stack_bins(bins: list, n_idx: int) -> np.ndarray:
     return np.concatenate(parts, 1)
 
 
-def bin_members(idx, shape) -> np.ndarray:
-    """``(n_space, 4)`` compact positions of the four pixels of every
-    2 x 2 bin whose pixels are all in the index (bins in raster order).
+def bin_members(idx: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """(n_space, 4) compact positions of the four pixels of every 2 x 2 bin.
+
+    Only bins whose pixels are all in the index are included (bins in raster
+    order).
 
     Parameters
     ----------
@@ -62,6 +72,12 @@ def bin_members(idx, shape) -> np.ndarray:
         Flat registered-grid index of the compact pixels.
     shape : (int, int)
         Registered grid.
+
+    Returns
+    -------
+    np.ndarray
+        (n_space, 4) positions in idx of each bin's four pixels, bins in raster
+        order.
     """
     h, w = shape
     h2, w2 = h // 2, w // 2
@@ -73,33 +89,47 @@ def bin_members(idx, shape) -> np.ndarray:
 
 
 def _binned(full: np.ndarray, members: np.ndarray) -> np.ndarray:
-    """2 x 2 bin means ``(n_bins, n_space)`` of compact time bins
-    ``(n_bins, n_idx)`` (NaN unless all four pixels are present)."""
-    return full[:, members].mean(-1)
+    """2 x 2 bin means (n_bins, n_space) of compact time bins (n_bins, n_idx).
 
-
-def _bin_sigma(bin_var: np.ndarray, members: np.ndarray):
-    """Photon-noise SD of each 2 x 2 bin's mean ``(n_space,)`` from its
-    pixels' shares (:func:`.maps.bin_var8`)."""
-    return np.sqrt(bin_var[members].sum(-1) / 16)
-
-
-def _components(y: np.ndarray, k: int):
-    """Top ``k`` signed components of ``y`` ``(n_bins, n_space)``.
-
-    From the eigenvectors of the smaller Gram matrix: ``y y^T`` (time bins
-    x time bins; its eigenvectors are the left singular vectors) or, for a
-    trial with more time bins than spatial bins, ``y^T y`` (then ``u = y v
-    / s``). Memory and time go with the smaller side squared and cubed.
+    NaN unless all four pixels are present.
 
     Returns
     -------
-    u : ndarray ``(n_bins, n)``
-    s : ndarray ``(n,)``
-        The ``n <= k`` components whose singular value is above
+    np.ndarray
+        The mean of each bin's four pixels, shape (n_bins, n_space).
+    """
+    return full[:, members].mean(-1)
+
+
+def _bin_sigma(bin_var: np.ndarray, members: np.ndarray) -> np.ndarray:
+    """Photon-noise SD of each 2 x 2 bin's mean (n_space,).
+
+    From its pixels' shares (:func:`.maps.bin_var8`).
+
+    Returns
+    -------
+    np.ndarray
+        The photon-noise SD of each bin's mean, shape (n_space,).
+    """
+    return np.sqrt(bin_var[members].sum(-1) / 16)
+
+
+def _components(y: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """Top k signed components of y (n_bins, n_space).
+
+    From the eigenvectors of the smaller Gram matrix: y y^T (time bins
+    x time bins; its eigenvectors are the left singular vectors) or, for a
+    trial with more time bins than spatial bins, y^T y (then u = y v
+    / s). Memory and time go with the smaller side squared and cubed.
+
+    Returns
+    -------
+    u : ndarray (n_bins, n)
+    s : ndarray (n,)
+        The n <= k components whose singular value is above
         :data:`RANK_TOL` of the largest.
     total : float
-        ``sum(y^2)`` (the sum of all squared singular values).
+        sum(y^2) (the sum of all squared singular values).
     """
     tall = y.shape[0] > y.shape[1]
     gram = y.T @ y if tall else y @ y.T
@@ -116,8 +146,16 @@ def _components(y: np.ndarray, k: int):
     return u * sign, s, float(np.trace(gram))
 
 
-def _descriptors(u: np.ndarray):
-    """Skewness and lag-1 autocorrelation of each time course."""
+def _descriptors(u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Skewness and lag-1 autocorrelation of each time course.
+
+    Returns
+    -------
+    skew : np.ndarray
+        Skewness of each time course (column of u).
+    lag1 : np.ndarray
+        Lag-1 autocorrelation of each time course.
+    """
     c = u - u.mean(0)
     m2 = (c**2).mean(0)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -127,18 +165,18 @@ def _descriptors(u: np.ndarray):
 
 
 def regression_weights(y: np.ndarray, u: np.ndarray) -> np.ndarray:
-    """Least-squares coefficients of ``u`` for every pixel.
+    """Least-squares coefficients of u for every pixel.
 
     Parameters
     ----------
-    y : ndarray ``(n_bins, n_px)``
+    y : ndarray (n_bins, n_px)
         Pixels' bin means, NaN where missing.
-    u : ndarray ``(n_bins, k)``
+    u : ndarray (n_bins, k)
         Time courses.
 
     Returns
     -------
-    ndarray ``(n_px, k)``
+    ndarray (n_px, k)
         Coefficients (with an intercept in the fit); NaN for pixels with
         fewer than :data:`MIN_BINS` bins, or whose bins do not determine
         the fit (a time course that is flat over them: condition number of
@@ -164,7 +202,14 @@ def regression_weights(y: np.ndarray, u: np.ndarray) -> np.ndarray:
 
 
 def _empty(c: int, nb: int, n_idx: int, k: int) -> dict:
-    """Outputs of a trial without enough data (NaN)."""
+    """Build the outputs of a trial without enough data (NaN).
+
+    Returns
+    -------
+    dict
+        The outputs of :func:`shared_modes` for c channels, filled with NaN (n_space
+        zero).
+    """
     nan = np.full((c, k), np.nan)
     return {
         "time_courses": np.full((c, k, nb), np.nan),
@@ -179,8 +224,17 @@ def _empty(c: int, nb: int, n_idx: int, k: int) -> dict:
     }
 
 
-def _channel(out, ch, full, idx, shape, sigma8, bin_var, k) -> None:
-    """Fill channel ``ch`` of ``out``."""
+def _channel(
+    out: dict,
+    ch: int,
+    full: np.ndarray,
+    idx: np.ndarray,
+    shape: tuple[int, int],
+    sigma8: np.ndarray,
+    bin_var: np.ndarray,
+    k: int,
+) -> None:
+    """Fill channel ch of out."""
     members = bin_members(idx, shape)
     b = _binned(full, members)
     sd = _bin_sigma(bin_var, members)
@@ -204,20 +258,27 @@ def _channel(out, ch, full, idx, shape, sigma8, bin_var, k) -> None:
         out["weight_ph"][ch, :, :n] = wts / sigma8[:, None]
 
 
-def shared_modes(bins, idx, shape, sigma8, bin_var, k=N_COMPONENTS) -> dict:
-    """The trial's top shared modes per channel.
+def shared_modes(
+    bins: list[torch.Tensor],
+    idx: np.ndarray,
+    shape: tuple[int, int],
+    sigma8: np.ndarray,
+    bin_var: np.ndarray,
+    k: int = N_COMPONENTS,
+) -> dict:
+    """Compute the trial's top shared modes per channel.
 
     Parameters
     ----------
     bins : list of torch.Tensor
-        Per block ``(channels, n_bins, n_idx_then)`` 8-frame bin means.
+        Per block (channels, n_bins, n_idx_then) 8-frame bin means.
     idx : ndarray of int
         Flat registered-grid index of the compact pixels.
     shape : (int, int)
         Registered grid.
-    sigma8 : ndarray ``(channels, n_idx)``
-        Photon SD of each pixel's 8-frame mean (for ``weight_ph``).
-    bin_var : ndarray ``(channels, n_idx)``
+    sigma8 : ndarray (channels, n_idx)
+        Photon SD of each pixel's 8-frame mean (for weight_ph).
+    bin_var : ndarray (channels, n_idx)
         Each pixel's share of the photon variance of a 2 x 2 sum of
         8-frame means (:func:`.maps.bin_var8`).
     k : int
@@ -226,10 +287,10 @@ def shared_modes(bins, idx, shape, sigma8, bin_var, k=N_COMPONENTS) -> dict:
     Returns
     -------
     dict
-        ``time_courses`` ``(channels, k, n_bins)``, ``singular_values``,
-        ``var_share``, ``skew``, ``lag1`` ``(channels, k)``, ``total_var``,
-        ``n_space`` ``(channels,)``, ``weight`` and ``weight_ph``
-        ``(channels, n_idx, k)``.
+        time_courses (channels, k, n_bins), singular_values,
+        var_share, skew, lag1 (channels, k), total_var,
+        n_space (channels,), weight and weight_ph
+        (channels, n_idx, k).
     """
     full = _stack_bins(bins, idx.size)
     c = sigma8.shape[0]

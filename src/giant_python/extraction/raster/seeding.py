@@ -1,27 +1,27 @@
 """Source seeds and their selected pixels in SiLo's consensus frame.
 
-Port of the seeding part of GIAnT-MATLAB's ``SILo.m`` (main at 5a0673b):
+Port of the seeding part of GIAnT-MATLAB's SILo.m (main at 5a0673b):
 
 1. seeds in the combined activity image (:func:`seed_sources`, the default
    :func:`~giant_python.extraction.raster.peaks.get_act_im_peaks` path); the
    threshold counts in robust SDs of the image itself (MATLAB's), or, with
-   ``acceptance="null"`` (not in MATLAB), is set from the null of the
+   acceptance="null" (not in MATLAB), is set from the null of the
    combined image so that it admits a chosen expected number of false seeds
    per field (:func:`null_threshold`);
 2. sources at the seeds' rounded positions, duplicates removed
    (:func:`sources_from_seeds`);
-3. each source's selected pixels: a disk of ``selRadius`` around it
-   (MATLAB's ``strel('disk', r)``, :func:`disk_strel`) within the pixels
+3. each source's selected pixels: a disk of selRadius around it
+   (MATLAB's strel('disk', r), :func:`disk_strel`) within the pixels
    imaged in enough trials, and the pruning of sources that this clips
    (:func:`select_source_pixels`).
 
-For ``peak_method="wmf"``, the plan seeds the aligned per-trial images with
+For peak_method="wmf", the plan seeds the aligned per-trial images with
 :func:`~giant_python.extraction.raster.wmf.find_sources_wmf` before using
 the same source rounding, pixel selection and pruning.
 
-Positions are zero-based ``(row, col)`` in MATLAB's orientation. Pixel lists
-are linear indices in MATLAB's column-major order, ``row + col * rows``, so
-that a sorted list is in the order of MATLAB's ``find``.
+Positions are zero-based (row, col) in MATLAB's orientation. Pixel lists
+are linear indices in MATLAB's column-major order, row + col * rows, so
+that a sorted list is in the order of MATLAB's find.
 """
 
 from __future__ import annotations
@@ -62,14 +62,28 @@ _DISK_LINES = {
 
 
 def _dilate_full(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Dilation of one binary shape by another, grown to hold the result
-    (MATLAB's ``imdilate(..., 'full')``)."""
+    """Dilate one binary shape by another, grown to hold the result.
+
+    This is MATLAB's imdilate(..., 'full').
+
+    Returns
+    -------
+    np.ndarray
+        The boolean dilation of a by b.
+    """
     return convolve2d(a.astype(np.int64), b.astype(np.int64)) > 0
 
 
 def _periodic_line(reps: int, offset: tuple[int, int]) -> np.ndarray:
-    """MATLAB's ``strel('periodicline', reps, offset)``: the points
-    ``k * offset`` for ``k`` in ``-reps .. reps``."""
+    """Build MATLAB's strel('periodicline', reps, offset).
+
+    The shape holds the points k * offset for k in -reps .. reps.
+
+    Returns
+    -------
+    np.ndarray
+        The boolean line neighbourhood.
+    """
     dr, dc = offset
     line = np.zeros((2 * reps * abs(dr) + 1, 2 * reps * abs(dc) + 1), bool)
     for k in range(-reps, reps + 1):
@@ -78,13 +92,13 @@ def _periodic_line(reps: int, offset: tuple[int, int]) -> np.ndarray:
 
 
 def disk_strel(radius: int, n: int = 4) -> np.ndarray:
-    """Neighbourhood of MATLAB's ``strel('disk', radius, n)``.
+    """Neighbourhood of MATLAB's strel('disk', radius, n).
 
-    MATLAB approximates the disk by dilating ``n`` periodic lines (Adams
+    MATLAB approximates the disk by dilating n periodic lines (Adams
     1993; Jones and Soille 1996) and then lines along the rows and columns
-    that make up the missing radius. The result is an octagon for ``n = 4``
+    that make up the missing radius. The result is an octagon for n = 4
     and is smaller than the Euclidean disk: 11 x 11 for radius 6, and a full
-    5 x 5 square for radius 3. Radii under 3 (or ``n = 0``) give the
+    5 x 5 square for radius 3. Radii under 3 (or n = 0) give the
     Euclidean disk.
 
     Parameters
@@ -98,6 +112,11 @@ def disk_strel(radius: int, n: int = 4) -> np.ndarray:
     -------
     ndarray of bool
         The square, symmetric neighbourhood with its origin in the centre.
+
+    Raises
+    ------
+    ValueError
+        If radius is negative or n is not 0, 4, 6 or 8.
     """
     radius = int(radius)
     if radius < 0:
@@ -124,13 +143,13 @@ def disk_strel(radius: int, n: int = 4) -> np.ndarray:
 def candidate_statistic(
     act_im: np.ndarray, exclusion: np.ndarray | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The seeding's candidate statistic at an image's local maxima.
+    """Return the seeding's candidate statistic at an image's local maxima.
 
     A pixel is a candidate of
     :func:`~giant_python.extraction.raster.peaks.get_act_im_peaks` when it
     is the maximum of its 3 x 3 neighbourhood and the second-largest value
     there exceeds the threshold; this returns, for every 3 x 3 maximum
-    outside ``exclusion`` (and away from NaN), that second-largest value.
+    outside exclusion (and away from NaN), that second-largest value.
 
     Returns
     -------
@@ -151,9 +170,7 @@ def candidate_statistic(
     return rc, second[is_max]
 
 
-def seed_heights(
-    act_im: np.ndarray, rows: np.ndarray, cols: np.ndarray
-) -> np.ndarray:
+def seed_heights(act_im: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
     """Each source's seed height, as the seed threshold measures it.
 
     The second-largest value of the 3 x 3 neighbourhood of the source's
@@ -161,13 +178,13 @@ def seed_heights(
     :func:`candidate_statistic`; NaN pixels and pixels outside the image
     left out), in robust SDs above the image's median: the background of
     :func:`~giant_python.extraction.raster.peaks.get_act_im_peaks` (median
-    and MAD-SD of the finite pixels). A first-pass seed at ``peak_th`` has
-    a height above ``peak_th``.
+    and MAD-SD of the finite pixels). A first-pass seed at peak_th has
+    a height above peak_th.
 
     Parameters
     ----------
     act_im : ndarray of shape (H, W)
-        The image the sources were seeded in (``ExtractionPlan.act_im``).
+        The image the sources were seeded in (ExtractionPlan.act_im).
     rows, cols : ndarray of int, shape (N,)
         The sources' pixels (zero-based).
 
@@ -186,7 +203,7 @@ def seed_heights(
     sigma = float(np.median(np.abs(vals - mu))) / _MAD_SCALE
     if not sigma > 0:
         return out
-    h, w = act.shape
+    _h, _w = act.shape
     for i, (r, c) in enumerate(zip(np.ravel(rows), np.ravel(cols))):
         r, c = int(r), int(c)
         win = act[max(r - 1, 0) : r + 2, max(c - 1, 0) : c + 2].ravel()
@@ -197,8 +214,20 @@ def seed_heights(
 
 
 def null_background(null_ims: np.ndarray) -> tuple[float, float]:
-    """Median and robust SD (MATLAB's MAD scale) of null images' finite
-    pixels."""
+    """Compute the median and robust SD (MATLAB's MAD scale) of null images' finite pixels.
+
+    Returns
+    -------
+    mu : float
+        The median of the finite pixels.
+    sigma : float
+        Their robust SD (MATLAB's MAD scale).
+
+    Raises
+    ------
+    ValueError
+        If the images have fewer than 10 finite pixels or no spread.
+    """
     vals = np.asarray(null_ims, dtype=np.float64)
     vals = vals[np.isfinite(vals)]
     if vals.size < 10:
@@ -218,17 +247,17 @@ def null_threshold(
 ) -> tuple[tuple[float, float], float, dict]:
     """Seed threshold from the null of a combined activity image.
 
-    ``null_ims`` holds one or more images of what the combined activity
+    null_ims holds one or more images of what the combined activity
     image would be if every trial held only noise (the bootstrap null's
     images, combined as the data:
     :func:`~giant_python.extraction.raster.plan.combined_null_image`). The
     threshold's centre and scale are the null's median and robust SD (in
     place of the image's own, which rise with the density of real
     sources), and its level is where the null's candidates
-    (:func:`candidate_statistic`) exceed it ``false_per_field`` times per
-    image: read off the null where it has at least ``tail_k`` candidates
+    (:func:`candidate_statistic`) exceed it false_per_field times per
+    image: read off the null where it has at least tail_k candidates
     per image above it, else extrapolated with an exponential tail fitted
-    to the ``tail_k`` largest candidates per image.
+    to the tail_k largest candidates per image.
 
     Parameters
     ----------
@@ -246,10 +275,16 @@ def null_threshold(
     background : (float, float)
         The null's median and robust SD (MATLAB's MAD scale).
     peak_th : float
-        The threshold in units of ``background``.
+        The threshold in units of background.
     info : dict
-        ``draws``, ``candidates`` (per image), ``tail_start`` and
-        ``tail_scale`` (in units of the background) and ``extrapolated``.
+        draws, candidates (per image), tail_start and
+        tail_scale (in units of the background) and extrapolated.
+
+    Raises
+    ------
+    ValueError
+        If false_per_field is not positive or the null has too few
+        local maxima (or too few pixels or no spread).
     """
     if not false_per_field > 0:
         raise ValueError("false_per_field must be positive")
@@ -257,9 +292,7 @@ def null_threshold(
     if null.ndim == 2:
         null = null[None]
     mu, sigma = null_background(null)
-    z = np.concatenate(
-        [(candidate_statistic(im, exclusion)[1] - mu) / sigma for im in null]
-    )
+    z = np.concatenate([(candidate_statistic(im, exclusion)[1] - mu) / sigma for im in null])
     z = np.sort(z)[::-1]
     draws = null.shape[0]
     k = int(min(tail_k * draws, z.size))
@@ -273,13 +306,13 @@ def null_threshold(
     else:
         th = u + max(beta, 1e-12) * float(np.log(k / want))
         extrapolated = True
-    info = dict(
-        draws=draws,
-        candidates=z.size / draws,
-        tail_start=u,
-        tail_scale=beta,
-        extrapolated=extrapolated,
-    )
+    info = {
+        "draws": draws,
+        "candidates": z.size / draws,
+        "tail_start": u,
+        "tail_scale": beta,
+        "extrapolated": extrapolated,
+    }
     return (mu, sigma), th, info
 
 
@@ -306,13 +339,13 @@ def seed_sources(
         The combined activity image (NaN where not imaged in every valid
         trial).
     peak_th : float
-        Threshold in robust SDs of the image (``peakth``).
+        Threshold in robust SDs of the image (peakth).
     soma_mask : ndarray of bool, optional
         Pixels where no source may be seeded.
     min_peak_distance : int
-        ``minPeakDistance``.
+        minPeakDistance.
     method : str
-        ``"getactimpeaks"`` (maxima fitted with Gaussians). WMF requires
+        "getactimpeaks" (maxima fitted with Gaussians). WMF requires
         the aligned trials, passed to
         :func:`~giant_python.extraction.raster.wmf.find_sources_wmf`.
     fit : {'matlab', 'local'}
@@ -322,39 +355,42 @@ def seed_sources(
         Reject a residual peak that ends closer than this to another peak
         (0: MATLAB's rule only).
     acceptance : {'image', 'null', 'null_sd'}
-        ``'image'``: ``peak_th`` robust SDs above the image's median
-        (MATLAB's). ``'null'``: the threshold that ``null_im`` crosses
-        ``false_per_field`` times per field (:func:`null_threshold`);
-        ``peak_th`` is then not used. ``'null_sd'``: ``peak_th`` robust SDs
-        above the median of ``null_im`` (a scale that does not grow with
+        'image': peak_th robust SDs above the image's median
+        (MATLAB's). 'null': the threshold that null_im crosses
+        false_per_field times per field (:func:`null_threshold`);
+        peak_th is then not used. 'null_sd': peak_th robust SDs
+        above the median of null_im (a scale that does not grow with
         the density of real sources; no tail is extrapolated).
     null_im : ndarray of shape (draws, rows, cols), optional
-        The combined image's null (needed with ``acceptance='null'``).
+        The combined image's null (needed with acceptance='null').
     false_per_field : float
-        Expected false seeds per field with ``acceptance='null'``.
+        Expected false seeds per field with acceptance='null'.
     amplitude_rule : {'matlab', 'pixel'}
         The final test of every fitted peak (see
         :func:`~giant_python.extraction.raster.peaks.get_act_im_peaks`).
     info : dict, optional
-        Receives the threshold used (``peak_th``, ``background``: None for
-        the image's own) and, with ``acceptance='null'``, the null's tail
+        Receives the threshold used (peak_th, background: None for
+        the image's own) and, with acceptance='null', the null's tail
         (:func:`null_threshold`).
 
     Returns
     -------
     ndarray of shape (n, 4)
-        ``[amplitude, row, col, sigma]`` of each seed (zero-based, subpixel;
-        MATLAB's ``thetaf``).
+        [amplitude, row, col, sigma] of each seed (zero-based, subpixel;
+        MATLAB's thetaf).
+
+    Raises
+    ------
+    ValueError
+        If method is unknown or "wmf" (which needs the aligned
+        trials), or acceptance is invalid.
     """
     method = str(method).lower()
     if method not in SEEDING_METHODS:
-        raise ValueError(
-            f"method must be one of {SEEDING_METHODS}, not {method!r}"
-        )
+        raise ValueError(f"method must be one of {SEEDING_METHODS}, not {method!r}")
     if method == "wmf":
         raise ValueError(
-            "WMF needs aligned per-trial activity images; "
-            "use find_sources_wmf or plan_path"
+            "WMF needs aligned per-trial activity images; use find_sources_wmf or plan_path"
         )
     _check_acceptance(acceptance, null_im)
     act_im = np.asarray(act_im, dtype=np.float64)
@@ -364,9 +400,7 @@ def seed_sources(
     usable = ~np.isnan(act_im) if mask is None else ~np.isnan(act_im) & ~mask
     if not usable.any():  # SILo.m: no sources without a pixel to seed in
         return np.zeros((0, 4))
-    background, peak_th = _threshold(
-        acceptance, peak_th, null_im, false_per_field, mask, info
-    )
+    background, peak_th = _threshold(acceptance, peak_th, null_im, false_per_field, mask, info)
     return get_act_im_peaks(
         act_im,
         peak_th,
@@ -379,27 +413,42 @@ def seed_sources(
     )
 
 
-def _check_acceptance(acceptance: str, null_im) -> None:
-    """Reject an unknown acceptance, or a null one without the null."""
+def _check_acceptance(acceptance: str, null_im: np.ndarray | None) -> None:
+    """Reject an unknown acceptance, or a null one without the null.
+
+    Raises
+    ------
+    ValueError
+        If acceptance is unknown, or needs null_im and it is None.
+    """
     if acceptance not in SEED_ACCEPTANCE:
-        raise ValueError(
-            f"acceptance must be one of {SEED_ACCEPTANCE}, "
-            f"not {acceptance!r}"
-        )
+        raise ValueError(f"acceptance must be one of {SEED_ACCEPTANCE}, not {acceptance!r}")
     if acceptance != "image" and null_im is None:
-        raise ValueError(
-            f"acceptance={acceptance!r} needs the null image (null_im)"
-        )
+        raise ValueError(f"acceptance={acceptance!r} needs the null image (null_im)")
 
 
-def _threshold(acceptance, peak_th, null_im, false_per_field, mask, info):
-    """The background (None: the image's own) and threshold of a seeding;
-    recorded in ``info`` when given."""
+def _threshold(
+    acceptance: str,
+    peak_th: float,
+    null_im: np.ndarray | None,
+    false_per_field: float,
+    mask: np.ndarray | None,
+    info: dict | None,
+) -> tuple[tuple[float, float] | None, float]:
+    """Return the background and threshold of a seeding.
+
+    They are recorded in info when given.
+
+    Returns
+    -------
+    background : tuple of float or None
+        The background (median, robust SD); None for the image's own.
+    peak_th : float
+        The threshold.
+    """
     background = None
     if acceptance == "null":
-        background, peak_th, tail = null_threshold(
-            null_im, false_per_field, mask
-        )
+        background, peak_th, tail = null_threshold(null_im, false_per_field, mask)
         if info is not None:
             info.update(tail)
     elif acceptance == "null_sd":
@@ -412,28 +461,28 @@ def _threshold(acceptance, peak_th, null_im, false_per_field, mask, info):
 def sources_from_seeds(
     seeds: np.ndarray, shape: tuple[int, int]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sources at the seeds' rounded positions, without duplicates.
+    """Return sources at the seeds' rounded positions, without duplicates.
 
-    Positions are rounded as MATLAB's ``round`` (halves up) and the first
-    seed of each pixel is kept, in the seeds' order (``unique(..., 'rows',
-    'stable')``). Positions are clamped to the image (a fit that ends on the
+    Positions are rounded as MATLAB's round (halves up) and the first
+    seed of each pixel is kept, in the seeds' order (unique(..., 'rows',
+    'stable')). Positions are clamped to the image (a fit that ends on the
     image's last half pixel rounds to the row or column after it, which
     MATLAB would index out of bounds).
 
     Parameters
     ----------
     seeds : ndarray of shape (n, 4)
-        ``[amplitude, row, col, sigma]`` (zero-based); for WMF seeds the
+        [amplitude, row, col, sigma] (zero-based); for WMF seeds the
         first column is the matched-filter score and the last is NaN.
     shape : tuple of int
-        ``(rows, cols)`` of the consensus frame.
+        (rows, cols) of the consensus frame.
 
     Returns
     -------
     rows, cols : ndarray of int
         The sources' pixels.
     values : ndarray of float
-        The seeds' amplitudes (MATLAB's ``sources.V``).
+        The seeds' amplitudes (MATLAB's sources.V).
     """
     seeds = np.asarray(seeds, dtype=np.float64).reshape(-1, 4)
     # round in MATLAB's one-based coordinates, where every position is > 0
@@ -454,10 +503,10 @@ class SourceSelection:
     ----------
     pixels : list of ndarray of int
         For each source, its selected pixels as sorted column-major linear
-        indices (``row + col * rows``) into the consensus frame.
+        indices (row + col * rows) into the consensus frame.
     keep : ndarray of bool
-        Sources that keep more than ``min_pixels`` pixels and whose own
-        pixel is always valid (MATLAB's ``keepSources``).
+        Sources that keep more than min_pixels pixels and whose own
+        pixel is always valid (MATLAB's keepSources).
     """
 
     pixels: list
@@ -473,9 +522,9 @@ def select_source_pixels(
 ) -> SourceSelection:
     """Each source's selected pixels and which sources survive.
 
-    A source's pixels are MATLAB's ``strel('disk', sel_radius)`` around it,
-    within the image and within ``px_always_valid``. A source is kept if it
-    has more than ``min_pixels`` pixels and its own pixel is valid.
+    A source's pixels are MATLAB's strel('disk', sel_radius) around it,
+    within the image and within px_always_valid. A source is kept if it
+    has more than min_pixels pixels and its own pixel is valid.
 
     Parameters
     ----------
@@ -484,7 +533,7 @@ def select_source_pixels(
     px_always_valid : ndarray of bool, shape (rows, cols)
         Pixels imaged in enough of the valid trials.
     sel_radius : int
-        ``selRadius`` (``ceil(2 * dXY)``).
+        selRadius (ceil(2 * dXY)).
     min_pixels : int
         A source needs more selected pixels than this.
 

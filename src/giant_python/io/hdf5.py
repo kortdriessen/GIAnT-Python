@@ -1,43 +1,57 @@
 """MATLAB-style HDF5 decoding, struct writing and parameter group writing.
 
 This module is the foundation of MATLAB interoperability: the model
-``from_h5`` / ``to_h5`` methods build on these helpers.
+from_h5 / to_h5 methods build on these helpers.
 
 Serialization conventions
 -------------------------
 Shared with GIAnT-MATLAB; see the package README.
 
-* Writers set ``/row_major`` to ``1`` (Python / h5py) or ``0`` (MATLAB).
-* Dimension tuples in the README match h5py ``shape`` when ``row_major=1``.
-* Vectors documented as ``1 x N`` or ``N x 1`` are written as rank-2
-  datasets with those shapes (never squeezed to ``(N,)``), so downstream
+* Writers set /row_major to 1 (Python / h5py) or 0 (MATLAB).
+* Dimension tuples in the README match h5py shape when row_major=1.
+* Vectors documented as 1 x N or N x 1 are written as rank-2
+  datasets with those shapes (never squeezed to (N,)), so downstream
   code can use the same size checks on either toolbox's outputs after
-  consulting ``row_major``.
+  consulting row_major.
 """
 
 from pathlib import Path
-from typing import Union, cast
+from typing import Any, cast
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 
 
 def _is_string_dataset(ds: h5py.Dataset) -> bool:
-    """Return whether an h5py dataset holds (fixed/variable-length) strings."""
+    """Return whether an h5py dataset holds (fixed/variable-length) strings.
+
+    Returns
+    -------
+    bool
+        True if the dataset dtype is a string, bytes, unicode or object type.
+    """
     if h5py.check_string_dtype(ds.dtype) is not None:
         return True
     return ds.dtype.kind in ("S", "U", "O")
 
 
-def _decode_one(x) -> str:
-    """Decode a single bytes/str scalar to ``str``."""
+def _decode_one(x: object) -> str:
+    """Decode a single bytes/str scalar to str.
+
+    Returns
+    -------
+    str
+        The UTF-8 decoded text (undecodable bytes replaced), or str(x) for
+        non-bytes input.
+    """
     if isinstance(x, (bytes, np.bytes_)):
         return x.decode("utf-8", "replace")
     return str(x)
 
 
-def _decode_strings(val):
-    """Decode a scalar or ndarray of (variable-length) strings to ``str``.
+def _decode_strings(val: object) -> str | np.ndarray:
+    """Decode a scalar or ndarray of (variable-length) strings to str.
 
     Parameters
     ----------
@@ -57,11 +71,11 @@ def _decode_strings(val):
     return np.vectorize(_decode_one, otypes=[object])(arr)
 
 
-def _read_dataset(ds: h5py.Dataset, row_major: bool):
-    """Read one dataset in MATLAB ``size()`` orientation.
+def _read_dataset(ds: h5py.Dataset, row_major: bool) -> object:
+    """Read one dataset in MATLAB size() orientation.
 
-    Scalar strings/paths (e.g. ``datadr``) are returned as plain ``str``;
-    string grids (e.g. ``filename``, ``fn_adata``) stay as object arrays with
+    Scalar strings/paths (e.g. datadr) are returned as plain str;
+    string grids (e.g. filename, fn_adata) stay as object arrays with
     MATLAB shape. Column-major files have their 2-D+ axes transposed to recover
     the README orientation.
 
@@ -70,12 +84,12 @@ def _read_dataset(ds: h5py.Dataset, row_major: bool):
     ds : h5py.Dataset
         The dataset to read.
     row_major : bool
-        Whether the file was written row-major (``True``) or column-major.
+        Whether the file was written row-major (True) or column-major.
 
     Returns
     -------
     object
-        The decoded value (``str``, scalar, or ndarray).
+        The decoded value (str, scalar, or ndarray).
     """
     val = ds[()]
     if _is_string_dataset(ds):
@@ -93,7 +107,14 @@ def _read_dataset(ds: h5py.Dataset, row_major: bool):
 
 
 def _read_group(grp: h5py.Group, row_major: bool) -> dict:
-    """Read an h5py group into a nested dict (skipping ``row_major``)."""
+    """Read an h5py group into a nested dict (skipping row_major).
+
+    Returns
+    -------
+    dict
+        Mapping of member name to its decoded dataset value or, for
+        subgroups, to a nested dict.
+    """
     out = {}
     for key, item in grp.items():
         if key == "row_major":
@@ -105,16 +126,16 @@ def _read_group(grp: h5py.Group, row_major: bool) -> dict:
     return out
 
 
-def load_struct_h5(path: Union[str, Path]) -> dict:
+def load_struct_h5(path: str | Path) -> dict:
     """Load a (possibly nested) MATLAB-style struct from an HDF5 file.
 
     Recursively reads HDF5 groups into nested dictionaries, applying the
-    ``row_major`` / axis-permutation conventions required for MATLAB
+    row_major / axis-permutation conventions required for MATLAB
     compatibility. Corresponds to loadStructFromH5.m in GIAnT-MATLAB.
 
-    Groups become nested dicts, string datasets become ``str`` (scalars) or
+    Groups become nested dicts, string datasets become str (scalars) or
     object arrays (grids), and numeric datasets are returned in MATLAB
-    ``size()`` orientation. The ``/row_major`` flag (absent => column-major)
+    size() orientation. The /row_major flag (absent => column-major)
     selects whether 2-D+ axes are transposed.
 
     Parameters
@@ -135,8 +156,16 @@ def load_struct_h5(path: Union[str, Path]) -> dict:
         return _read_group(f, row_major)
 
 
-def to_serializable(val):
-    """Convert nested NumPy values to ordinary Python parameter values."""
+def to_serializable(val: object) -> Any:  # noqa: ANN401
+    """Convert nested NumPy values to ordinary Python parameter values.
+
+    Returns
+    -------
+    Any
+        A copy of val with dicts, lists and tuples converted recursively,
+        arrays turned into lists and NumPy scalars into Python scalars; other
+        values are returned unchanged.
+    """
     if isinstance(val, dict):
         return {k: to_serializable(v) for k, v in val.items()}
     if isinstance(val, (list, tuple)):
@@ -148,7 +177,7 @@ def to_serializable(val):
     return val
 
 
-def _write_preserved_array(grp: h5py.Group, key: str, value) -> None:
+def _write_preserved_array(grp: h5py.Group, key: str, value: np.ndarray | np.generic) -> None:
     """Write a NumPy value with its original shape and numeric dtype."""
     arr = np.asarray(value)
     if arr.dtype.kind in ("U", "S", "O"):
@@ -161,7 +190,7 @@ def _write_preserved_array(grp: h5py.Group, key: str, value) -> None:
         grp.create_dataset(key, data=arr)
 
 
-def _write_sequence(grp: h5py.Group, key: str, value) -> None:
+def _write_sequence(grp: h5py.Group, key: str, value: list | tuple) -> None:
     """Skip empty sequences and preserve persisted element stringification."""
     arr = np.asarray(value)
     if arr.size == 0:
@@ -176,12 +205,17 @@ def _write_sequence(grp: h5py.Group, key: str, value) -> None:
         grp.create_dataset(key, data=arr)
 
 
-def _matlab_array(value) -> np.ndarray:
-    """A value as an array in MATLAB ``size()`` orientation (rank >= 2).
+def _matlab_array(value: npt.ArrayLike) -> np.ndarray:
+    """Convert a value to an array in MATLAB size() orientation (rank >= 2).
 
-    Python scalars become ``1 x 1`` (``int`` and ``float`` as double, the
-    MATLAB default; ``bool`` as int8, as GIAnT-MATLAB writes logicals); 1-D
-    arrays become ``1 x N`` rows.
+    Python scalars become 1 x 1 (int and float as double, the
+    MATLAB default; bool as int8, as GIAnT-MATLAB writes logicals); 1-D
+    arrays become 1 x N rows.
+
+    Returns
+    -------
+    np.ndarray
+        The value as an array of rank at least 2 (booleans stored as int8).
     """
     if isinstance(value, (bool, np.bool_)):
         return np.array([[np.int8(value)]])
@@ -197,13 +231,13 @@ def _matlab_array(value) -> np.ndarray:
     return arr
 
 
-def write_matlab_value(grp: h5py.Group, key: str, value) -> None:
-    """Write one value as GIAnT-MATLAB ``saveStructToH5`` would.
+def write_matlab_value(grp: h5py.Group, key: str, value: dict | npt.ArrayLike) -> None:
+    """Write one value as GIAnT-MATLAB saveStructToH5 would.
 
     Dictionaries become groups; strings and string arrays become variable
     length UTF-8 strings; numeric and boolean arrays are given in MATLAB
     orientation and stored with reversed dimensions (column-major), so
-    MATLAB's ``h5read`` returns the original ``size()``. Empty values are
+    MATLAB's h5read returns the original size(). Empty values are
     skipped, as MATLAB skips empty fields.
 
     Parameters
@@ -214,7 +248,7 @@ def write_matlab_value(grp: h5py.Group, key: str, value) -> None:
         Dataset or group name.
     value : dict, str, bool, int, float or array_like
         The value. Use NumPy dtypes to choose the stored class (e.g.
-        ``np.float32`` for MATLAB single).
+        np.float32 for MATLAB single).
     """
     if isinstance(value, dict):
         sub = grp.create_group(key)
@@ -223,28 +257,24 @@ def write_matlab_value(grp: h5py.Group, key: str, value) -> None:
         return
     str_dt = h5py.string_dtype(encoding="utf-8")
     if isinstance(value, str):
-        grp.create_dataset(
-            key, data=np.array([[value]], dtype=object), dtype=str_dt
-        )
+        grp.create_dataset(key, data=np.array([[value]], dtype=object), dtype=str_dt)
         return
     arr = _matlab_array(value)
     if arr.size == 0:
         return
     if arr.dtype.kind in ("U", "S", "O"):
         text = np.vectorize(_decode_one, otypes=[object])(arr)
-        grp.create_dataset(
-            key, data=np.ascontiguousarray(text.T), dtype=str_dt
-        )
+        grp.create_dataset(key, data=np.ascontiguousarray(text.T), dtype=str_dt)
         return
     grp.create_dataset(key, data=np.ascontiguousarray(arr.T))
 
 
-def save_struct_h5(path: Union[str, Path], struct: dict) -> None:
+def save_struct_h5(path: str | Path, struct: dict) -> None:
     """Write a nested dict as a GIAnT-MATLAB struct file (column-major).
 
-    Counterpart of ``saveStructToH5.m``: the file is created anew and gets
-    ``/row_major = 0``, so both :func:`load_struct_h5` and MATLAB's
-    ``loadStructFromH5`` read the values back in MATLAB orientation.
+    Counterpart of saveStructToH5.m: the file is created anew and gets
+    /row_major = 0, so both :func:`load_struct_h5` and MATLAB's
+    loadStructFromH5 read the values back in MATLAB orientation.
 
     Parameters
     ----------

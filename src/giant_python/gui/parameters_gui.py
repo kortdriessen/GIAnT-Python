@@ -1,7 +1,6 @@
 """Existing tkinter BandSILo parameter form, with lazy toolkit imports."""
 
 from dataclasses import asdict, replace
-from typing import Optional
 
 import numpy as np
 
@@ -34,11 +33,17 @@ def run_parameter_gui(
     *,
     execution: ExecutionInput = None,
     annotations: AnnotationInput = None,
-) -> Optional[tuple[BandSiloParams, ExecutionOptions, AnnotationOptions]]:
+) -> tuple[BandSiloParams, ExecutionOptions, AnnotationOptions] | None:
     """Return split option objects, or None on cancellation, without mutation.
 
     Retains the original form and natural-log sparse-factor control. Toolkit
     code is imported only when this function is actually invoked.
+
+    Returns
+    -------
+    tuple[BandSiloParams, ExecutionOptions, AnnotationOptions] or None
+        The edited band parameters, execution options and annotation options (new instances,
+        the inputs are not mutated), or None if the dialog was closed without confirming.
     """
     import tkinter as tk
     from tkinter import messagebox, ttk
@@ -57,9 +62,7 @@ def run_parameter_gui(
         ttk.Entry(frame, textvariable=var, width=15).grid(row=row, column=1)
         entries[attr] = var
         row += 1
-    ttk.Label(frame, text="Sparse Factor (log):").grid(
-        row=row, column=0, sticky=tk.W
-    )
+    ttk.Label(frame, text="Sparse Factor (log):").grid(row=row, column=0, sticky=tk.W)
     sparse_var = tk.StringVar(value=str(float(np.log(base.sparse_fac))))
     ttk.Entry(frame, textvariable=sparse_var, width=15).grid(row=row, column=1)
     row += 1
@@ -78,24 +81,20 @@ def run_parameter_gui(
         ttk.Entry(frame, textvariable=var, width=15).grid(row=row, column=1)
         entries[attr] = var
         row += 1
-    ttk.Label(frame, text="Debias Convolution Traces?").grid(
-        row=row, column=0, sticky=tk.W
-    )
+    ttk.Label(frame, text="Debias Convolution Traces?").grid(row=row, column=0, sticky=tk.W)
     debias_var = tk.BooleanVar(value=base.trace_debias)
     ttk.Checkbutton(frame, variable=debias_var).grid(row=row, column=1)
     row += 1
-    ttk.Label(frame, text="Draw User ROIs?").grid(
-        row=row, column=0, sticky=tk.W
-    )
+    ttk.Label(frame, text="Draw User ROIs?").grid(row=row, column=0, sticky=tk.W)
     draw_rois_var = tk.BooleanVar(value=roi.enabled)
     ttk.Checkbutton(frame, variable=draw_rois_var).grid(row=row, column=1)
     row += 1
     result: dict[
         str,
-        Optional[tuple[BandSiloParams, ExecutionOptions, AnnotationOptions]],
+        tuple[BandSiloParams, ExecutionOptions, AnnotationOptions] | None,
     ] = {"options": None}
 
-    def on_ok():
+    def on_ok() -> None:
         """Validate controls and return a replacement parameter instance."""
         try:
             updates = {
@@ -109,14 +108,10 @@ def run_parameter_gui(
                 "peak_buffer": int(entries["peak_buffer"].get()),
                 "z_tol": float(entries["z_tol"].get()),
                 "sparse_fac": float(np.exp(float(sparse_var.get()))),
-                "trace_beta_fraction": float(
-                    entries["trace_beta_fraction"].get()
-                ),
+                "trace_beta_fraction": float(entries["trace_beta_fraction"].get()),
                 "trace_max_iter": int(entries["trace_max_iter"].get()),
                 "trace_tolerance": float(entries["trace_tolerance"].get()),
-                "trace_event_threshold": float(
-                    entries["trace_event_threshold"].get()
-                ),
+                "trace_event_threshold": float(entries["trace_event_threshold"].get()),
                 "trace_debias": bool(debias_var.get()),
             }
             result["options"] = (
@@ -128,16 +123,14 @@ def run_parameter_gui(
         except ValueError as error:
             messagebox.showerror("Error", f"Invalid parameter values: {error}")
 
-    def on_cancel():
+    def on_cancel() -> None:
         """Discard edits and close the dialog."""
         root.destroy()
 
     button_frame = ttk.Frame(frame)
     button_frame.grid(row=row, column=0, columnspan=2, pady=10)
     ttk.Button(button_frame, text="OK", command=on_ok).pack(side=tk.LEFT)
-    ttk.Button(button_frame, text="Cancel", command=on_cancel).pack(
-        side=tk.LEFT
-    )
+    ttk.Button(button_frame, text="Cancel", command=on_cancel).pack(side=tk.LEFT)
     root.grab_set()
     root.mainloop()
     return result["options"]

@@ -1,9 +1,9 @@
 """Registered frames of any raw samples, with a recording's registration.
 
 The frames registration would make of a recording if its samples were
-``samples``, moved by the recorded motion instead of a new estimate: frames
+samples, moved by the recorded motion instead of a new estimate: frames
 are formed at the given line times with the exponential kernel, the online
-correction undone as the alignment file records it (``compensateOnline``),
+correction undone as the alignment file records it (compensateOnline),
 and resampled onto the registered grid with freshness-weighted bilinear
 interpolation, as :func:`~giant_python.registration.multiroi.register_trial`
 does. Samples can be any array of raw counts in the recording's slot order,
@@ -11,7 +11,7 @@ for example the injected copy minus the original, or the expected injected
 counts of :class:`~giant_python.simulation.injection.SampleModel`.
 
 A frame is moved by the continuous motion interpolated to its time as SILo's
-``loadTrial`` does (``pchip``, which passes through the recorded motion at the
+loadTrial does (pchip, which passes through the recorded motion at the
 registered frames), less its own online reference offset when compensated: a
 frame formed with another kernel than the registration's can have another
 reference than the registered frame at the same time.
@@ -19,11 +19,12 @@ reference than the registered frame at the same time.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import replace
-from typing import Iterator, Optional, Tuple
 
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 
 from ..io.slap2_raster import RasterLayout
 from ..registration.compensation import line_offsets
@@ -33,8 +34,22 @@ from ..registration.sources import CompensatedFrames, PlainFrames
 from .injection import Alignment, motion_at
 
 
-def _source(former: FrameFormer, alignment: Alignment, times, dt: int):
-    """The frame source matching the alignment's window and compensation."""
+def _source(
+    former: FrameFormer, alignment: Alignment, times: np.ndarray, dt: int
+) -> CompensatedFrames | PlainFrames:
+    """Build the frame source matching the alignment's window and compensation.
+
+    Returns
+    -------
+    CompensatedFrames or PlainFrames
+        The online-compensated source when the alignment records a compensation, a
+        plain source otherwise.
+
+    Raises
+    ------
+    ValueError
+        If the samples' raster does not match the alignment's registration window.
+    """
     layout = former.layout
     m = alignment.margin
     h, w = (s - 2 * m for s in alignment.shape)
@@ -63,16 +78,13 @@ def _source(former: FrameFormer, alignment: Alignment, times, dt: int):
         or win.shape != (h, w)
     ):
         raise ValueError(
-            "the samples' raster does not match the registration window of "
-            f"{alignment.path}"
+            f"the samples' raster does not match the registration window of {alignment.path}"
         )
     return src
 
 
-def frame_motion(
-    alignment: Alignment, times: np.ndarray, refs: Optional[np.ndarray]
-) -> np.ndarray:
-    """Motion to resample frames at ``times`` with (rows, cols per frame).
+def frame_motion(alignment: Alignment, times: np.ndarray, refs: np.ndarray | None) -> np.ndarray:
+    """Motion to resample frames at times with (rows, cols per frame).
 
     Parameters
     ----------
@@ -81,14 +93,14 @@ def frame_motion(
     times : ndarray of int
         One-based frame line times.
     refs : ndarray or None
-        ``(frames, 2)`` online offset [x, y] each frame is formed around
+        (frames, 2) online offset [x, y] each frame is formed around
         (compensated registrations), else None.
 
     Returns
     -------
     ndarray
-        ``(frames, 2)``: the interpolated continuous motion, less ``mapping @
-        (ref - refOffset)`` when compensated.
+        (frames, 2): the interpolated continuous motion, less mapping @
+        (ref - refOffset) when compensated.
     """
     move = motion_at(alignment, times).T
     comp = alignment.compensation
@@ -103,25 +115,25 @@ def iter_registered_frames(
     samples: np.ndarray,
     cycle0: int,
     alignment: Alignment,
-    times,
+    times: ArrayLike,
     dt: int,
-    device="cpu",
+    device: str | torch.device = "cpu",
     chunk: int = 64,
-    offset_rc=(0.0, 0.0),
+    offset_rc: tuple[float, float] = (0.0, 0.0),
     exclusive: bool = False,
-) -> Iterator[Tuple[np.ndarray, torch.Tensor, torch.Tensor]]:
-    """Registered frames of ``samples``, a chunk of frames at a time.
+) -> Iterator[tuple[np.ndarray, torch.Tensor, torch.Tensor]]:
+    """Yield registered frames of samples, a chunk of frames at a time.
 
     Parameters
     ----------
     layout : RasterLayout
         The recording the samples belong to (slot order, lines, headers).
     samples : ndarray
-        ``(channels, slots, cycles)`` raw counts (any real dtype; -32768
-        marks invalid samples) of the cycles ``cycle0 ...``; the channels
+        (channels, slots, cycles) raw counts (any real dtype; -32768
+        marks invalid samples) of the cycles cycle0 ...; the channels
         need not be the recording's.
     cycle0 : int
-        Zero-based cycle of ``samples[:, :, 0]``.
+        Zero-based cycle of samples[:, :, 0].
     alignment : Alignment
         The recording's registration of this trial.
     times : array_like of int
@@ -134,22 +146,22 @@ def iter_registered_frames(
         Frames per yielded chunk.
     offset_rc : (float, float)
         Frames are rendered in the trial's registered frame moved by this
-        offset: pixel ``p`` shows the trial frame's ``p + offset_rc`` (the
+        offset: pixel p shows the trial frame's p + offset_rc (the
         way SILo reads a trial on its consensus grid, with the trial shift
-        ``motOutput``). Default: the trial's own registered frame.
+        motOutput). Default: the trial's own registered frame.
     exclusive : bool
-        Leave out the samples exactly ``max(3 dt, P)`` lines from a frame's
-        time, as SILo's extraction frames do (``getImages``); registration's
+        Leave out the samples exactly max(3 dt, P) lines from a frame's
+        time, as SILo's extraction frames do (getImages); registration's
         frames keep them (the default).
 
     Yields
     ------
     index : ndarray of int
-        Positions in ``times`` of the chunk's frames.
+        Positions in times of the chunk's frames.
     frames : torch.Tensor
-        ``(channels, n, rows, cols)`` registered frames (NaN without data).
+        (channels, n, rows, cols) registered frames (NaN without data).
     var_factor : torch.Tensor
-        ``(n, rows, cols)`` variance factor (``1 / freshness``).
+        (n, rows, cols) variance factor (1 / freshness).
     """
     times = np.asarray(times, dtype=np.int64).ravel()
     n_ch = samples.shape[0]

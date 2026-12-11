@@ -1,36 +1,38 @@
-"""SLAP2 trial tables: GIAnT-MATLAB's ``buildTrialTableSLAP2`` in Python.
+"""SLAP2 trial tables: GIAnT-MATLAB's buildTrialTableSLAP2 in Python.
 
 A trial table lists a session's analysis trials: for each DMD path and trial,
-the ``.dat`` file and the first and last line to read, with the reference
+the .dat file and the first and last line to read, with the reference
 stacks and the trial times. :func:`build_trial_table_slap2` writes the same
-``trial_table.h5`` as ``buildTrialTableSLAP2(dr, savedr, true)`` (every file
+trial_table.h5 as buildTrialTableSLAP2(dr, savedr, true) (every file
 in one epoch), so registration and SILo, in either language, use it
 unchanged. :func:`trim_trial_table` keeps the first seconds of a session, as
-the GIAnT integration-test capsule's ``trimTrialTableSLAP2`` does.
+the GIAnT integration-test capsule's trimTrialTableSLAP2 does.
 
 Files of a path are put in acquisition order by the timestamp and trial
 number in their names. Triggered recordings (one file per trial) are lined
 up across paths, which also handles SLAP2's trial-numbering bug of Feb 2024
 (a path whose trial number failed to increment holds two trials in one
-file). Continuous recordings (``-CYCLE-`` files) are cut into trials of at
+file). Continuous recordings (-CYCLE- files) are cut into trials of at
 most 200000 lines. Trial times come from the FPGA line clock when the
-``.meta`` file has ``fpgaTimeReference``, otherwise from file modification
+.meta file has fpgaTimeReference, otherwise from file modification
 times.
 """
 
 from __future__ import annotations
 
 import datetime
+import itertools
 import json
 import math
 import os
 import re
 import warnings
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+import numpy.typing as npt
 
 LINE_DIFF_THRESH = 2000
 """Line counts closer than this (about 0.2 s) are the same trial length."""
@@ -39,7 +41,7 @@ MULTI_CYCLE_LINES_PER_TRIAL = 200000
 """Continuous recordings are cut into trials of at most this many lines."""
 
 _DATENUM_1970 = 719529.0
-"""MATLAB ``datenum(1970, 1, 1)``."""
+"""MATLAB datenum(1970, 1, 1)."""
 
 _MS_PER_DAY = 86400000.0
 
@@ -55,9 +57,9 @@ class DatInfo:
     Attributes
     ----------
     num_lines : int
-        Lines in the recording (``totalNumLines``).
+        Lines in the recording (totalNumLines).
     first_line_time : float
-        MATLAB ``datenum`` of the first line by the FPGA clock, or NaN.
+        MATLAB datenum of the first line by the FPGA clock, or NaN.
     line_period_s : float
         Line period from the metadata file.
     """
@@ -67,19 +69,19 @@ class DatInfo:
     line_period_s: float
 
 
-def read_dat_info(path: Union[str, Path]) -> DatInfo:
+def read_dat_info(path: str | Path) -> DatInfo:
     """Line count, first-line time and line period of a SLAP2 recording.
 
     A file of a CYCLE-split recording stands for all its files, as with
-    GIAnT-MATLAB's ``Slap2DataFile``. The first line is the earliest first
-    line of the files; its time is the ``.meta`` file's
-    ``fpgaTimeReference`` plus the line's tick count over
-    ``fpgaSystemClock_Hz``.
+    GIAnT-MATLAB's Slap2DataFile. The first line is the earliest first
+    line of the files; its time is the .meta file's
+    fpgaTimeReference plus the line's tick count over
+    fpgaSystemClock_Hz.
 
     Parameters
     ----------
     path : str or Path
-        A ``.dat`` file.
+        A .dat file.
 
     Returns
     -------
@@ -116,69 +118,79 @@ def read_dat_info(path: Union[str, Path]) -> DatInfo:
 
 
 def _mtime_datenum(path: Path) -> float:
-    """MATLAB ``dir`` datenum: local modification time in days."""
+    """MATLAB dir datenum: local modification time in days.
+
+    Returns
+    -------
+    float
+        The file's modification time as a MATLAB datenum.
+    """
     t = datetime.datetime.fromtimestamp(os.stat(path).st_mtime)
     midnight = t.replace(hour=0, minute=0, second=0, microsecond=0)
     return t.toordinal() + 366 + (t - midnight).total_seconds() / 86400.0
 
 
 def _later_cycle_file(name: str) -> bool:
-    """Whether a file is a later file of a CYCLE-split recording."""
+    """Whether a file is a later file of a CYCLE-split recording.
+
+    Returns
+    -------
+    bool
+        True when the name has a CYCLE number greater than 0.
+    """
     m = re.search(r"CYCLE-?(\d+)", name)
     return m is not None and int(m.group(1)) > 0
 
 
-def _recording_mtime(dat_dir: Path, name: str, all_names) -> float:
-    """Modification datenum of a recording: of its file, or for a CYCLE-split
-    recording of its last file, written when the recording ended.
+def _recording_mtime(dat_dir: Path, name: str, all_names: Iterable[str]) -> float:
+    """Modification datenum of a recording.
+
+    Of its file, or for a CYCLE-split recording of its last file, written when
+    the recording ended.
 
     MATLAB uses the first file's time for a CYCLE-split recording, which puts
     file-time trial times too early by the length of the later files; only
     recordings without the FPGA line clock use these times.
+
+    Returns
+    -------
+    float
+        The modification datenum of the recording's file, or of its last file for a
+        CYCLE-split recording.
     """
     m = re.search(r"CYCLE-?\d+", name)
     if m is None:
         return _mtime_datenum(dat_dir / name)
     stem = name[: m.start()]
-    parts = [
-        n
-        for n in all_names
-        if n.startswith(stem) and re.match(r"CYCLE-?\d+", n[len(stem) :])
-    ]
+    parts = [n for n in all_names if n.startswith(stem) and re.match(r"CYCLE-?\d+", n[len(stem) :])]
     return max(_mtime_datenum(dat_dir / n) for n in parts)
 
 
 def _name_timestamp(stamp: str) -> float:
-    """``datenum`` of a yyyyMMddHHmmss string, or NaN if not a valid date."""
+    """``datenum`` of a yyyyMMddHHmmss string, or NaN if not a valid date.
+
+    Returns
+    -------
+    float
+        The MATLAB datenum of the timestamp, or NaN when a field is out of range.
+    """
     v = [int(stamp[0:4]), int(stamp[4:6]), int(stamp[6:8])]
     v += [int(stamp[8:10]), int(stamp[10:12]), int(stamp[12:14])]
-    if not (
-        1 <= v[1] <= 12
-        and 1 <= v[2] <= 31
-        and v[3] < 24
-        and v[4] < 60
-        and v[5] < 60
-    ):
+    if not (1 <= v[1] <= 12 and 1 <= v[2] <= 31 and v[3] < 24 and v[4] < 60 and v[5] < 60):
         return math.nan
     try:
         t = datetime.datetime(*v)
     except ValueError:  # e.g. 31 February, which MATLAB's datenum rolls over
         base = datetime.datetime(v[0], v[1], 1)
-        t = base + datetime.timedelta(
-            days=v[2] - 1, hours=v[3], minutes=v[4], seconds=v[5]
-        )
-    return (
-        t.toordinal()
-        + 366
-        + (t.hour * 3600 + t.minute * 60 + t.second) / 86400.0
-    )
+        t = base + datetime.timedelta(days=v[2] - 1, hours=v[3], minutes=v[4], seconds=v[5])
+    return t.toordinal() + 366 + (t.hour * 3600 + t.minute * 60 + t.second) / 86400.0
 
 
-def acquisition_order(names: Sequence[str]) -> Tuple[np.ndarray, bool]:
-    """Order SLAP2 ``.dat`` files by acquisition time, then trial number.
+def acquisition_order(names: Sequence[str]) -> tuple[np.ndarray, bool]:
+    """Order SLAP2 .dat files by acquisition time, then trial number.
 
-    Names look like ``activity_20250314_111223_DMD1-TRIAL000002.dat``; files
-    of continuous recordings end in ``-CYCLE-000000`` instead of, or after,
+    Names look like activity_20250314_111223_DMD1-TRIAL000002.dat; files
+    of continuous recordings end in -CYCLE-000000 instead of, or after,
     the trial number.
 
     Parameters
@@ -199,9 +211,7 @@ def acquisition_order(names: Sequence[str]) -> Tuple[np.ndarray, bool]:
     trial = np.zeros(n)
     base = []
     for k, name in enumerate(names):
-        stem = re.sub(
-            r"-CYCLE-?\d+\.dat$|\.dat$", "", name, flags=re.IGNORECASE
-        )
+        stem = re.sub(r"-CYCLE-?\d+\.dat$|\.dat$", "", name, flags=re.IGNORECASE)
         m = re.search(r"-TRIAL(\d+)$", stem, flags=re.IGNORECASE)
         if m:
             trial[k] = float(m.group(1))
@@ -235,6 +245,12 @@ def _copy_time_reason(
     SLAP2 writes each file as its trial ends, so in acquisition order the
     times increase and span at least the recording time of all files but
     one. Copies (e.g. from S3) carry the copy time instead.
+
+    Returns
+    -------
+    str
+        The reason the times look like copy times, or an empty string when they
+        look like write times.
     """
     if mtimes.size < 2:
         return ""
@@ -245,15 +261,19 @@ def _copy_time_reason(
     if check_order and np.any(np.diff(mtime_s) < -2):
         return "they are out of order relative to the file names"
     if span_s < 0.5 * min_span_s:
-        return (
-            f"they span {span_s:.0f} s, but the trials add up to at least "
-            f"{min_span_s:.0f} s"
-        )
+        return f"they span {span_s:.0f} s, but the trials add up to at least {min_span_s:.0f} s"
     return ""
 
 
 def matlab_linspace(d1: float, d2: float, n: int) -> np.ndarray:
-    """MATLAB ``linspace``, with the same rounding (endpoints exact)."""
+    """MATLAB linspace, with the same rounding (endpoints exact).
+
+    Returns
+    -------
+    np.ndarray
+        n evenly spaced values from d1 to d2 (empty for n < 1;
+        just d2 for n == 1).
+    """
     n = int(n)
     if n < 1:
         return np.zeros(0)
@@ -266,36 +286,55 @@ def matlab_linspace(d1: float, d2: float, n: int) -> np.ndarray:
 
 
 def _find_reference(dat_dir: Path, dmd: int) -> Path:
-    """The reference stack TIFF of one path, searched under ``dat_dir``."""
+    """Find the reference stack TIFF of one path, searched under dat_dir.
 
-    def find(pattern):
-        """Files below ``dat_dir`` matching a pattern, sorted."""
+    Returns
+    -------
+    Path
+        The reference stack file of the path (its CONFIG1 .tif when several
+        are found).
+
+    Raises
+    ------
+    FileNotFoundError
+        If no reference stack file is found below dat_dir.
+    ValueError
+        If several reference stacks are found and they cannot be narrowed to a single
+        CONFIG1 .tif file.
+    """
+
+    def find(pattern: str) -> list[Path]:
+        """Files below dat_dir matching a pattern, sorted.
+
+        Returns
+        -------
+        list of Path
+            The matching files, sorted.
+        """
         return sorted(p for p in dat_dir.rglob(pattern) if p.is_file())
 
-    found = find(f"*DMD{dmd}*_CONFIG1-REFERENCE*") or find(
-        f"*DMD{dmd}*-REFERENCE*"
-    )
+    found = find(f"*DMD{dmd}*_CONFIG1-REFERENCE*") or find(f"*DMD{dmd}*-REFERENCE*")
     if not found:
-        raise FileNotFoundError(
-            f"Could not find reference image within folder: {dat_dir}"
-        )
+        raise FileNotFoundError(f"Could not find reference image within folder: {dat_dir}")
     if len(found) == 1:
         return found[0]
     tifs = find(f"*DMD{dmd}_CONFIG1-REFERENCE*.tif")
     if not tifs:
-        raise ValueError(
-            "Too many reference stacks found in the specified directory!"
-        )
+        raise ValueError("Too many reference stacks found in the specified directory!")
     if len(tifs) > 1:
-        raise ValueError(
-            "Too many CONFIG1 reference stacks found in the specified "
-            "directory!"
-        )
+        raise ValueError("Too many CONFIG1 reference stacks found in the specified directory!")
     return tifs[0]
 
 
-def _json_array(value) -> np.ndarray:
-    """A JSON number or array as MATLAB's ``jsondecode`` gives it."""
+def _json_array(value: npt.ArrayLike) -> np.ndarray:
+    """Convert a JSON number or array as MATLAB's jsondecode gives it.
+
+    Returns
+    -------
+    np.ndarray
+        A float64 array: 1 x 1 for a scalar, a column for a vector, and
+        unchanged for higher ranks.
+    """
     arr = np.asarray(value, dtype=np.float64)
     if arr.ndim == 0:
         return arr.reshape(1, 1)
@@ -304,23 +343,28 @@ def _json_array(value) -> np.ndarray:
     return arr
 
 
-def read_reference_stack(path: Union[str, Path]) -> dict:
-    """A SLAP2 reference stack, as ``buildTrialTableSLAP2`` stores it.
+def read_reference_stack(path: str | Path) -> dict:
+    """Read a SLAP2 reference stack, as buildTrialTableSLAP2 stores it.
 
     Parameters
     ----------
     path : str or Path
         The ``*-REFERENCE*.tif`` file. Each page's ImageDescription is JSON
-        with its ``channel``, ``z`` and ``dmdPixel2SampleTransform``.
+        with its channel, z and dmdPixel2SampleTransform.
 
     Returns
     -------
     dict
-        ``IM``: the pages in MATLAB orientation (columns x rows x pages, as
+        IM: the pages in MATLAB orientation (columns x rows x pages, as
         ScanImageTiffReader returns them; stored in HDF5 as the pages
-        themselves) in their native type; ``channels``: the channels in
-        order of appearance; ``Zs``: the z of each page of the first page's
-        channel; ``dmdPixel2SampleTransform``: from the last page.
+        themselves) in their native type; channels: the channels in
+        order of appearance; Zs: the z of each page of the first page's
+        channel; dmdPixel2SampleTransform: from the last page.
+
+    Raises
+    ------
+    ValueError
+        If the reference stack's pages are not 2-D.
     """
     import tifffile
 
@@ -333,8 +377,8 @@ def read_reference_stack(path: Union[str, Path]) -> dict:
         for k, page in enumerate(pages):
             stack[k] = page.asarray()
             descs.append(page.description)
-    channels: List[float] = []
-    zs: List[float] = []
+    channels: list[float] = []
+    zs: list[float] = []
     accum = None
     meta = {}
     for k, desc in enumerate(descs):
@@ -353,9 +397,7 @@ def read_reference_stack(path: Union[str, Path]) -> dict:
         "IM": im,
         "channels": np.asarray(channels, dtype=np.float64),
         "Zs": np.asarray(zs, dtype=np.float64),
-        "dmdPixel2SampleTransform": _json_array(
-            meta["dmdPixel2SampleTransform"]
-        ),
+        "dmdPixel2SampleTransform": _json_array(meta["dmdPixel2SampleTransform"]),
     }
 
 
@@ -363,7 +405,7 @@ def read_reference_stack(path: Union[str, Path]) -> dict:
 class _PathFiles:
     """One path's files in acquisition order, with what trials need."""
 
-    names: List[str]
+    names: list[str]
     lines: np.ndarray
     clock: np.ndarray
     mtime: np.ndarray
@@ -379,7 +421,14 @@ class _Trials:
     start: list = field(default_factory=list)
     end: list = field(default_factory=list)
 
-    def add(self, files, first, last, start, end):
+    def add(
+        self,
+        files: tuple[str, str],
+        first: tuple[float, float],
+        last: tuple[float, float],
+        start: float,
+        end: float,
+    ) -> None:
         """Append one trial."""
         self.files.append(files)
         self.first.append(first)
@@ -388,8 +437,20 @@ class _Trials:
         self.end.append(end)
 
 
-def _path_files(names, order, info, mtime) -> _PathFiles:
-    """One path's files in the given order with their counts and times."""
+def _path_files(
+    names: list[str],
+    order: Iterable[int],
+    info: dict[str, DatInfo],
+    mtime: dict[str, float],
+) -> _PathFiles:
+    """One path's files in the given order with their counts and times.
+
+    Returns
+    -------
+    _PathFiles
+        The file names, line counts, first-line clock times and modification
+        times, in the given order.
+    """
     ordered = [names[i] for i in order]
     return _PathFiles(
         ordered,
@@ -399,12 +460,23 @@ def _path_files(names, order, info, mtime) -> _PathFiles:
     )
 
 
-def _paths_in_order(names, info, mtime):
+def _paths_in_order(
+    names: list[str], info: dict[str, DatInfo], mtime: dict[str, float]
+) -> tuple[_PathFiles, _PathFiles, bool]:
     """Split files into the two paths and order them by acquisition.
 
     Falls back to modification times (with a warning) when the names don't
     give an order, as MATLAB does. Returns both paths and whether the names
     gave the order.
+
+    Returns
+    -------
+    p1 : _PathFiles
+        Path 1's (DMD1) files in acquisition order.
+    p2 : _PathFiles
+        Path 2's (DMD2) files in acquisition order.
+    names_ok : bool
+        Whether the names gave the order for both paths.
     """
     d1 = [n for n in names if "DMD1" in n]
     d2 = [n for n in names if "DMD1" not in n]
@@ -426,11 +498,11 @@ def _paths_in_order(names, info, mtime):
     return p1, p2, names_ok
 
 
-def _warn_copy_times(p1, p2, line_period_s, names_ok) -> None:
+def _warn_copy_times(p1: _PathFiles, p2: _PathFiles, line_period_s: float, names_ok: bool) -> None:
     """Warn when modification times, used for trial times, look like copies."""
-    reason = _copy_time_reason(
-        p1.mtime, p1.lines, line_period_s, names_ok
-    ) or _copy_time_reason(p2.mtime, p2.lines, line_period_s, names_ok)
+    reason = _copy_time_reason(p1.mtime, p1.lines, line_period_s, names_ok) or _copy_time_reason(
+        p2.mtime, p2.lines, line_period_s, names_ok
+    )
     if reason:
         warnings.warn(
             f"File modification times in epoch 1 do not look like acquisition "
@@ -442,8 +514,21 @@ def _warn_copy_times(p1, p2, line_period_s, names_ok) -> None:
         )
 
 
-def _continuous_trials(p1, p2, use_clock, line_period_s) -> _Trials:
-    """Cut each continuous recording into trials of at most 200000 lines."""
+def _continuous_trials(
+    p1: _PathFiles, p2: _PathFiles, use_clock: bool, line_period_s: float
+) -> _Trials:
+    """Cut each continuous recording into trials of at most 200000 lines.
+
+    Returns
+    -------
+    _Trials
+        The trials: file pairs, first and last lines, and start and end times.
+
+    Raises
+    ------
+    ValueError
+        If the two paths have different numbers of files.
+    """
     if len(p1.names) != len(p2.names):
         raise ValueError(
             "There was an unequal amount of DMD1 and DMD2 files for an epoch "
@@ -455,7 +540,7 @@ def _continuous_trials(p1, p2, use_clock, line_period_s) -> _Trials:
         n_tot = min(p1.lines[f], p2.lines[f])
         n_trials = math.ceil(n_tot / MULTI_CYCLE_LINES_PER_TRIAL)
         edges = matlab_linspace(1.0, n_tot + 1.0, n_trials + 1)
-        for a, b in zip(edges[:-1], edges[1:]):
+        for a, b in itertools.pairwise(edges):
             if use_clock:
                 start = p1.clock[f] + (a - 1) * line_days
                 end = p1.clock[f] + (b - 1) * line_days
@@ -466,12 +551,25 @@ def _continuous_trials(p1, p2, use_clock, line_period_s) -> _Trials:
     return trials
 
 
-def _triggered_trials(p1, p2, use_clock, line_period_s) -> _Trials:
+def _triggered_trials(
+    p1: _PathFiles, p2: _PathFiles, use_clock: bool, line_period_s: float
+) -> _Trials:
     """Line up one-file-per-trial recordings across the two paths.
 
     A trial ends where either path's file ends; a path whose file holds more
     lines (its trial number failed to increment) carries the rest over to
     the next trial.
+
+    Returns
+    -------
+    _Trials
+        The trials: file pairs, first and last lines, and start and end times.
+
+    Raises
+    ------
+    ValueError
+        If the files of the two paths cannot be lined up (their line counts never agree
+        within the threshold).
     """
     line_days = line_period_s / 86400.0
     trials = _Trials()
@@ -516,13 +614,28 @@ def _triggered_trials(p1, p2, use_clock, line_period_s) -> _Trials:
     return trials
 
 
-def _rows(values, n: int, dtype=np.float64) -> np.ndarray:
-    """Per-trial pairs (path 1, path 2) as a 2 x n array."""
+def _rows(values: npt.ArrayLike, n: int, dtype: npt.DTypeLike = np.float64) -> np.ndarray:
+    """Per-trial pairs (path 1, path 2) as a 2 x n array.
+
+    Returns
+    -------
+    np.ndarray
+        (2, n) array with the path 1 and path 2 values of each trial.
+    """
     return np.array(values, dtype=dtype).reshape(n, 2).T
 
 
-def _write_tables(table, out_dir, max_duration_s, line_period_s) -> dict:
-    """Write trial_table.h5 (and the untrimmed table when trimming)."""
+def _write_tables(
+    table: dict, out_dir: str | Path, max_duration_s: float | None, line_period_s: float
+) -> dict:
+    """Write trial_table.h5 (and the untrimmed table when trimming).
+
+    Returns
+    -------
+    dict
+        The table as written to trial_table.h5: table itself, or the
+        trimmed table when max_duration_s is given.
+    """
     from ..io.hdf5 import save_struct_h5
 
     out_dir = Path(out_dir)
@@ -537,39 +650,47 @@ def _write_tables(table, out_dir, max_duration_s, line_period_s) -> dict:
 
 
 def build_trial_table_slap2(
-    dat_dir: Union[str, Path],
-    save_dir: Optional[Union[str, Path]] = None,
-    max_duration_s: Optional[float] = None,
+    dat_dir: str | Path,
+    save_dir: str | Path | None = None,
+    max_duration_s: float | None = None,
     write: bool = True,
 ) -> dict:
     """Build (and write) the trial table of a SLAP2 session.
 
-    Python counterpart of GIAnT-MATLAB ``buildTrialTableSLAP2(dr, savedr,
-    true)``: every ``.dat`` file of ``dat_dir`` is in one epoch, and the
+    Python counterpart of GIAnT-MATLAB buildTrialTableSLAP2(dr, savedr,
+    true): every .dat file of dat_dir is in one epoch, and the
     first file of each CYCLE-split recording stands for all its files.
 
     Parameters
     ----------
     dat_dir : str or Path
-        Folder with the ``.dat`` and ``.meta`` files; the reference stacks
-        are searched for anywhere below it. Stored as ``datadr``, as given.
+        Folder with the .dat and .meta files; the reference stacks
+        are searched for anywhere below it. Stored as datadr, as given.
     save_dir : str or Path, optional
-        Where ``trial_table.h5`` is written (``savedr``); default
-        ``dat_dir``.
+        Where trial_table.h5 is written (savedr); default
+        dat_dir.
     max_duration_s : float, optional
         Keep only the first seconds (see :func:`trim_trial_table`); the
-        whole table is then also written as ``trial_table_untrimmed.h5``.
+        whole table is then also written as trial_table_untrimmed.h5.
     write : bool
         Write the HDF5 file(s) (default True).
 
     Returns
     -------
     dict
-        The trial table in MATLAB orientation (as ``load_struct_h5`` reads
-        it): ``datadr``, ``savedr``, ``filename`` (2 x trials),
-        ``true_trial_ix``, ``epoch``, and ``slap2_info`` with ``ref_stack``,
-        ``first_line``, ``last_line``, ``trial_end_time_from_pc`` and
-        ``trial_start_time_inferred`` (MATLAB datenums).
+        The trial table in MATLAB orientation (as load_struct_h5 reads
+        it): datadr, savedr, filename (2 x trials),
+        true_trial_ix, epoch, and slap2_info with ref_stack,
+        first_line, last_line, trial_end_time_from_pc and
+        trial_start_time_inferred (MATLAB datenums).
+
+    Raises
+    ------
+    FileNotFoundError
+        If dat_dir holds no .dat files.
+    ValueError
+        If dat_dir mixes continuous (-CYCLE-) and triggered recordings, or if no
+        trials can be lined up across the two paths.
     """
     dat_dir_str, dat_dir = str(dat_dir), Path(dat_dir)
     save_dir_str = dat_dir_str if save_dir is None else str(save_dir)
@@ -577,10 +698,7 @@ def build_trial_table_slap2(
     names = [n for n in all_names if not _later_cycle_file(n)]
     if not names:
         raise FileNotFoundError(f"No .dat files in {dat_dir}")
-    ref_stack = {
-        f"Path{d}": read_reference_stack(_find_reference(dat_dir, d))
-        for d in (1, 2)
-    }
+    ref_stack = {f"Path{d}": read_reference_stack(_find_reference(dat_dir, d)) for d in (1, 2)}
     print(f"Loading metadata from {len(names)} DAT files...")
     info = {n: read_dat_info(dat_dir / n) for n in names}
     mtime = {n: _recording_mtime(dat_dir, n, all_names) for n in names}
@@ -623,30 +741,26 @@ def build_trial_table_slap2(
         },
     }
     if write:
-        return _write_tables(
-            table, save_dir_str, max_duration_s, line_period_s
-        )
+        return _write_tables(table, save_dir_str, max_duration_s, line_period_s)
     if max_duration_s is None:
         return table
     return trim_trial_table(table, max_duration_s, line_period_s)[0]
 
 
-def trim_trial_table(
-    table: dict, max_duration_s: float, line_period_s: float
-) -> Tuple[dict, dict]:
+def trim_trial_table(table: dict, max_duration_s: float, line_period_s: float) -> tuple[dict, dict]:
     """Keep only the first seconds of a SLAP2 session's trial table.
 
-    As the GIAnT integration-test capsule's ``trimTrialTableSLAP2``: whole
-    trials are kept in order while they start before ``max_duration_s``, and
-    the last one is shortened so the total is ``max_duration_s``. Raw data
-    are not touched; downstream stages read only ``first_line`` to
-    ``last_line``.
+    As the GIAnT integration-test capsule's trimTrialTableSLAP2: whole
+    trials are kept in order while they start before max_duration_s, and
+    the last one is shortened so the total is max_duration_s. Raw data
+    are not touched; downstream stages read only first_line to
+    last_line.
 
     Parameters
     ----------
     table : dict
         Trial table in MATLAB orientation (from
-        :func:`build_trial_table_slap2` or ``load_struct_h5``).
+        :func:`build_trial_table_slap2` or load_struct_h5).
     max_duration_s : float
         Seconds to keep.
     line_period_s : float
@@ -657,8 +771,13 @@ def trim_trial_table(
     trimmed : dict
         A new table (the reference stacks are shared, not copied).
     info : dict
-        ``n_trials_untrimmed``, ``duration_untrimmed_s``, ``n_trials_kept``,
-        ``duration_kept_s`` and ``last_trial_shortened``.
+        n_trials_untrimmed, duration_untrimmed_s, n_trials_kept,
+        duration_kept_s and last_trial_shortened.
+
+    Raises
+    ------
+    ValueError
+        If no trial starts before max_duration_s.
     """
     s2 = table["slap2_info"]
     first = np.asarray(s2["first_line"], dtype=np.float64).reshape(2, -1)
@@ -677,15 +796,20 @@ def trim_trial_table(
         keep_lines = max(1, math.floor(remaining_s / line_period_s))
         last[:, k] = np.minimum(last[:, k], first[:, k] + keep_lines - 1)
 
-    def cols(value):
-        """The kept trials (columns) of a per-path, per-trial array."""
+    def cols(value: npt.ArrayLike) -> np.ndarray:
+        """Select the kept trials (columns) of a per-path, per-trial array.
+
+        Returns
+        -------
+        np.ndarray
+            The columns of the kept trials, or value unchanged when it is not a
+            per-path, per-trial array.
+        """
         arr = np.asarray(value)
         return arr.reshape(2, -1)[:, keep] if arr.size == 2 * n_in else arr
 
     out = dict(table)
-    out["filename"] = np.asarray(table["filename"], dtype=object).reshape(
-        2, -1
-    )[:, keep]
+    out["filename"] = np.asarray(table["filename"], dtype=object).reshape(2, -1)[:, keep]
     out["true_trial_ix"] = cols(table["true_trial_ix"])
     out["epoch"] = cols(table["epoch"])
     new_s2 = dict(s2)
