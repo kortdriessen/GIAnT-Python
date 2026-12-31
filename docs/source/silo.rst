@@ -298,6 +298,19 @@ here than beside this place?
   of a Poisson process, does not change this.
 * A source of fewer than ``seed_min_rate`` events per minute can still be kept,
   if its events are stronger than those around it.
+* Weak sources of their own (Wisconsin fork, 2026-12-31): the search is also
+  tested at a second, lower rate, ``seed_weak_rate`` (1). All seeds of
+  ``seed_min_rate`` stay, and of what the lower rate finds beyond them a source
+  is added only if it stands apart: at least 2.5 px from every seed, and with
+  its own spot in the map of the events, which falls to 85% of the source's
+  height or less on the way to each seed within 6 px. So weak synapses between
+  the others are seeded without splitting strong ones. On three of our
+  recordings (six paths, iGluSnFR4f) it adds 68 seeds to 794, where
+  ``seed_min_rate=1`` adds 123 net, and 217 of the 246 spine heads drawn on two of them
+  have a seed (204 without it, 219 with ``seed_min_rate=1``). On simulated fields without a
+  source it adds 8 false seeds per 100 fields that hold 80 px of a strongly
+  glowing dendrite and next to none elsewhere. ``--set seed_weak_rate=Infinity``
+  turns it off and gives the seeds, and the plan's hash, of Allen's dev.
 * Two sources within 2.5 px stay two only if they explain their events better,
   by a log-likelihood of 6, than one source of free shape: large or long
   sources are not cut in two.
@@ -305,8 +318,8 @@ here than beside this place?
   kept maxima at a seed less what their densities 2.5-5 px around it give
   there, so that a source in noisy tissue is not taken for noise.
 
-The scores below are ``giant_qc.seedbench``'s (all sets, 2026-12-24; see
-CONTRIBUTING.md), per path:
+The scores below are ``giant_qc.seedbench``'s (all sets, 2026-12-24, without the
+weak sources of their own; see CONTRIBUTING.md), per path:
 
 ============================================  =============  ================
 \                                             precision map  local background

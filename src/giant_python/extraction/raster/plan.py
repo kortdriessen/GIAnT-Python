@@ -57,7 +57,7 @@ from .alignment import (
     matlab_round,
     warp_trial_image,
 )
-from .background_seeds import SEED_MIN_RATE, background_seeds
+from .background_seeds import SEED_MIN_RATE, SEED_WEAK_RATE, background_seeds
 from .localization import RasterLocalization, nanmedfilt2
 from .peaks import AMPLITUDE_RULES, SEED_FITS
 from .precision_map import (
@@ -126,6 +126,11 @@ class PlanParams:
     seed_min_rate : float
         peak_method="local_background": the weakest source that counts,
         events per minute above the local background (2).
+    seed_weak_rate : float
+        peak_method="local_background": weaker sources, above this rate, are
+        added where they stand apart from all others, with their own spot in
+        the map of the events (1; not below seed_min_rate, or infinity:
+        none is added).
     seed_threshold : float
         peak_method="precision_map": the map's seed threshold at five
         trials, events / px² / min (1.1); it falls as
@@ -200,6 +205,7 @@ class PlanParams:
     seed_threshold: float = DEFAULT_THRESHOLD
     seed_trial_exponent: float = TRIAL_EXPONENT
     seed_min_rate: float = SEED_MIN_RATE
+    seed_weak_rate: float = SEED_WEAK_RATE
     seed_map_merge_px: float = MERGE_PX
     seed_prominence_share: float = PROMINENCE_SHARE
     seed_second_round_gain: float = SECOND_ROUND_GAIN
@@ -273,6 +279,7 @@ class PlanParams:
         """
         for name, infinite_ok in (
             ("seed_min_rate", False),
+            ("seed_weak_rate", True),
             ("seed_trial_exponent", False),
             ("seed_second_round_gain", True),
             ("seed_map_merge_px", False),
@@ -1033,6 +1040,8 @@ _PLAN_FIELDS_ADDED = {
     # residual re-seeding
     "seed_second_round_gain": math.inf,
     "seed_max_narrow_share": 1.0,
+    # plans made before the weak sources (2026-12-31) have none
+    "seed_weak_rate": math.inf,
     "seed_fit": "matlab",
     "seed_merge_px": 0.0,
     "align_patch_px": 1500.0,
@@ -1051,7 +1060,7 @@ _PRECISION_MAP_FIELDS = (
     "seed_second_round_gain",
     "seed_max_narrow_share",
 )
-_LOCAL_BACKGROUND_FIELDS = ("seed_min_rate", "seed_max_narrow_share")
+_LOCAL_BACKGROUND_FIELDS = ("seed_min_rate", "seed_weak_rate", "seed_max_narrow_share")
 _EVENT_FIELDS = {
     "precision_map": _PRECISION_MAP_FIELDS,
     "local_background": _LOCAL_BACKGROUND_FIELDS,
@@ -1103,6 +1112,8 @@ def _saved_params(text: str) -> dict:
             # written without the precision map's settings, which it did not use: today's
             # defaults, as when the plan was made
             continue
+        if name == "seed_weak_rate" and saved.get("peak_method") != "local_background":
+            continue  # the same: another seeding does not use it
         saved.setdefault(name, before)
     return saved
 
@@ -1562,6 +1573,7 @@ def plan_path(  # noqa: C901
             seed_info,
             max_narrow_share=p.seed_max_narrow_share,
             scale=censor["params"].censor_strength,
+            weak_rate=p.seed_weak_rate,
         )
     if seeds is None and p.peak_method == "wmf":
         seeds = _wmf_plan_seeds(act_valid, p, soma, seed_info)

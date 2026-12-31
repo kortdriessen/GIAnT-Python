@@ -150,12 +150,16 @@ def test_events_outside_the_image_do_not_count() -> None:
 
 def test_no_seed_on_background_alone() -> None:
     """Neither an even background nor a glowing dendrite is a source, but for 1 field in 20."""
-    n = 0
+    n = weak = 0
     for seed in range(3):
         rng = np.random.default_rng(seed)
         for rate in (0.02, 0.5, _band(1.5)):
-            n += len(_seed(*_events(rng, [], rate))[0])
+            events = _events(rng, [], rate)
+            n += len(_seed(*events, weak_rate=math.inf)[0])
+            weak += _seed(*events)[1]["weak_added"]
     assert n <= 1
+    # the separate weak sources: 8 in 100 fields with the glowing dendrite, 1 in 400 of the others
+    assert weak <= 1
 
 
 def test_sources_are_found_where_they_are() -> None:
@@ -462,6 +466,78 @@ def test_the_rate_reaches_the_plan_and_its_hash() -> None:
             replace(p, seed_min_rate=bad)
     with pytest.raises(ValueError, match="recording-scope"):
         SiloParams(peak_method="local_background")
+
+
+def test_a_weak_source_apart_is_added_to_the_seeds_of_the_higher_rate() -> None:
+    """A source of 2 events per minute that seed_min_rate misses is added; its seeds all stay."""
+    strong, alone = (20.0, 20.0), (40.0, 55.0)
+    pos, u = _events(np.random.default_rng(0), [(*strong, 150), (*alone, 20)], 0.1)
+    off, _ = _seed(pos, u, weak_rate=math.inf)
+    same, info = _seed(pos, u, weak_rate=bs.SEED_MIN_RATE)
+    assert np.array_equal(off, same) and info["weak_added"] == 0
+    on, info = _seed(pos, u)
+    assert info["weak_rate"] == bs.SEED_WEAK_RATE == 1.0
+    assert info["weak_added"] == len(on) - len(off) == 1 and info["seeds"] == len(on)
+    assert cKDTree(on).query(off)[0].max() == 0
+    near = cKDTree(on).query([strong, alone])[0]
+    assert (near < 0.8).all() and cKDTree(off).query(alone)[0] > 5
+
+
+def test_separate_weak_needs_distance_and_its_own_spot() -> None:
+    """A weak source is refused when it is close, or when the map does not fall before the seed."""
+    rng = np.random.default_rng(5)
+
+    def spot(y: float, x: float, n: int, sd: float = 0.4) -> np.ndarray:
+        return np.array([y, x]) + sd * rng.standard_normal((n, 2))
+
+    seed = np.array([[20.0, 20.0]])
+    pos = np.vstack([spot(20, 20, 300), spot(20, 25, 40), spot(40, 40, 40), spot(40, 42.2, 30)])
+    weak = np.array([[20.0, 20.0], [20.0, 25.0], [20.0, 22.0], [40.0, 42.2], [40.0, 40.0]])
+    got = bs.separate_weak(seed, weak, pos, SHAPE)
+    # the seed itself, the place 2 px from it, and the lower of two weak ones 2.2 px apart are not
+    assert sorted(map(tuple, got)) == [(20.0, 25.0), (40.0, 40.0)]
+    # events all the way between the two: a shoulder, no spot of its own
+    bridge = np.column_stack([20 + 0.4 * rng.standard_normal(600), rng.uniform(20, 25, 600)])
+    got = bs.separate_weak(seed, weak[1:2], np.vstack([pos, bridge]), SHAPE)
+    assert len(got) == 0
+    assert bs.separate_weak(seed, np.zeros((0, 2)), pos, SHAPE).shape == (0, 2)
+    assert len(bs.separate_weak(np.zeros((0, 2)), weak[-1:], pos, SHAPE)) == 1
+
+
+def test_the_weak_rate_reaches_the_plan_and_older_plans_have_none() -> None:
+    """seed_weak_rate counts in the plan's hash only where it adds seeds."""
+    import json
+    from types import SimpleNamespace
+
+    from giant_python.extraction.raster import plan as pl
+    from giant_python.pipeline.silo import check_plan_seeding
+
+    p = SiloParams(baseline_source="network")
+    assert p.seed_weak_rate == bs.SEED_WEAK_RATE == p.plan_params().seed_weak_rate
+    assert p.stage_settings("plan")["seed_weak_rate"] == 1.0
+    assert p.to_matlab(2, 80.0)["seedWeakRate"] == 1.0
+    pmap = SiloParams(baseline_source="network", peak_method="precision_map")
+    assert "seed_weak_rate" not in pmap.stage_settings("plan")
+    offs = [replace(p, seed_weak_rate=r) for r in (2.0, 5.0, math.inf)]
+    for off in offs:  # Allen's seeding, and the hash of the plans made with it
+        assert "seed_weak_rate" not in off.stage_settings("plan")
+        assert off.stage_settings("localize") == p.stage_settings("localize")
+    saved = pl._used_params(p.plan_params())
+    assert saved["seed_weak_rate"] == 1.0
+    del saved["seed_weak_rate"]  # as in a plan file of before
+    before = pl.PlanParams(**pl._saved_params(json.dumps(saved)))
+    assert before.seed_weak_rate == math.inf
+    for off in offs:
+        check_plan_seeding("plan", SimpleNamespace(params=before), off)
+    with pytest.raises(ValueError, match="seed_weak_rate=Infinity"):
+        check_plan_seeding("plan", SimpleNamespace(params=before), p)
+    with pytest.raises(ValueError, match="seed_weak_rate=1.0"):
+        check_plan_seeding("plan", SimpleNamespace(params=p.plan_params()), offs[0])
+    for bad in (-1.0, math.nan, True):
+        with pytest.raises(ValueError, match="seed_weak_rate"):
+            replace(p, seed_weak_rate=bad)
+        with pytest.raises(ValueError, match="seed_weak_rate"):
+            pl.PlanParams(seed_weak_rate=bad)
 
 
 def test_one_long_source_is_not_two(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -164,7 +164,8 @@ def _add_science(parser: argparse.ArgumentParser) -> None:
         "peak_method=precision_map) at five trials, events per px^2 per minute "
         "(default 1.1; it falls as (5 / trials)^0.3, 0.59 at 40 trials). Lower "
         "finds rarer sources and more false ones. The network baseline's own "
-        "seeding has --set seed_min_rate=RATE (events per minute, default 2).",
+        "seeding has --set seed_min_rate=RATE (events per minute, default 2) and "
+        "seed_weak_rate=RATE (default 1; Infinity: no separate weak seeds).",
     )
     g.add_argument(
         "--min-kinetic-score",

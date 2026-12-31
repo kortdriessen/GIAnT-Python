@@ -49,6 +49,15 @@ that is found cleans the background and the neighbourhood of the next:
 4. A place whose maxima are mostly narrow (photon noise, which the censor removed) is not a
    source, both counts less what the surroundings have of them (:func:`narrow_excess`).
 
+**Weak sources of their own** (Wisconsin fork, 2026-12-31; :func:`separate_weak`). A second, lower
+rate, ``seed_weak_rate``, adds weak sources without splitting strong ones. The sources found above
+are all kept. The same search is then tested against a background that is denser by only
+``seed_weak_rate``, and of what this finds beyond them, a source is added if it is
+``WEAK_APART_PX`` from every seed and has its own spot in the map of the events: on the way to
+each seed within ``WEAK_REACH_PX`` the map falls to ``WEAK_DIP`` of the source's height or less.
+A shoulder of a stronger source is not added. A ``seed_weak_rate`` that is not below
+``seed_min_rate`` adds nothing.
+
 There is no threshold on the map, no scaling with the number of trials (evidence grows with the
 recording by itself), no prominence rule and no separate second round. The constants below were
 set once on the tuning part of the seeding benchmark (``giant_qc.seedbench`` of the integration
@@ -56,6 +65,8 @@ test repository, 2026-12-24).
 """
 
 from __future__ import annotations
+
+import copy
 
 import numpy as np
 from scipy import fft, ndimage
@@ -79,6 +90,14 @@ from .residual_seeds import _pixels, profile_density
 SEED_MIN_RATE = 2.0
 """Default of ``seed_min_rate``: a source must be better evidence than this many more events of the
 background per minute. Lower finds more weak sources and more false ones."""
+SEED_WEAK_RATE = 1.0
+"""Default of ``seed_weak_rate``: sources above this rate but not above ``seed_min_rate`` are seeds
+only where they stand apart from all others (:func:`separate_weak`)."""
+WEAK_APART_PX, WEAK_REACH_PX, WEAK_DIP = 2.5, 6.0, 0.85
+"""A weak source is this far from every seed, and on the way to each seed within the second
+distance the map falls to this share of its height. 0.7-0.95 give the same drawn spine heads."""
+WEAK_MAP_SD_PX = 0.8
+"""The blur of the map that shows whether a weak source has its own spot."""
 GAIN = 3.0
 """The log-likelihood a source must add: a likelihood ratio of 20."""
 CORE_SD_PX, HALO_SD_PX, HALO_SHARE = 0.2, 1.25, 0.2
@@ -886,6 +905,54 @@ def narrow_excess(
     return excess[0] / np.maximum(excess[0] + excess[1], 1e-9)
 
 
+def separate_weak(
+    seeds: np.ndarray, weak: np.ndarray, pos: np.ndarray, shape: tuple[int, int]
+) -> np.ndarray:
+    """Return the weak sources that stand apart from the seeds and from each other.
+
+    They are taken in the order of their height in a map of the events, the highest first, and
+    each one that is taken counts as a seed for the next.
+
+    Parameters
+    ----------
+    seeds : ndarray of shape (n, 2)
+        The seeds (row, col), px.
+    weak : ndarray of shape (m, 2)
+        What the lower rate found; the seeds may be among them.
+    pos : ndarray of shape (k, 2)
+        The recorded events, px, all inside the image.
+    shape : tuple of int
+        Rows and columns of the image, px.
+
+    Returns
+    -------
+    ndarray of shape (j, 2)
+        The weak sources to add.
+    """
+    if len(weak) == 0:
+        return np.zeros((0, 2))
+    cell = np.floor((pos + 0.5) * GRID).astype(int)
+    image = np.zeros((shape[0] * GRID, shape[1] * GRID))
+    np.add.at(image, tuple(np.clip(cell, 0, np.array(image.shape) - 1).T), 1.0)
+    image = ndimage.gaussian_filter(image, WEAK_MAP_SD_PX * GRID, truncate=5)
+
+    def height(places: np.ndarray) -> np.ndarray:
+        return ndimage.map_coordinates(image, ((places + 0.5) * GRID - 0.5).T, order=1)
+
+    steps = np.linspace(0, 1, 25)[:, None]
+    taken = np.asarray(seeds, float).reshape(-1, 2)
+    own = height(weak)
+    for i in np.argsort(-own, kind="stable"):
+        away = taken - weak[i]
+        far = np.hypot(*away.T)
+        if (far < WEAK_APART_PX).any():
+            continue
+        near = away[far < WEAK_REACH_PX]
+        if all(height(weak[i] + steps * d).min() <= WEAK_DIP * own[i] for d in near):
+            taken = np.vstack([taken, weak[i]])
+    return taken[len(seeds) :]
+
+
 def background_seeds(
     table: dict,
     cut: float,
@@ -900,6 +967,7 @@ def background_seeds(
     *,
     max_narrow_share: float = NARROW_SHARE,
     scale: str = "sd",
+    weak_rate: float = SEED_WEAK_RATE,
 ) -> np.ndarray:
     """Return the seeds of a path: places where the events exceed their local background.
 
@@ -926,12 +994,16 @@ def background_seeds(
     info : dict, optional
         Receives the seeding's numbers: ``events``, ``min_rate`` (the setting), ``found``
         (sources that each round of the search added), ``joined`` (pairs that became one source),
-        ``kept`` (the sources that pass), ``narrow_removed`` and ``seeds``.
+        ``kept`` (the sources that pass), ``narrow_removed``, ``weak_rate`` (the setting),
+        ``weak_added`` (the weak sources among the seeds) and ``seeds``.
     max_narrow_share : float
         A seed is removed when more than this share of the maxima recorded there, beyond its
         surroundings, were censored as narrow (:func:`narrow_excess`; 1: off).
     scale : str
         The unit of the table's strengths (the localization's ``censor_strength``).
+    weak_rate : float
+        Sources above this rate, events per minute, are added where they stand apart from all
+        seeds (``seed_weak_rate``, :func:`separate_weak`; not below min_rate: none is added).
 
     Returns
     -------
@@ -956,20 +1028,29 @@ def background_seeds(
     ev = recorded_events(table, valid, cut)
     inside = in_image(ev["pos"], act_im.shape)
     pos, u = ev["pos"][inside], ev["u"][inside]
-    seeds, found, joined, kept, narrow = np.zeros((0, 4)), [], 0, 0, 0
+    seeds, found, joined, kept, narrow, added = np.zeros((0, 4)), [], 0, 0, 0, 0
     if u.size and exposure.any():
         placeable = np.isfinite(act_im)
         if soma is not None:
             placeable = placeable & ~np.asarray(soma, bool)
         model = EventModel(pos, u, cut, exposure, placeable, scale)
         found = model.search()
-        model.keep(float(min_rate))
-        joined = model.joined
-        rc = model.centres[place_ok(model.centres, act_im, soma)]
-        kept = len(rc)
-        if max_narrow_share < 1 and kept:
-            sharp = narrow_excess(rc, table, valid, cut, exposure) > max_narrow_share
-            rc, narrow = rc[~sharp], int(sharp.sum())
+
+        def tested(model: EventModel, rate: float) -> tuple[np.ndarray, int]:
+            """Return the sources that pass at a rate and how many were removed as narrow."""
+            model.keep(float(rate))
+            rc = model.centres[place_ok(model.centres, act_im, soma)]
+            if max_narrow_share < 1 and len(rc):
+                sharp = narrow_excess(rc, table, valid, cut, exposure) > max_narrow_share
+                return rc[~sharp], int(sharp.sum())
+            return rc, 0
+
+        generous = copy.deepcopy(model) if weak_rate < min_rate else None
+        rc, narrow = tested(model, min_rate)
+        joined, kept = model.joined, len(rc) + narrow
+        if generous is not None:
+            weak = separate_weak(rc, tested(generous, weak_rate)[0], pos, act_im.shape)
+            rc, added = np.vstack([rc, weak]), len(weak)
         cell = np.clip(np.floor((rc + 0.5) * GRID).astype(int), 0, np.array(model.map.shape) - 1)
         height = model.map[cell[:, 0], cell[:, 1]].astype(np.float64)
         order = np.argsort(-height, kind="stable")
@@ -982,6 +1063,8 @@ def background_seeds(
             joined=joined,
             kept=int(kept),
             narrow_removed=narrow,
+            weak_rate=float(weak_rate),
+            weak_added=int(added),
             seeds=int(len(seeds)),
         )
     return seeds

@@ -373,6 +373,8 @@ def check_plan_seeding(what: str, plan: ExtractionPlan, params: SiloParams) -> N
         fields += ("wmf_peak_th", "wmf_dip", "wmf_deblend_th")
     for name in fields:
         used, given = getattr(plan.params, name), getattr(params, name)
+        if name == "seed_weak_rate" and min(used, given) >= plan.params.seed_min_rate:
+            continue  # neither adds weak sources
         if used != given:
             setting = "Infinity" if used == math.inf else used
             raise ValueError(

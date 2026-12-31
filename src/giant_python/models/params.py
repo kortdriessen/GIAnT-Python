@@ -869,6 +869,13 @@ class SiloParams:
         denser there by up to this rate. Lower finds more weak sources and
         more false ones; the same value serves recordings of any length.
         Not a MATLAB option.
+    seed_weak_rate : float
+        peak_method='local_background': weaker sources, above this rate
+        (events per minute, 1), are added to those of seed_min_rate where
+        they stand apart from all others: 2.5 px from every seed and with
+        their own spot in the map of the events. Not below seed_min_rate,
+        or Infinity: none is added (Allen's seeding). Wisconsin fork; not
+        a MATLAB option.
     seed_threshold : float
         The precision map's seed threshold at five trials, events per px²
         per minute (1.1); it falls as (5 / trials) ** 0.3 with the trials
@@ -1141,6 +1148,7 @@ class SiloParams:
     align_patch_px: int = 1500
     peak_method: str | None = None
     seed_min_rate: float = 2.0
+    seed_weak_rate: float = 1.0
     seed_threshold: float = 1.1
     seed_trial_exponent: float = 0.3
     seed_map_merge_px: float = 1.25
@@ -1363,6 +1371,10 @@ class SiloParams:
         for name in ("seed_min_rate", "seed_trial_exponent", "seed_map_merge_px"):
             _nonnegative(name, getattr(self, name))
             object.__setattr__(self, name, float(getattr(self, name)))
+        weak = self.seed_weak_rate
+        if isinstance(weak, bool) or not isinstance(weak, Real) or not weak >= 0:
+            raise ValueError("seed_weak_rate must be nonnegative (Infinity: no weak sources)")
+        object.__setattr__(self, "seed_weak_rate", float(weak))
         gain = self.seed_second_round_gain
         if isinstance(gain, bool) or not isinstance(gain, Real) or not gain >= 0:
             raise ValueError(
@@ -1686,6 +1698,7 @@ class SiloParams:
             align_patch_px=float(self.align_patch_px),
             peak_method=self.peak_method,
             seed_min_rate=self.seed_min_rate,
+            seed_weak_rate=self.seed_weak_rate,
             seed_threshold=self.seed_threshold,
             seed_trial_exponent=self.seed_trial_exponent,
             seed_map_merge_px=self.seed_map_merge_px,
@@ -1937,6 +1950,9 @@ class SiloParams:
             out["tau2_s"] = self.tau2_s
         if stage == "plan" and self.peak_method == "local_background":
             out["seed_min_rate"] = self.seed_min_rate
+            # without weak sources the seeds, and the hash, are those of the plans made before
+            if self.seed_weak_rate < self.seed_min_rate:
+                out["seed_weak_rate"] = self.seed_weak_rate
             out["seed_max_narrow_share"] = self.seed_max_narrow_share
         if stage == "plan" and self.peak_method == "precision_map":
             out["seed_threshold"] = self.seed_threshold
@@ -2150,7 +2166,7 @@ class SiloParams:
             return self.uses_noise_law
         if name in ("gain_prior_sd", "gain_fit_mode"):
             return self.baseline_mode in ("gain", "gain_shared")
-        if name == "seed_min_rate":
+        if name in ("seed_min_rate", "seed_weak_rate"):
             return self.peak_method == "local_background"
         if name == "seed_max_narrow_share":
             return self.peak_method in ("precision_map", "local_background")
@@ -2470,6 +2486,7 @@ _PYTHON_ONLY = {
     "min_source_event_rate": ("minSourceEventRate", 0.0),
     "seed_amplitude_rule": ("seedAmplitudeRule", "matlab"),
     "seed_min_rate": ("seedMinRate", None),
+    "seed_weak_rate": ("seedWeakRate", None),
     "seed_threshold": ("seedThreshold", None),
     "seed_trial_exponent": ("seedTrialExponent", None),
     "seed_second_round_gain": ("seedSecondRoundGain", None),
