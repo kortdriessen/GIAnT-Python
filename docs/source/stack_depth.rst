@@ -6,7 +6,9 @@ made from the trial's own frames. If the trial table has a reference stack, it
 then estimates how deep in that stack each registered frame was imaged, in
 micrometers, and saves it as ``stackDepth`` in the alignment file. The
 estimate reads the registered movie and changes neither the movie nor the
-motion. Nothing else in GIAnT-Python uses it yet.
+motion. Nothing else in GIAnT-Python uses it yet. The F0 network reads the
+images of the stack that are saved with it (``planes``), which say how each
+pixel changes with depth.
 
 .. code-block:: bash
 
@@ -83,6 +85,13 @@ Fields
      - Depth of the trial's mean image, the DMD row and column of the frames'
        first pixel in the stack (one-based, fractional), and the correlation
        there. Below 0.5 registration logs a warning.
+   * - ``planes``, ``planeStep``
+     - 3 x channels x rows x columns, 1
+     - The stack at the frames' pixels, smoothed: 1 µm (``planeStep``) below
+       ``trialZ`` (smaller z), at it, and 1 µm above; NaN outside the stack.
+       Missing if the trial lies within 1 µm of an end of the stack, and in
+       estimates from before January 2027: ``giant stack-depth`` adds a
+       sidecar that has them.
    * - ``channels``, ``stackZs``, ``stackDigest``, ``version``
      -
      - Channels used, the planes' depths, the SHA-256 of the stack, and the
@@ -97,6 +106,7 @@ From Python:
    depth = read_depth("path/to/motion_correction", "E1T1DMD1")  # None if not saved
    depth.z          # per frame, um
    depth.placement  # row, col, corr, z
+   depth.planes     # (3, channels, rows, cols) or None
 
 What the depths mean
 --------------------

@@ -827,22 +827,31 @@ extracts with the baselines of the F0 network (slap2-F0-network,
 ``slap2-f0 predict-registered``: one ``<trial>_BASELINE-80Hz.h5`` per
 registered trial-path, on its registered 80 Hz frame, in movie counts)
 instead of MATLAB's moving median and baseline fit. The current checkpoints,
-``iGluSnFR4f_80Hz_v2`` for iGluSnFR4f
-(https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/iGluSnFR4f_80Hz_v2)
+``iGluSnFR4f_80Hz_v3`` for iGluSnFR4f
+(https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/iGluSnFR4f_80Hz_v3)
 and ``iGluSnFR4s_80Hz_v1`` for iGluSnFR4s
 (https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/iGluSnFR4s_80Hz_v1),
-and the earlier ``iGluSnFR4f_80Hz_v1``
+and the earlier ``iGluSnFR4f_80Hz_v2``
+(https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/iGluSnFR4f_80Hz_v2), ``iGluSnFR4f_80Hz_v1``
 (https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/iGluSnFR4f_80Hz_v1), ``s8_ft``
 (https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/s8_ft), ``s7_ft``
 and ``s6_ft``
 (https://github.com/AllenNeuralDynamics/slap2-F0-network/releases/tag/s7_ft)
-are public; ``slap2-f0 checkpoint iGluSnFR4f_80Hz_v2`` downloads one once,
-checks its SHA-256 and prints its path (``iGluSnFR4f_80Hz_v2``,
+are public; ``slap2-f0 checkpoint iGluSnFR4f_80Hz_v3`` downloads one once,
+checks its SHA-256 and prints its path (``iGluSnFR4f_80Hz_v3``, ``iGluSnFR4f_80Hz_v2``,
 ``iGluSnFR4s_80Hz_v1``, ``iGluSnFR4f_80Hz_v1`` and ``s8_ft`` read each trial's
 ``<stem>_REGSTATS-80Hz.h5``, written by ``giant register`` or
-``giant reg-stats``; ``iGluSnFR4f_80Hz_v2`` and ``iGluSnFR4s_80Hz_v1`` also
-read those of the other trials of the same epoch and path, so keep them
-all beside the registered movies; ``s7_ft`` needs only the movie and alignment file).
+``giant reg-stats``; ``iGluSnFR4f_80Hz_v3``, ``iGluSnFR4f_80Hz_v2`` and
+``iGluSnFR4s_80Hz_v1`` also read those of the other trials of the same epoch and
+path, so keep them all beside the registered movies; ``s7_ft`` needs only the movie
+and alignment file). ``iGluSnFR4f_80Hz_v3`` keeps activity that many synapses share
+(cortical slow waves, strong responses to stimuli) out of F0, where
+``iGluSnFR4f_80Hz_v2`` took much of it in. For activity that lasts for seconds it
+needs the statistics of at least four other trials of the same epoch and path; with
+fewer, part of such activity can be taken for light. It follows changes of depth where the
+alignment file holds the reference stack's images (``stackDepth/planes``, saved by
+registration with a reference stack). Where nothing is active its F0 is about 1.5%
+too low, so do not mix baselines of the two in one analysis.
 All are built for SLAP2 multi-ROI recordings at 80 Hz, the iGluSnFR4f ones
 with a blind window of 8 frames on each side (``gap`` 8: the baseline at
 frame t never sees frames t - 8 to t + 8, 212.5 ms, at the pixel and at
@@ -866,12 +875,12 @@ default when the baselines are given:
    giant silo path/to/trial_table.h5 --baseline-dir path/to/baselines
    # or predicted here for the trial-paths without one (needs slap2-f0;
    # passes --sd and --fast automatically)
-   giant silo path/to/trial_table.h5 --f0-ckpt "$(slap2-f0 checkpoint iGluSnFR4f_80Hz_v2)"
+   giant silo path/to/trial_table.h5 --f0-ckpt "$(slap2-f0 checkpoint iGluSnFR4f_80Hz_v3)"
    # an iGluSnFR4s recording takes its own checkpoint
    giant silo path/to/trial_table.h5 --f0-ckpt "$(slap2-f0 checkpoint iGluSnFR4s_80Hz_v1)"
    # or predicted separately first (e.g. with --prefetch 2), then SILo
    slap2-f0 predict-registered path/to/motion_correction \
-       --ckpt iGluSnFR4f_80Hz_v2 --out path/to/baselines --sd --fast --prefetch 2 --channel 1
+       --ckpt iGluSnFR4f_80Hz_v3 --out path/to/baselines --sd --fast --prefetch 2 --channel 1
    giant silo path/to/trial_table.h5 --baseline-dir path/to/baselines
 
 ``--f0-ckpt`` runs ``slap2-f0 predict-registered`` (found on the PATH, or

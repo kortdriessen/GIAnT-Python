@@ -184,13 +184,19 @@ def _job_reference(job: dict) -> ReferenceStack | None:
 
 def _write_depth_sidecars(table: Path, moco: Path, stems: list[str], workers: int) -> None:
     """Estimate the depths of trials that were registered without them (failures are logged)."""
-    from ..registration.depth import load_table_stack, path_number, read_depth, write_sidecars
+    from ..registration.depth import (
+        is_complete,
+        load_table_stack,
+        path_number,
+        read_depth,
+        write_sidecars,
+    )
 
     missing = []
     for stem in sorted(stems, key=path_number):
         try:
             stack = load_table_stack(table, path_number(stem))
-            if stack is not None and read_depth(moco, stem, stack.digest) is None:
+            if stack is not None and not is_complete(read_depth(moco, stem, stack.digest), stack):
                 missing.append(stem)
         except (OSError, ValueError, KeyError) as exc:
             log.warning("no depths for %s: %s", stem, exc)

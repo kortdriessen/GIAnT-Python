@@ -21,6 +21,10 @@ own noise. Depths are in micrometers on the axis of the stack's Zs. They are
 where in the tissue each frame was imaged, after any online motion correction,
 not how far the focus was moved.
 
+With the depths goes what the stack looks like where the trial lies, at its
+depth and :data:`PLANE_UM` above and below (:attr:`StackDepth.planes`): how
+each pixel changes with depth, for baselines that follow it.
+
 Registration saves the estimate in the alignment file (:data:`DEPTH_GROUP`)
 when the trial table has a reference stack. For trials registered before,
 ``giant stack-depth`` writes it to a sidecar, <stem>_STACKDEPTH-<rate>.h5
@@ -72,6 +76,9 @@ SMOOTH_PX = 1.0
 
 SEARCH_PX = 40
 """Largest lateral distance of the stack from where the alignment's crop puts it."""
+
+PLANE_UM = 1.0
+"""Distance in depth of the three saved images of the stack (um)."""
 
 FAST_RANGE_UM = 4.0
 """Largest depth of a frame relative to its chunk."""
@@ -160,6 +167,12 @@ class StackDepth:
         The frames' place in the stack.
     channels : tuple of int
         One-based channels used.
+    planes : ndarray or None
+        (3, channels, rows, cols) float32: the stack at the frames' pixels,
+        smoothed, :data:`PLANE_UM` below the trial's depth (smaller z), at it
+        and as far above; NaN outside the stack. None if the trial lies
+        nearer than that to an end of the stack, and in estimates saved
+        without it.
     """
 
     z: np.ndarray
@@ -170,6 +183,7 @@ class StackDepth:
     chunk_corr: np.ndarray
     placement: Placement
     channels: tuple[int, ...]
+    planes: np.ndarray | None = None
 
 
 def make_stack(images: np.ndarray, z: Sequence[float], channels: Sequence[int]) -> ReferenceStack:
@@ -370,6 +384,30 @@ def _at(planes: np.ndarray, z: np.ndarray, depth: float) -> np.ndarray:
     """
     w = _plane_weights(z, depth)
     return sum(np.float32(w[k]) * planes[:, k] for k in np.flatnonzero(w))
+
+
+def _has_planes(z: np.ndarray, depth: float) -> bool:
+    """Whether the stack goes on for :data:`PLANE_UM` above and below a depth.
+
+    Returns
+    -------
+    bool
+        True if it does.
+    """
+    return bool(z[0] + PLANE_UM <= depth <= z[-1] - PLANE_UM)
+
+
+def _around(planes: np.ndarray, z: np.ndarray, depth: float) -> np.ndarray | None:
+    """Return the stack below, at and above a depth (:attr:`StackDepth.planes`).
+
+    Returns
+    -------
+    ndarray or None
+        (3, channels, rows, cols); None near an end of the stack.
+    """
+    if not _has_planes(z, depth):
+        return None
+    return np.stack([_at(planes, z, depth + d) for d in (-PLANE_UM, 0.0, PLANE_UM)])
 
 
 class _Window:
@@ -763,6 +801,7 @@ class DepthEstimator:
         self.bounds = chunk_bounds(n_frames, align_hz)
         mean = self._mean(total.sum(0), count.sum(0), n_frames)
         self.placement, planes = place(part, mean.swapaxes(1, 2), origin)
+        self.around = _around(planes, stack.z, self.placement.z)
         n = len(self.bounds)
         self.chunk_z, self.chunk_corr = np.full(n, np.nan), np.full(n, np.nan)
         self.z_fast, self.z_sd = np.full(n_frames, np.nan), np.full(n_frames, np.nan)
@@ -856,6 +895,7 @@ class DepthEstimator:
             self.chunk_corr,
             self.placement,
             self.channels,
+            self.around,
         )
 
 
@@ -910,9 +950,13 @@ def depth_fields(depth: StackDepth, stack: ReferenceStack) -> dict:
         z, zFast and zSD per frame; chunkStart (one-based), chunkZ and
         chunkCorr per chunk; trialZ; placement ([row, col], one-based DMD
         position of the frames' first pixel) and placementCorr; channels;
-        stackZs; stackDigest; version.
+        stackZs; stackDigest; version; with :attr:`StackDepth.planes`, planes
+        and planeStep (um).
     """
     p = depth.placement
+    planes = {}
+    if depth.planes is not None:
+        planes = {"planes": depth.planes.astype(np.float32), "planeStep": PLANE_UM}
     return {
         "z": depth.z.astype(np.float32),
         "zFast": depth.z_fast.astype(np.float32),
@@ -927,6 +971,7 @@ def depth_fields(depth: StackDepth, stack: ReferenceStack) -> dict:
         "stackZs": stack.z,
         "stackDigest": stack.digest,
         "version": float(DEPTH_VERSION),
+        **planes,
     }
 
 
@@ -964,7 +1009,22 @@ def _read_group(f: h5py.File) -> StackDepth | None:
         vec("chunkCorr"),
         Placement(float(row), float(col), float(vec("placementCorr")[0]), float(vec("trialZ")[0])),
         tuple(int(c) for c in vec("channels")),
+        np.asarray(grp["planes"][()], np.float32).T if "planes" in grp else None,
     )
+
+
+def is_complete(depth: StackDepth | None, stack: ReferenceStack) -> bool:
+    """Whether a saved estimate has all that one made now would have.
+
+    Returns
+    -------
+    bool
+        False without an estimate, and for one saved without the stack's
+        images (:attr:`StackDepth.planes`) that could have them.
+    """
+    if depth is None:
+        return False
+    return depth.planes is not None or not _has_planes(stack.z, depth.placement.z)
 
 
 def _stack_digest(f: h5py.File) -> str | None:
@@ -1074,6 +1134,8 @@ def write_sidecar(
 ) -> Path | None:
     """Estimate a registered trial-path's depths from its movie and save them beside it.
 
+    Estimates that were saved without the stack's images are made again.
+
     Parameters
     ----------
     moco_dir : str or Path
@@ -1107,13 +1169,13 @@ def write_sidecar(
             float(np.asarray(f[key]).ravel()[0])
             for key in ("alignHz", "numChannels", "slap2/cropRow", "slap2/cropCol")
         )
-        saved = _stack_digest(f) == stack.digest and _read_group(f) is not None
+        saved = _stack_digest(f) == stack.digest and is_complete(_read_group(f), stack)
         digest, n_frames = _digest(f), f["DSframes"].size
         movie = _alignment_movie(f, moco_dir, stem)
     if movie is None or saved:
         return None
     out = sidecar_path(movie)
-    if not overwrite and _read_sidecar(out, adata, movie, stack.digest) is not None:
+    if not overwrite and is_complete(_read_sidecar(out, adata, movie, stack.digest), stack):
         return out
     identity = _movie_identity(movie)
     with closing(_Movie(movie, int(nc))) as mv:
@@ -1135,7 +1197,7 @@ def write_sidecar(
         try:
             os.replace(tmp, out)
         except OSError:
-            if _read_sidecar(out, adata, movie, stack.digest) is None:
+            if not is_complete(_read_sidecar(out, adata, movie, stack.digest), stack):
                 raise
     finally:
         tmp.unlink(missing_ok=True)
